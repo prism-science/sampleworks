@@ -293,9 +293,9 @@ class TestFullSequenceAtomCoverage:
         atoms from different sequence positions into one output residue.
         """
         from biotite.structure.info import residue as ccd_residue
-        from sampleworks.utils.atom_array_utils import parse_structure
         from sampleworks.utils.guidance_constants import GuidanceType
         from sampleworks.utils.guidance_script_utils import save_trajectory
+        from sampleworks.utils.structure_parsing import parse_structure
         from sampleworks.utils.structure_utils import (
             get_asym_unit_from_structure,
             process_structure_to_trajectory_input,

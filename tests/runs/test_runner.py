@@ -275,7 +275,7 @@ def test_dry_run_does_not_create_directories(
 
 
 def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build analysis eval and preparation commands.
+    """Build analysis eval commands.
 
     Returns
     -------
@@ -297,33 +297,10 @@ def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.Monk
         preset_dir_env_var="SAMPLEWORKS_ANALYSES_DIR",
     )
 
-    pre_invocations = runner.build_pre_invocations(preset, results_dir=Path("/analysis-logs"))
     invocations = runner.build_invocations(preset, results_dir=Path("/analysis-logs"))
-    patch = pre_invocations[0]
     rscc = invocations[0]
 
-    assert patch.job.name == "patch_outputs"
-    assert patch.env["CUDA_VISIBLE_DEVICES"] == "none"
-    assert patch.argv[:6] == [
-        "pixi",
-        "run",
-        "-e",
-        "analysis",
-        "python",
-        str(repo_root / "scripts/patch_output_cif_files.py"),
-    ]
-    patch_args = _argv_to_dict(patch.argv[6:])
-    assert patch_args["--input-dir"] == "/grid/results"
-    assert patch_args["--grid-search-input-dir"] == "/grid/inputs"
-    assert patch_args["--cif-pattern"] == "refined.cif"
-    assert patch_args["--rcsb-pattern"] == "/grid/results/(pdb_[A-Za-z0-9]{8}|[0-9][A-Za-z0-9]{3})"
-    assert patch_args["--input-pdb-pattern"] == (
-        "processed/{pdb_id}/{pdb_id}_single_001_density_input.cif"
-    )
-    assert patch_args["--depth"] == "4"
-    assert "--target-filename" not in patch_args
-    assert "--protein-configs-csv" not in patch_args
-
+    assert preset.pre_jobs == []
     assert rscc.job.name == "rscc"
     assert rscc.env["CUDA_VISIBLE_DEVICES"] == "0"
     assert rscc.argv[:6] == [
@@ -334,47 +311,96 @@ def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.Monk
         "python",
         str(repo_root / "scripts/eval/rscc_grid_search_script.py"),
     ]
-    assert "--output-dir" not in rscc.argv
     assert rscc.output_dir == Path("/analysis-logs/analysis/rscc")
-    assert rscc.argv[rscc.argv.index("--grid-search-results-path") + 1] == "/grid/results"
-    assert rscc.argv[rscc.argv.index("--grid-search-inputs-path") + 1] == "/grid/inputs"
-    assert rscc.argv[rscc.argv.index("--depth") + 1] == "4"
-    occupancy_index = rscc.argv.index("--occupancies")
-    assert rscc.argv[occupancy_index + 1 : occupancy_index + 6] == [
-        "0.0",
-        "0.25",
-        "0.5",
-        "0.75",
-        "1.0",
+    assert rscc.argv[rscc.argv.index("--output-dir") + 1] == "/analysis-logs/analysis/rscc"
+    results_index = rscc.argv.index("--results-json")
+    assert rscc.argv[results_index + 1 : results_index + 3] == [
+        "/grid/results/results.json",
+        "/grid/results/*/results.json",
     ]
 
 
-def test_pre_jobs_run_before_main_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sequential pre-jobs complete before regular jobs are launched."""
+@pytest.mark.parametrize(
+    ("first_pre_exit", "main_exit", "expected_exit", "expected_marker", "main_runs"),
+    [
+        pytest.param(0, 0, 0, "pre1 pre2", True, id="all-succeed"),
+        pytest.param(3, 0, 1, "pre1", False, id="first-pre-job-fails"),
+        pytest.param(0, 3, 1, "pre1 pre2", True, id="main-job-fails"),
+    ],
+)
+def test_pre_jobs_run_before_main_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_pre_exit: int,
+    main_exit: int,
+    expected_exit: int,
+    expected_marker: str,
+    main_runs: bool,
+) -> None:
+    """Run pre-jobs in order before main jobs, and stop at the first failure.
+
+    Two pre-jobs append to a shared marker file; the main job checks both ran
+    before it. A failing pre-job must stop the remaining pre-jobs and every main
+    job, and any failure must make ``run`` return 1.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Project directory the jobs run in, and parent of the results directory.
+    monkeypatch : pytest.MonkeyPatch
+        Points the runner at ``tmp_path`` and the current Python interpreter.
+    first_pre_exit : int
+        Exit code of the first pre-job, after it writes the marker.
+    main_exit : int
+        Exit code of the main job, after it writes its own marker.
+    expected_exit : int
+        Exit code ``run`` must return.
+    expected_marker : str
+        Marker contents once the run ends: which pre-jobs ran, in order.
+    main_runs : bool
+        Whether the main job must have been launched.
+    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SAMPLEWORKS_PIXI_PROJECT_DIR", str(tmp_path))
     monkeypatch.delenv("SAMPLEWORKS_FORCE_PIXI", raising=False)
     monkeypatch.setenv("SAMPLEWORKS_ANALYSIS_PYTHON", sys.executable)
-    pre_script = tmp_path / "pre.py"
+    first_pre_script = tmp_path / "pre1.py"
+    second_pre_script = tmp_path / "pre2.py"
     main_script = tmp_path / "main.py"
-    pre_script.write_text("from pathlib import Path\nPath('marker').write_text('pre')\n")
+    first_pre_script.write_text(
+        "from pathlib import Path\n"
+        "Path('marker').write_text('pre1')\n"
+        f"raise SystemExit({first_pre_exit})\n"
+    )
+    second_pre_script.write_text(
+        "from pathlib import Path\n"
+        "marker = Path('marker')\n"
+        "marker.write_text(marker.read_text() + ' pre2')\n"
+    )
     main_script.write_text(
         "from pathlib import Path\n"
-        "assert Path('marker').read_text() == 'pre'\n"
+        "assert Path('marker').read_text() == 'pre1 pre2'\n"
         "Path('main').write_text('main')\n"
+        f"raise SystemExit({main_exit})\n"
     )
     custom = tmp_path / "custom.toml"
     custom.write_text(
         'description = "custom"\n'
-        '[[pre_jobs]]\nname = "pre"\nenv = "analysis"\ngpus = "none"\n'
-        f'script = "{pre_script}"\noutput_subdir = "pre"\noutput_arg = ""\n'
+        '[[pre_jobs]]\nname = "pre1"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{first_pre_script}"\noutput_subdir = "pre1"\noutput_arg = ""\n'
+        '[[pre_jobs]]\nname = "pre2"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{second_pre_script}"\noutput_subdir = "pre2"\noutput_arg = ""\n'
         '[[jobs]]\nname = "main"\nenv = "analysis"\ngpus = "none"\n'
         f'script = "{main_script}"\noutput_subdir = "main"\noutput_arg = ""\n'
     )
     preset = loader.load_preset(str(custom))
+    results_dir = tmp_path / "results"
 
-    assert runner.run(preset, results_dir=tmp_path / "results") == 0
-    assert (tmp_path / "main").read_text() == "main"
+    assert runner.run(preset, results_dir=results_dir) == expected_exit
+    assert (tmp_path / "marker").read_text() == expected_marker
+    assert (tmp_path / "main").exists() == main_runs
+    assert (results_dir / "pre1").is_dir()
+    assert (results_dir / "main").is_dir() == main_runs
 
 
 def test_analysis_cli_lists_analysis_presets(capsys: pytest.CaptureFixture[str]) -> None:

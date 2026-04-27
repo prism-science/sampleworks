@@ -185,7 +185,7 @@ pixi run -e protenix sampleworks-guidance \
 `--model` (and their checkpoint). Not every model supports every `--guidance-type`; latent
 optimization (`latent_opt`), for instance, is available for `protenix`, `rf3`, and `boltz1`.
 
-MSAs fetched from the MSA server are cached in `~/.sampleworks/msa`; set `MSA_CACHE_DIR` to cache them elsewhere. BioEmu2 fetches through its own client and cache instead (`BIOEMU2_MSA_CACHE`; see [docs/BIOEMU2_INTEGRATION.md](docs/BIOEMU2_INTEGRATION.md)).
+MSAs fetched from the MSA server are cached in `~/.sampleworks/msa`; set `MSA_CACHE_DIR` to cache them elsewhere. Every model, BioEmu2 included, shares this cache.
 
 ### Latent optimization (IT-opt)
 
@@ -274,16 +274,21 @@ bond_geometry:
   weight: 5.0e-5
 ```
 
-A `weight_schedule` phases a loss in over the guided steps: its weight is off before `start`,
-rises linearly to full at `end`, and stays full after (fractions of the guided steps, 0 at the
-first and 1 at the last; `start == end` switches it on in one step). Adding this to the
-`bond_geometry` entry above turns it on for the last 40% of guided steps only:
+A `weight_schedule` phases a loss in over the trajectory: its weight is off before `start`,
+rises to full at `end`, and stays full after. The bounds are fractions `i / N` of all `N`
+steps, the same unit as `--guidance-start`. The last step is at `(N - 1) / N`.
+`start == end` switches it on in one step. The rise is linear, or along `sin²` with
+`shape: cosine`. Adding this to the `bond_geometry` entry above leaves it off for the first 60%
+of the trajectory and ramps it up over the rest:
 
 ```yaml
   weight_schedule:
     start: 0.6
     end: 1.0
 ```
+
+The sampler also ramps the guidance as a whole, by default along MLIPDiff's cosine ramp. It
+uses the same `i / N` progress as the loss schedules.
 
 `ccd_bounds` and `molprobity` are the two structure-quality terms of DEER-guided Boltz-2
 (Kao, Meiler & Mchaourab, bioRxiv 2026.10.29.762916), and like `bond_geometry` they score no
@@ -333,6 +338,14 @@ Required columns are `name` and `structure`. The optional `sequence` column over
 amino-acid string or a path to a FASTA file (relative paths resolve against the CSV's directory). For a structure with several protein chains, give one sequence per chain in the structure's chain order, either as `SEQ:SEQ` or as one FASTA record per chain; ligands keep their definitions from the structure. Leave it empty to use the structure's own sequence.
 
 The optional `deposit_cif` column is the path to an mmCIF for that protein, as with `--deposit-cif`. Relative paths are resolved against the CSV's directory. If it is empty, the RCSB entry named by `name` is used.
+
+The optional `altloc_occupancies` column gives the occupancy of each altloc (alternate
+conformation) in that protein's experimental data, written as `0.25occA_0.75occB`; for a synthetic
+map, these are the occupancies it was made with. It is recorded as `altloc_occupancies` in each
+run's `job_metadata.json` and in `results.json`, and evaluation uses it as the reference
+occupancy. The protein name is not parsed for occupancies, so `name` can be anything. Leave the
+cell empty, or omit the column, to record none. A single `sampleworks-guidance` run takes the same
+value as `--altloc-occupancies 0.25occA_0.75occB`.
 
 Every other column is named after a loss option and holds that protein's value for it. The
 default `real_space_density` loss needs `density` (`.ccp4`, `.mrc`, `.map`) and `resolution`:
@@ -474,9 +487,8 @@ rebuilt image instead (a new `sampleworks` pin in the actl catalog).
 
 `run_analysis` uses the same TOML runner as `run_experiments`, but loads presets
 from `analyses/*.toml` and runs the scripts under `scripts/eval/`.
-The `analyze_grid_search`, `all`, and `external_tools` presets first run a sequential
-`patch_outputs` pre-job, which creates `refined-patched.cif` files from each
-`refined.cif` before the evaluation jobs start.
+The jobs read the trials from the `results.json` of each grid search under
+`GRID_SEARCH_RESULTS_DIR`.
 
 ```bash
 export GRID_SEARCH_RESULTS_DIR=/mnt/diffuse-shared/results/sampleworks/<pod>/full_8gpu
@@ -492,12 +504,7 @@ run_analysis all  # includes tortoize and phenix.clashscore jobs
 ```
 
 Use `--set` for one-off changes, for example
-`run_analysis analyze_grid_search --jobs rscc --set jobs.rscc.gpus=0`. If your
-input layout differs from the default
-`processed/{pdb_id}/{pdb_id}_single_001_density_input.cif`, override the patch
-pre-job with `--set defaults.PATCH_INPUT_PDB_PATTERN='{pdb_id}/{pdb_id}_original.cif'`.
-When patched CIFs already exist, add `--skip-pre-jobs` to rerun analyses without
-repeating the patching step.
+`run_analysis analyze_grid_search --jobs rscc --set jobs.rscc.gpus=0`.
 The `altloc_find` and `altloc_classify` presets are independent of grid-search
 outputs; override `ALTLOC_ANALYSIS_DIR` and `ALTLOC_INPUTS_DIR` when their input
 or output roots differ from the defaults.

@@ -137,10 +137,20 @@ class TestAnnotateStructureForBoltz:
     def test_annotate_preserves_original_structure(
         self, structure_6b8x: dict, temp_output_dir: Path
     ):
-        result = process_structure_for_boltz(structure_6b8x, out_dir=temp_output_dir)
-        for key in structure_6b8x:
-            assert key in result
-            assert result[key] is structure_6b8x[key]
+        """Annotating returns a new dict and leaves the caller's structure untouched."""
+        input_entries = dict(structure_6b8x)
+
+        result = process_structure_for_boltz(
+            structure_6b8x, out_dir=temp_output_dir, recycling_steps=5
+        )
+        process_structure_for_boltz(structure_6b8x, out_dir=temp_output_dir, recycling_steps=1)
+
+        assert result is not structure_6b8x
+        assert "_boltz_config" not in structure_6b8x
+        assert structure_6b8x.keys() == input_entries.keys()
+        assert all(structure_6b8x[key] is value for key, value in input_entries.items())
+        assert all(result[key] is value for key, value in input_entries.items())
+        assert result["_boltz_config"].recycling_steps == 5
 
     def test_annotate_default_values(self, structure_6b8x: dict, temp_output_dir: Path):
         result = process_structure_for_boltz(structure_6b8x, out_dir=temp_output_dir)

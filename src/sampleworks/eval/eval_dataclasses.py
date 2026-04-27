@@ -1,19 +1,74 @@
 import csv
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 from loguru import logger
 
 from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.volume import XMap
-from sampleworks.eval.occupancy_utils import occupancy_to_str
 from sampleworks.utils.guidance_constants import Losses
+from sampleworks.utils.tracking import file_md5, hash_id
+
+
+@dataclass(frozen=True)
+class Reference:
+    """The data used to evaluate a guidance output with a metric.
+
+    This is one row of the ``references`` table.
+
+    Attributes
+    ----------
+    structure
+        Reference structure, or ``None`` when the reference is experimental data alone.
+    experiment_files
+        Experimental data files, such as a map or structure factors.
+    settings
+        Options used to prepare the reference, such as a map's resolution. For a synthetic
+        map, ``settings["occupancies"]`` maps each altloc label to its occupancy used in
+        generating the map.
+    """
+
+    structure: Path | None
+    experiment_files: Sequence[Path] = ()
+    settings: Mapping[str, object] = field(default_factory=dict)
+
+    @property
+    def paths(self) -> list[Path]:
+        """Every file of the reference."""
+        return [*self.experiment_files, *([self.structure] if self.structure else [])]
+
+    @property
+    def reference_id(self) -> str:
+        """ID of the reference: a hash of its file IDs and its settings."""
+        return str(self.row["reference_id"])
+
+    @property
+    def row(self) -> dict[str, object]:
+        """The reference as a row of the ``references`` table."""
+        described = {
+            "experiment_file_ids": sorted(file_md5(path) for path in self.experiment_files),
+            "structure_file_id": file_md5(self.structure) if self.structure else None,
+            "settings": dict(self.settings),
+        }
+        return {"reference_id": hash_id(*described.values()), **described}
 
 
 @dataclass
 class Trial:
+    """One successful trial of a grid search, and the reference data it is evaluated against.
+
+    The settings of the trial (model, scaler, ensemble size, ...) are read from
+    ``results.json``. ``reference`` is read from the ``protein_name`` in ``references.csv``.
+    Every analysis job uses it, so that a trial has the same ``reference_id`` in every export.
+    """
+
+    trial_id: str
+    # ID of the refined CIF in the ``trial_outputs`` table.
+    output_id: str
     protein: str
-    altloc_occupancies: dict[str, float]
+    protein_name: str
     model: str
     method: str | None
     scaler: str
@@ -22,22 +77,31 @@ class Trial:
     gd_steps: int | None
     trial_dir: Path
     refined_cif_path: Path
-    protein_dir_name: str
-    input_structure_path: Path | None = None
-    density_path: Path | None = None
-    resolution: float | None = None
-    # Comma-separated loss names the trial was guided with; trials that predate
-    # selectable losses were all density runs.
+    # Model numbers of the ensemble members in the refined CIF.
+    ensemble_members: tuple[int, ...]
+    reference: Reference = field(default_factory=lambda: Reference(structure=None))
+    # Comma-separated loss names the trial was guided with.
     loss_type: str = Losses.REAL_SPACE_DENSITY.value
-    rscc: float = np.nan  # these last three are placeholders for RSCC calculations.
-    base_map_path: Path | None = None
-    error: Exception | None = None
 
     @property
-    def occ_key(self) -> tuple[tuple[str, float], ...]:
-        """Hashable key for caches. Zero-occupancy altlocs are omitted for
-        consistency with occupancy_to_str / extract_protein_and_occupancy."""
-        return tuple(sorted((k, v) for k, v in self.altloc_occupancies.items() if abs(v) > 1e-6))
+    def reference_structure_path(self) -> Path | None:
+        """The structure to compare the refined CIF with."""
+        return self.reference.structure
+
+    @property
+    def experiment_files(self) -> list[Path]:
+        """The experimental data files, such as a density map or an MTZ file."""
+        return list(self.reference.experiment_files)
+
+    @property
+    def resolution(self) -> float | None:
+        """The resolution of the map in Å."""
+        return cast("float | None", self.reference.settings.get("resolution"))
+
+    @property
+    def altloc_occupancies(self) -> dict[str, float]:
+        """The occupancies used to generate a synthetic map, by altloc label."""
+        return cast("dict[str, float]", self.reference.settings.get("occupancies", {}))
 
 
 class TrialList(list[Trial]):
@@ -50,109 +114,25 @@ class TrialList(list[Trial]):
 
 @dataclass
 class ProteinConfig:
-    """
-    Configuration metadata for a set of protein maps and structures
-    associated with some PDB id.
-    """
+    """The selections to evaluate for a protein, by its RCSB ID."""
 
     protein: str
-    base_map_dir: Path
     selection: list[str]
-    resolution: float
-    map_pattern: str
-    structure_pattern: str = ""
 
     def __post_init__(self):
-        # TODO validate structure patterns? Anything else we should check to avoid later errors?
-        self.base_map_dir = Path(self.base_map_dir)  # just in case someone passes a string
-        self.selection = [s.strip() for s in self.selection if self.is_selection_valid(s)]
+        self.selection = [s.strip() for s in self.selection if s is not None and s.strip()]
         if not self.selection:
             raise ValueError(f"No valid selection provided for protein {self.protein}")
 
-    def is_selection_valid(self, selection: str) -> bool:
-        return selection is not None and selection.strip() != ""
-
-    def get_base_map_path_for_occupancy(self, altloc_occupancies: dict[str, float]) -> Path | None:
-        """Return the base-map path for the given altloc occupancies, or ``None``.
-
-        Parameters
-        ----------
-        altloc_occupancies : dict[str, float]
-            Mapping of altloc labels to occupancy values,
-            e.g. ``{"A": 0.5, "B": 0.5}`` or ``{"A": 0.5, "B": 0.3, "C": 0.2}``.
-        """
-        try:
-            occ_str = occupancy_to_str(**altloc_occupancies)
-        except ValueError as e:
-            logger.warning(
-                f"Cannot determine occupancy string for {self.protein} with occupancies"
-                f" {altloc_occupancies}: {e}"
-            )
-            return None
-        map_path = self.base_map_dir / self.map_pattern.format(occ_str=occ_str)
-        if map_path.exists():
-            return map_path
-
-        logger.warning(f"Base map for protein {self.protein} ({map_path}) NOT FOUND")
-        return None
-
-    def load_map(
-        self,
-        map_path: Path,
-        canonical_unit_cell=True,
-        selection_coords=None,
-        padding=0.0,
-        resolution: float | None = None,
-    ) -> XMap | None:
-        """Load a map using recorded trial resolution when available."""
-        xmap = XMap.fromfile(str(map_path), resolution=resolution or self.resolution)
-        if canonical_unit_cell:
-            xmap = xmap.canonical_unit_cell()
-        if selection_coords is not None:
-            xmap = xmap.extract(selection_coords, padding=padding)
-
-        return xmap
-
-    def get_reference_structure_path(self, altloc_occupancies: dict[str, float]) -> Path | None:
-        """Return the reference-structure path for the given altloc occupancies, or ``None``.
-
-        Parameters
-        ----------
-        altloc_occupancies : dict[str, float]
-            Mapping of altloc labels to occupancy values,
-            e.g. ``{"A": 0.5, "B": 0.5}`` or ``{"A": 0.5, "B": 0.3, "C": 0.2}``.
-        """
-        if not self.structure_pattern:
-            return None
-
-        try:
-            occ_str = occupancy_to_str(**altloc_occupancies)
-        except ValueError as e:
-            logger.warning(
-                f"Cannot determine occupancy string for {self.protein} with occupancies"
-                f" {altloc_occupancies}: {e}"
-            )
-            return None
-        structure_path = self.base_map_dir / self.structure_pattern.format(occ_str=occ_str)
-        if structure_path.exists():
-            return structure_path
-
-        logger.warning(
-            f"Reference structure for {self.protein} with occupancies {altloc_occupancies} "
-            f"not found: {structure_path}"
-        )
-        return None
-
     @classmethod
-    def from_csv(cls, workspace_root: Path, csv_path: Path) -> dict[str, "ProteinConfig"]:
+    def from_csv(cls, csv_path: Path) -> dict[str, "ProteinConfig"]:
         """Load protein configurations from a CSV file.
 
         Parameters
         ----------
-        workspace_root : Path
-            Root directory for resolving relative paths in base_map_dir.
         csv_path : Path
-            Path to the CSV file containing protein configurations.
+            CSV file with the columns ``protein`` and ``selection``. Several selections of
+            one protein are separated by ``;``. Other columns are ignored.
 
         Returns
         -------
@@ -164,92 +144,77 @@ class ProteinConfig:
         FileNotFoundError
             If the CSV file does not exist.
         ValueError
-            If the CSV file is missing required columns or has invalid data.
-
-        Notes
-        -----
-        Expected CSV format:
-        - Required columns: protein, base_map_dir, selection, resolution, map_pattern
-        - Optional columns: structure_pattern (defaults to empty string)
-        - The base_map_dir should be relative to workspace_root or absolute.
+            If the CSV file is missing a column, a row has an empty cell, or the file has
+            no rows.
         """
         csv_path = Path(csv_path)
-        workspace_root = Path(workspace_root)
-
         if not csv_path.exists():
             raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-        if not workspace_root.exists():
-            raise FileNotFoundError(f"Workspace root not found: {workspace_root}")
-
         protein_configs = {}
-        required_columns = {"protein", "base_map_dir", "selection", "resolution", "map_pattern"}
-
         with open(csv_path) as f:
             reader = csv.DictReader(f)
-
-            # Validate CSV headers
-            if reader.fieldnames is None:
-                raise ValueError(f"CSV file {csv_path} appears to be empty")
-
-            missing_columns = required_columns - set(reader.fieldnames)
+            missing_columns = {"protein", "selection"} - set(reader.fieldnames or ())
             if missing_columns:
                 raise ValueError(
                     f"CSV file missing required columns: {missing_columns}. "
                     f"Found columns: {reader.fieldnames}"
                 )
-
             for row_num, row in enumerate(reader, start=2):  # start=2 because row 1 is header
+                protein = (row["protein"] or "").strip()
                 try:
-                    # Validate required fields are not empty
-                    for col in required_columns:
-                        if not row[col] or not row[col].strip():
-                            raise ValueError(f"Row {row_num}: Required field '{col}' is empty")
-
-                    protein = row["protein"].strip()
-
-                    # Resolve base_map_dir relative to workspace_root
-                    base_map_dir = Path(row["base_map_dir"].strip())
-                    if not base_map_dir.is_absolute():
-                        base_map_dir = workspace_root / base_map_dir
-
-                    # Parse resolution as float
-                    try:
-                        resolution = float(row["resolution"])
-                        if resolution <= 0:
-                            raise ValueError("Resolution must be positive")
-                    except ValueError as e:
-                        raise ValueError(
-                            f"Row {row_num}: Invalid resolution value '{row['resolution']}': {e}"
-                        )
-
-                    # Structure pattern is optional
-                    structure_pattern = row.get("structure_pattern", "").strip()
-
-                    # Create ProteinConfig object
-                    config = cls(
-                        protein=protein,
-                        base_map_dir=base_map_dir,
-                        selection=row["selection"].split(";"),
-                        resolution=resolution,
-                        map_pattern=row["map_pattern"].strip(),
-                        structure_pattern=structure_pattern,
-                    )
-
-                    # Check for duplicate protein names
-                    if protein in protein_configs:
-                        logger.warning(
-                            f"Row {row_num}: Duplicate protein name '{protein}'. "
-                            "Overwriting previous entry."
-                        )
-
-                    protein_configs[protein] = config
-
-                except Exception as e:
+                    if not protein:
+                        raise ValueError("Required field 'protein' is empty")
+                    config = cls(protein=protein, selection=str(row["selection"] or "").split(";"))
+                except ValueError as e:
                     raise ValueError(f"Error processing row {row_num} in {csv_path}: {e}") from e
+                if protein in protein_configs:
+                    logger.warning(
+                        f"Row {row_num}: Duplicate protein name '{protein}'. "
+                        "Overwriting previous entry."
+                    )
+                protein_configs[protein] = config
 
         if not protein_configs:
             raise ValueError(f"No valid protein configurations found in {csv_path}")
 
         logger.info(f"Loaded {len(protein_configs)} protein configurations from {csv_path}")
         return protein_configs
+
+
+def load_map(
+    map_path: Path,
+    resolution: float,
+    canonical_unit_cell: bool = True,
+    selection_coords: np.ndarray | None = None,
+    padding: float = 0.0,
+) -> XMap:
+    """Load a density map, optionally cut down to the region around some coordinates.
+
+    The evaluation scripts pass the map and the resolution of a trial's row in
+    ``references.csv`` (a density map in ``Trial.experiment_files``, and ``Trial.resolution``).
+
+    Parameters
+    ----------
+    map_path
+        CCP4 or MRC map file.
+    resolution
+        Resolution of the map in Å.
+    canonical_unit_cell
+        Whether to reorder the map axes to the canonical unit cell.
+    selection_coords
+        Coordinates to extract the map around. The whole map is returned if unset.
+    padding
+        Margin in Å around ``selection_coords``.
+
+    Returns
+    -------
+    XMap
+        The map.
+    """
+    xmap = XMap.fromfile(str(map_path), resolution=resolution)
+    if canonical_unit_cell:
+        xmap = xmap.canonical_unit_cell()
+    if selection_coords is not None:
+        xmap = xmap.extract(selection_coords, padding=padding)
+    return xmap

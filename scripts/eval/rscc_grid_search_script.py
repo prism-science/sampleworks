@@ -15,15 +15,18 @@ search results.
 4. Aggregate and visualize results by ensemble size, guidance weight, and scaler type
 
 Depending on the GPU, --n-jobs=8-16 work well, and groups are spread round-robin across all
-visible GPUs. ``rscc`` is populated on success, and a row gets ``rscc=nan`` only when an error
-is caught (group setup, trial parsing, or during per-selection RSCC calculation), and the
-``error`` column holds the reason. A CUDA RuntimeError mid-worker may still cascade to other
-trials in that worker.
+visible GPUs. The results are written as an export (see ``scripts/eval/DATA_CONTRACT.md``): the
+``rscc`` table has one row per refined CIF and selection. A row has the status
+``error`` when an error is caught (group setup, trial parsing, or during per-selection RSCC
+calculation), and its ``reason`` column holds the message. A CUDA RuntimeError mid-worker may
+still cascade to other trials in that worker.
 """
 
 import argparse
 import copy
 import traceback
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -34,15 +37,26 @@ from biotite.structure import AtomArray, AtomArrayStack
 # Import local modules for density calculation
 from joblib import delayed, Parallel
 from loguru import logger
-from sampleworks.eval.constants import DEFAULT_SELECTION_PADDING
-from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
-from sampleworks.eval.grid_search_eval_utils import parse_eval_args, setup_evaluation_parameters
+from sampleworks.eval.constants import DEFAULT_SELECTION_PADDING, DENSITY_MAP_SUFFIXES
+from sampleworks.eval.eval_dataclasses import load_map, ProteinConfig, Reference, Trial
+from sampleworks.eval.export_utils import (
+    MetricStatus,
+    MetricTable,
+    Selection,
+    write_export,
+)
+from sampleworks.eval.grid_search_eval_utils import (
+    load_trial_tables,
+    parse_eval_args,
+    results_json_paths,
+    setup_evaluation_parameters,
+)
+from sampleworks.eval.loaders import load_evaluation_trials
 from sampleworks.eval.metrics import rscc
 from sampleworks.utils.atom_array_utils import (
     apply_selection,
     filter_to_common_atoms,
     has_author_columns,
-    parse_structure,
     remove_atoms_with_any_nan_coords,
     use_author_numbering,
 )
@@ -55,13 +69,12 @@ from sampleworks.utils.frame_transforms import (
     weighted_rigid_align_differentiable,
 )
 from sampleworks.utils.framework_utils import match_batch
+from sampleworks.utils.structure_parsing import parse_structure
 from sampleworks.utils.structure_utils import (
     get_asym_unit_from_structure,
     get_reference_structure_coords,
 )
-
-
-OccKey = tuple[tuple[str, float], ...]
+from sampleworks.utils.tracking import file_md5
 
 
 def parse_on_author_numbering(path: str | Path) -> AtomArray | AtomArrayStack:
@@ -86,34 +99,230 @@ def parse_on_author_numbering(path: str | Path) -> AtomArray | AtomArrayStack:
     return use_author_numbering(get_asym_unit_from_structure(structure))
 
 
+@dataclass
+class RsccGroup:
+    """Trials of one protein that are evaluated against the same density map of a reference.
+
+    Attributes
+    ----------
+    protein
+        Name of the protein in the protein configurations.
+    density_map
+        Density map of the reference, which RSCC is computed against.
+    density_map_id
+        ID of ``density_map`` in the ``files`` table of the export.
+    n_density_maps
+        Number of density maps of the reference.
+    reference_id
+        ID of the reference (the reference structure and its experimental data files) in
+        the export.
+    selection_coords
+        By selection, the coordinates of the selected atoms in the reference structures of
+        the protein. Shape ``(atoms, 3)``.
+    selection_ids
+        By selection, the ID of the selection in the export.
+    trials
+        The trials to evaluate.
+    """
+
+    protein: str
+    density_map: Path
+    density_map_id: str
+    n_density_maps: int
+    reference_id: str
+    selection_coords: dict[str, np.ndarray]
+    selection_ids: dict[str, str]
+    trials: list[Trial] = field(default_factory=list)
+
+
+def _unscored_row(
+    trial: Trial,
+    selection_id: str | None,
+    reference_id: str | None,
+    status: MetricStatus,
+    reason: str,
+) -> dict:
+    """Build the ``rscc`` row of a measurement that has no RSCC value.
+
+    ``selection_id`` and ``reference_id`` are ``None`` when the selection or the reference
+    could not be described, because a file of the reference is missing.
+    """
+    return {
+        "output_id": trial.output_id,
+        "selection_id": selection_id,
+        "reference_id": reference_id,
+        "status": status,
+        "reason": reason,
+    }
+
+
+def combine_density_map_rows(map_rows: dict[str, dict], n_density_maps: int) -> dict:
+    """Combine the rows of one refined CIF and selection into one row of the ``rscc`` table.
+
+    Parameters
+    ----------
+    map_rows
+        The row from ``process_group`` for each density map, by the ID of the map in the
+        ``files`` table.
+    n_density_maps
+        Number of density maps of the reference.
+
+    Returns
+    -------
+    dict
+        The row of the ``rscc`` table. ``rscc`` is a number if the reference has one density
+        map, and otherwise a dictionary with the RSCC by density map ID. A density map whose
+        calculation failed is left out. The row has the status ``error`` if every calculation
+        failed.
+    """
+    first_row = next(iter(map_rows.values()))
+    ids = {name: first_row[name] for name in ("output_id", "selection_id", "reference_id")}
+    rscc_by_map = {
+        density_map_id: row["rscc"]
+        for density_map_id, row in map_rows.items()
+        if row["status"] == MetricStatus.SUCCESS
+    }
+    if not rscc_by_map:
+        reason = "; ".join(sorted({row["reason"] for row in map_rows.values()}))
+        return {**ids, "status": MetricStatus.ERROR, "reason": reason}
+    value = next(iter(rscc_by_map.values())) if n_density_maps == 1 else rscc_by_map
+    return {**ids, "status": MetricStatus.SUCCESS, "rscc": value}
+
+
+@dataclass
+class RsccPlan:
+    """The RSCC calculations of a run, and what the export says about its trials.
+
+    Attributes
+    ----------
+    groups
+        The trials to evaluate, grouped by protein, reference and density map.
+    selections
+        The selections of the export.
+    references
+        The references of the export.
+    skipped_rows
+        The ``rscc`` rows of the measurements that cannot be attempted.
+    """
+
+    groups: dict[tuple[str, str, str], RsccGroup] = field(default_factory=dict)
+    selections: list[Selection] = field(default_factory=list)
+    references: list[Reference] = field(default_factory=list)
+    skipped_rows: list[dict] = field(default_factory=list)
+
+
+def plan_rscc(
+    all_trials: Sequence[Trial],
+    protein_configs: Mapping[str, ProteinConfig],
+    ref_coords: Mapping[tuple[str, str], np.ndarray],
+) -> RsccPlan:
+    """Group the trials by the density map they are evaluated against.
+
+    Parameters
+    ----------
+    all_trials
+        The trials of the run.
+    protein_configs
+        Protein configurations by protein.
+    ref_coords
+        By protein and selection, the coordinates of the selected atoms in the reference
+        structures of the protein. Shape ``(atoms, 3)``.
+
+    Returns
+    -------
+    RsccPlan
+        The groups to pass to ``process_group``, and a ``skipped`` row for each measurement
+        that is missing a required input. Side effect: an error is logged for each trial
+        that is skipped.
+    """
+    evaluation_trials = load_evaluation_trials(
+        sorted(all_trials, key=lambda t: (t.protein, t.protein_name)), protein_configs
+    )
+    plan = RsccPlan(
+        selections=evaluation_trials.selections, references=evaluation_trials.references
+    )
+    plan.skipped_rows = [
+        {**skipped.ids, "status": MetricStatus.SKIPPED, "reason": skipped.reason}
+        for skipped in evaluation_trials.skipped
+    ]
+    for trial_with_references in evaluation_trials.trials:
+        trial, reference_id = trial_with_references.trial, trial_with_references.reference_id
+        protein = trial_with_references.protein_config.protein
+        configured_selections = trial_with_references.protein_config.selection
+        selection_ids = {
+            selection: trial_with_references.selections[selection].selection_id
+            for selection in configured_selections
+        }
+        density_maps = [
+            path for path in trial.experiment_files if path.suffix in DENSITY_MAP_SUFFIXES
+        ]
+        if not density_maps:
+            reason = "no density map is listed for the trial"
+            logger.error(f"Skipping {trial.trial_dir}: {reason}")
+            plan.skipped_rows += [
+                _unscored_row(trial, selection_id, reference_id, MetricStatus.SKIPPED, reason)
+                for selection_id in selection_ids.values()
+            ]
+            continue
+        selection_coords = {
+            selection: ref_coords[(protein, selection)]
+            for selection in configured_selections
+            if (protein, selection) in ref_coords
+        }
+        plan.skipped_rows += [
+            _unscored_row(
+                trial,
+                selection_id,
+                reference_id,
+                MetricStatus.SKIPPED,
+                "no coordinates were found for the selection in the reference structure",
+            )
+            for selection, selection_id in selection_ids.items()
+            if selection not in selection_coords
+        ]
+        if not selection_coords:
+            continue
+        # Two copies of a map file have the same ID and are evaluated once.
+        density_maps_by_id = {file_md5(density_map): density_map for density_map in density_maps}
+        # A trial with several density maps is evaluated against each of them.
+        for density_map_id, density_map in density_maps_by_id.items():
+            group = plan.groups.setdefault(
+                (protein, reference_id, density_map_id),
+                RsccGroup(
+                    protein,
+                    density_map,
+                    density_map_id,
+                    len(density_maps_by_id),
+                    reference_id,
+                    selection_coords,
+                    selection_ids,
+                ),
+            )
+            group.trials.append(trial)
+    return plan
+
+
 def process_group(
-    trials: list[Trial],
-    protein: str,
+    group: RsccGroup,
     protein_config: ProteinConfig,
-    group_ref_coords: dict[str, np.ndarray],
-    base_map_path: Path,
     group_index: int,
     selected_residues_only: bool = False,
 ) -> list[dict]:
     """
-    Process all trials sharing one (protein, occ_key) group.
+    Process all trials of one protein that are evaluated against the same reference structure
+    and density map (one row of ``references.csv``).
 
     Loads the base map, builds the transformer, and parses the reference
     structure exactly once. Returns one row per (trial, valid selection),
-    with ``rscc=nan`` and ``error`` populated on failure.
+    with the status ``error`` and the message in ``reason`` on failure. ``main`` combines the
+    rows from each density map in a given reference into one export row.
 
     Parameters
     ----------
-    trials : list[Trial]
-        The trials to process.
-    protein : str
-        The protein name.
+    group : RsccGroup
+        The trials to process, and the reference they are evaluated against.
     protein_config : ProteinConfig
         The protein configuration.
-    group_ref_coords : dict[str, np.ndarray]
-        The reference coordinates for the group.
-    base_map_path : Path
-        The path to the base map.
     group_index : int
         Position of this group in the dispatch order; used to round-robin the
         group onto one of the available GPUs.
@@ -126,15 +335,25 @@ def process_group(
     Returns
     -------
     list[dict]
-        A list of dictionaries populating the ``rscc`` and ``error`` fields for each trial.
+        One row per trial and selection, with the RSCC against the density map of the group.
 
     Raises
     ------
     ValueError
         If the base map cannot be loaded.
     """
+    trials = group.trials
+    protein = group.protein
+    group_ref_coords = group.selection_coords
+    base_map_path = group.density_map
     valid_selections = [s for s in protein_config.selection if s in group_ref_coords]
     rows: list[dict] = []
+
+    def error_row(trial: Trial, selection: str, error: Exception) -> dict:
+        selection_id = group.selection_ids[selection]
+        return _unscored_row(
+            trial, selection_id, group.reference_id, MetricStatus.ERROR, str(error)
+        )
 
     # Spread groups across available GPUs round-robin (CPU fallback if none). Device count is
     # read in each worker so the parent never initializes CUDA before joblib forks.
@@ -145,12 +364,9 @@ def process_group(
     try:
         # Load base map for canonical unit cell,
         # don't overwrite the base map with selection map--we'll use the full map later too.
-        base_xmap = protein_config.load_map(
-            base_map_path,
-            resolution=trials[0].resolution,
-        )
-        if base_xmap is None:
-            raise ValueError(f"Failed to load base map from {base_map_path}")
+        if trials[0].resolution is None:
+            raise ValueError(f"No resolution is listed for the reference map of {protein}")
+        base_xmap = load_map(base_map_path, trials[0].resolution)
 
         # The transformer is the differentiable forward model that turns atomic coordinates
         # into an electron-density map on this base map's grid, built once per group and reused.
@@ -158,13 +374,9 @@ def process_group(
 
         # Load the reference structure (used to align refined structures so the calculated
         # maps line up with the base map, for a correct RSCC calculation).
-        ref_path = trials[0].input_structure_path or protein_config.get_reference_structure_path(
-            trials[0].altloc_occupancies
-        )
+        ref_path = trials[0].reference_structure_path
         if ref_path is None:
-            raise ValueError(
-                f"Could not find reference structure for occupancy {trials[0].altloc_occupancies}"
-            )
+            raise ValueError(f"No reference structure is listed for {trials[0].protein_name}")
         # parse_structure() returns only the first altloc. A multi-model ensemble reference
         # holds one conformer per model; keep the first, the same conformer.
         ref_atom_array = parse_on_author_numbering(ref_path)
@@ -176,14 +388,7 @@ def process_group(
         logger.error(f"  Traceback: {traceback.format_exc()}")
         for trial in trials:
             for selection in valid_selections:
-                row = trial.__dict__.copy()
-                row.update(
-                    selection=selection,
-                    error=str(e),
-                    rscc=np.nan,
-                    base_map_path=base_map_path,
-                )
-                rows.append(row)
+                rows.append(error_row(trial, selection, e))
         return rows
 
     extracted_base_cache: dict[str, np.ndarray] = {}
@@ -269,14 +474,7 @@ def process_group(
             logger.error(f"ERROR processing trial {trial.trial_dir}: {e}")
             logger.error(f"  Traceback: {traceback.format_exc()}")
             for selection in valid_selections:
-                row = trial.__dict__.copy()
-                row.update(
-                    selection=selection,
-                    error=str(e),
-                    rscc=np.nan,
-                    base_map_path=base_map_path,
-                )
-                rows.append(row)
+                rows.append(error_row(trial, selection, e))
             continue
 
         # Per selection, extract base region (cache) + computed region, compute RSCC
@@ -285,8 +483,11 @@ def process_group(
             # we will use them to limit the region that we extract from the target ("base") and
             # predicted map computed from the predicted ensemble of structures.
             sel_coords = group_ref_coords[selection]
-            row = trial.__dict__.copy()
-            row.update(selection=selection, error=None, base_map_path=base_map_path)
+            row: dict = {
+                "output_id": trial.output_id,
+                "selection_id": group.selection_ids[selection],
+                "reference_id": group.reference_id,
+            }
             try:
                 extracted_base = extracted_base_cache.get(selection)
                 if extracted_base is None:
@@ -319,10 +520,10 @@ def process_group(
 
                 # Calculate RSCC on extracted regions
                 row["rscc"] = rscc(extracted_base, extracted_computed)
+                row["status"] = MetricStatus.SUCCESS
             except Exception as e:
                 logger.error(f"ERROR processing {trial.trial_dir} selection {selection}: {e}")
-                row["error"] = str(e)
-                row["rscc"] = np.nan  # this is the default, but better to be explicit.
+                row = error_row(trial, selection, e)
             rows.append(row)
 
     return rows
@@ -335,8 +536,19 @@ def main(args: argparse.Namespace):
     ref_coords: dict[tuple[str, str], np.ndarray] = {}
     for protein_key, protein_config in protein_configs.items():
         # NOTE THAT THIS will be by default include all altlocs, as we use them to create a mask
-        # for where to judge the maps' correlation.
-        protein_ref_coords = get_reference_structure_coords(protein_config, protein_key)
+        # for where to judge the maps' correlation. The mask covers every reference structure
+        # listed for the protein. All occupancies of a protein share one mask.
+        reference_structure_paths = sorted(
+            {
+                trial.reference_structure_path
+                for trial in all_trials
+                if trial.reference_structure_path is not None
+                and trial.protein.upper() == protein_key.upper()
+            }
+        )
+        protein_ref_coords = get_reference_structure_coords(
+            reference_structure_paths, protein_config.selection, protein_key
+        )
         if protein_ref_coords is not None:
             for selection in protein_ref_coords.keys():
                 ref_coords[(protein_key, selection)] = protein_ref_coords[selection]
@@ -347,96 +559,60 @@ def main(args: argparse.Namespace):
         "Note: RSCC is computed on the region around altloc residues (defined by selection)"
     )
 
-    # Sort so all trials sharing a (protein, occ_key) are contiguous, then build groups.
-    # Resolve protein name once per group and slice ref_coords for each protein.
-    groups: list[tuple[str, list[Trial], Path, dict[str, np.ndarray]]] = []
-    group_index: dict[tuple[str, OccKey, Path | None], int] = {}
-    for trial in sorted(all_trials, key=lambda t: (t.protein, t.occ_key)):
-        if trial.protein in protein_configs:
-            protein = trial.protein
-        elif trial.protein.upper() in protein_configs:
-            protein = trial.protein.upper()
-        else:
-            logger.warning(f"Skipping protein with no configuration: {trial.protein}")
-            continue
-        key = (protein, trial.occ_key, trial.density_path)
-        idx = group_index.get(key)
-        if idx is None:
-            protein_config = protein_configs[protein]
-            base_map_path = trial.density_path or protein_config.get_base_map_path_for_occupancy(
-                trial.altloc_occupancies
-            )
-            if base_map_path is None:
-                logger.warning(
-                    f"Skipping group {protein}/{trial.altloc_occupancies}: base map not found"
-                )
-                group_index[key] = -1
-                continue
-            group_ref_coords = {
-                s: ref_coords[(protein, s)]
-                for s in protein_config.selection
-                if (protein, s) in ref_coords
-            }
-            dropped_selections = [
-                s for s in protein_config.selection if (protein, s) not in ref_coords
-            ]
-            if dropped_selections:
-                logger.warning(
-                    f"[{protein}] skipping {len(dropped_selections)} selection(s) with no "
-                    f"reference coords: {dropped_selections}"
-                )
-            if not group_ref_coords:
-                logger.warning(
-                    f"Skipping group {protein}/{trial.altloc_occupancies}: "
-                    f"no reference structure for any configured selection"
-                )
-                group_index[key] = -1
-                continue
-            group_index[key] = len(groups)
-            groups.append((protein, [trial], base_map_path, group_ref_coords))
-        elif idx >= 0:
-            groups[idx][1].append(trial)
-
+    plan = plan_rscc(all_trials, protein_configs, ref_coords)
     group_results = Parallel(n_jobs=args.n_jobs, verbose=10)(
         delayed(process_group)(
-            trials,
-            protein,
-            protein_configs[protein],
-            group_ref_coords,
-            base_map_path,
-            i,
+            group,
+            protein_configs[group.protein],
+            group_index,
             selected_residues_only=args.selected_residues_only,
         )
-        for i, (protein, trials, base_map_path, group_ref_coords) in enumerate(groups)
+        for group_index, group in enumerate(plan.groups.values())
     )
-    results = [row for rows in group_results for row in rows]
+    # By refined CIF and selection: the row for each density map of the reference, by map ID.
+    rows_by_density_map: dict[tuple[str, str], dict[str, dict]] = {}
+    n_density_maps: dict[tuple[str, str], int] = {}
+    for group, group_rows in zip(plan.groups.values(), group_results, strict=True):
+        for row in group_rows:
+            key = (row["output_id"], row["selection_id"])
+            rows_by_density_map.setdefault(key, {})[group.density_map_id] = row
+            n_density_maps[key] = group.n_density_maps
+    rows = plan.skipped_rows + [
+        combine_density_map_rows(map_rows, n_density_maps[key])
+        for key, map_rows in rows_by_density_map.items()
+    ]
 
-    logger.info(f"\nCompleted RSCC calculation for {len(results)} trials")
+    logger.info(f"\nCompleted RSCC calculation: {len(rows)} rows")
+    write_export(
+        args.output_dir,
+        load_trial_tables(results_json_paths(args)),
+        job="rscc",
+        version=1,
+        settings={
+            "selected_residues_only": args.selected_residues_only,
+            "selection_padding": DEFAULT_SELECTION_PADDING,
+        },
+        metrics=[
+            MetricTable(
+                name="rscc",
+                version=1,
+                ids=("output_id", "selection_id", "reference_id"),
+                values={"rscc": "float64 or JSON dictionary"},
+                rows=rows,
+            )
+        ],
+        selections=plan.selections,
+        references=plan.references,
+        strict=args.strict,
+    )
 
-    # Create DataFrame from results
-    df = pd.DataFrame(results)
-    df.to_csv(args.grid_search_results_path / "rscc_results.csv", index=False)
-
-    if not df.empty:
-        # Remove error column for display if present
-        drop_cols = [
-            "trial_dir",
-            "refined_cif_path",
-            "base_map_path",
-            "error",
-            "protein_dir_name",
-        ]
-
-        logger.info("Results Summary:")
-        logger.info(df.drop(drop_cols, axis=1).head(20).to_string())  # noqa
-
-        logger.info("\n\nSummary Statistics by Protein, Scaler, and Loss:")
-        summary = (
-            df.groupby(["protein", "scaler", "loss_type"])["rscc"]
-            .agg(["count", "mean", "std", "min", "max"])
-            .round(4)
-        )
-        logger.info(summary)
+    if rows:
+        results = pd.DataFrame(rows)
+        logger.info(f"Rows by status:\n{results['status'].value_counts().to_string()}")
+        if "rscc" in results:
+            # A trial with several density maps has a dictionary, which is left out here.
+            rscc_values = pd.to_numeric(results["rscc"].where(results["rscc"].map(np.isscalar)))
+            logger.info(f"RSCC summary:\n{rscc_values.describe().round(4).to_string()}")
 
 
 if __name__ == "__main__":

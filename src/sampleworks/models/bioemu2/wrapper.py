@@ -31,6 +31,8 @@ from torch import Tensor
 
 from sampleworks.models.protocol import GenerativeModelInput
 from sampleworks.utils.framework_utils import match_batch
+from sampleworks.utils.guidance_constants import StructurePredictor
+from sampleworks.utils.msa import MSAManager
 
 
 SamplingMode = Literal["equilibrium", "structure"]
@@ -42,7 +44,6 @@ _POLYMER_ENTITIES = {
 }
 
 # B-factor for model atoms; reconciliation replaces it with the input's where an atom matches.
-# TODO(#534): atoms with no input match keep it without a warning, as in the other wrappers.
 _DEFAULT_B_FACTOR = 20.0
 
 
@@ -57,8 +58,8 @@ class BioEmu2Config:
         conformational ensemble; ``"structure"`` predicts a single folded state.
     msa_path : str | Path | dict | None
         A3M file for every protein chain, a ``{chain_id: path}`` mapping, or a JSON
-        file holding that mapping. ``None`` fetches MSAs from the ColabFold server when
-        ``use_msa_server`` is True.
+        file holding that mapping. ``None`` fetches MSAs from the MSA server (ColabFold)
+        through the wrapper's ``MSAManager`` when ``use_msa_server`` is True.
     use_msa_server : bool
         When False and no ``msa_path`` is given, use single-sequence MSAs
         (offline, lower quality).
@@ -322,7 +323,41 @@ def model_atom_array_from_topology(topology: mdtraj.Topology, structure: dict) -
     return atom_array
 
 
-def resolve_msa(system: System, config: BioEmu2Config) -> MSA:
+def _protein_chain_sequences(system: System) -> dict[str, str]:
+    """Map each protein chain id in ``system`` to its sequence."""
+    return {
+        chain_id: entity.sequence
+        for entity in system.entities
+        if isinstance(entity, Protein)
+        for chain_id in entity.asym_ids
+    }
+
+
+def _fetch_msa(system: System, msa_manager: MSAManager) -> MSA:
+    """Fetch, or read from the shared MSA cache, an alignment for every protein chain.
+
+    Chains with identical sequences (homomers) are searched once and share that alignment.
+    """
+    chain_sequences = _protein_chain_sequences(system)
+    if not chain_sequences:
+        return MSA({})
+    representative_chain: dict[str, str] = {}
+    for chain_id, sequence in chain_sequences.items():
+        representative_chain.setdefault(sequence, chain_id)
+    unique_sequences = {chain_id: sequence for sequence, chain_id in representative_chain.items()}
+    a3m_paths = msa_manager.get_msa(
+        unique_sequences, "greedy", structure_predictor=StructurePredictor.BIOEMU2
+    )
+    return load_a3m_msa(
+        system,
+        {
+            chain_id: a3m_paths[representative_chain[sequence]]
+            for chain_id, sequence in chain_sequences.items()
+        },
+    )
+
+
+def resolve_msa(system: System, config: BioEmu2Config, msa_manager: MSAManager) -> MSA:
     """Get the MSA BioEmu2's trunk needs for the system's protein chains.
 
     Parameters
@@ -331,12 +366,14 @@ def resolve_msa(system: System, config: BioEmu2Config) -> MSA:
         BioEmu2 system.
     config : BioEmu2Config
         Supplies ``msa_path`` and ``use_msa_server``.
+    msa_manager : MSAManager
+        Fetches and caches MSAs when no ``msa_path`` is given and ``use_msa_server`` is True.
 
     Returns
     -------
     MSA
-        Alignments loaded from ``msa_path``, fetched from ColabFold (cached under
-        ``BIOEMU2_MSA_CACHE``), or single-sequence alignments when offline.
+        Alignments loaded from ``msa_path``, fetched through ``msa_manager`` (and kept in
+        the MSA cache the other models share), or single-sequence alignments when offline.
     """
     msa_path = config.msa_path
     if isinstance(msa_path, (str, Path)) and Path(msa_path).suffix == ".json":
@@ -347,14 +384,12 @@ def resolve_msa(system: System, config: BioEmu2Config) -> MSA:
     if msa_path is not None:
         return get_msa(system, source=Path(msa_path))
     if config.use_msa_server:
-        return get_msa(system)
+        return _fetch_msa(system, msa_manager)
 
     return MSA(
         {
-            chain_id: f">query\n{entity.sequence}\n"
-            for entity in system.entities
-            if isinstance(entity, Protein)
-            for chain_id in entity.asym_ids
+            chain_id: f">query\n{sequence}\n"
+            for chain_id, sequence in _protein_chain_sequences(system).items()
         }
     )
 
@@ -368,6 +403,7 @@ class BioEmu2Wrapper:
         device: torch.device | str | None = None,
         precision: str = "bf16-mixed",
         model=None,
+        msa_manager: MSAManager | None = None,
     ):
         """
         Parameters
@@ -382,6 +418,9 @@ class BioEmu2Wrapper:
         model : optional
             A model loaded by another ``BioEmu2Wrapper``, reused instead of loading
             the checkpoint again.
+        msa_manager : MSAManager | None
+            Fetches and caches MSAs for structures that use the MSA server. Defaults to an
+            ``MSAManager`` on the shared cache.
         """
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -398,6 +437,7 @@ class BioEmu2Wrapper:
                 matmul_precision=matmul_precision,
             )
         self.model = model
+        self.msa_manager = msa_manager if msa_manager is not None else MSAManager()
 
     @property
     def device(self) -> torch.device:
@@ -422,7 +462,7 @@ class BioEmu2Wrapper:
             raise ValueError("structure must contain 'asym_unit' key")
 
         system = system_from_structure(structure)
-        msa = resolve_msa(system, config)
+        msa = resolve_msa(system, config, self.msa_manager)
         embeddings = self.model.embed(system, msa=msa, mode=config.mode)
         topology, batch = prepare_sampling_inputs(system, device=self.device)
         # Single-device inference always yields a plain StaticContext.

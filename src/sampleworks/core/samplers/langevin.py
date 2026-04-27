@@ -77,6 +77,29 @@ if TYPE_CHECKING:
     from sampleworks.core.scalers.protocol import StepScalerProtocol
 
 
+def _clip_norm_per_structure(
+    vectors: Float[torch.Tensor, "*batch atoms 3"], max_norm: float
+) -> Float[torch.Tensor, "*batch atoms 3"]:
+    """Scale down each structure's vectors whose norm exceeds ``max_norm``.
+
+    Parameters
+    ----------
+    vectors
+        Per-atom vectors of one or more structures.
+    max_norm
+        Largest allowed norm, taken over all atoms and coordinates of one structure.
+
+    Returns
+    -------
+    torch.Tensor
+        A new tensor, same shape as ``vectors``, with each structure's norm at most
+        ``max_norm`` and its direction unchanged.
+    """
+    norms = torch.linalg.norm(vectors, dim=(-1, -2), keepdim=True)  # (*batch, 1, 1)
+    # A zero norm gives an infinite ratio, which the clamp turns into 1 rather than NaN.
+    return vectors * torch.clamp(max_norm / norms, max=1.0)
+
+
 @dataclass(frozen=True, slots=True)
 class LangevinSchedule(SamplerSchedule):
     """Noise schedule for :class:`AnnealedLangevinSampler`.
@@ -168,6 +191,15 @@ class LangevinSamplerConfig:
         Whether to rescale the guidance direction to match the magnitude of
         the base (temperature-scaled score) update, matching
         ``EDMSamplerConfig``.
+    max_guidance_norm
+        If set, clip each structure's guidance term to this norm (over all atoms and
+        coordinates) after the guidance weight, ``scale_guidance_to_diffusion`` and the
+        ``1 / sigma`` factor are applied, and before the SDE drift coefficients. This follows
+        the ``max_norm`` of Chroma's ``ProClassConditioner``, which clips the weighted
+        conditioner gradient before it joins the score; Chroma takes one norm over the whole
+        batch, but here each ensemble member is clipped on its own. Combined with
+        ``scale_guidance_to_diffusion=False`` this gives Chroma's scale-then-clip guidance.
+        ``None`` (default) disables clipping.
     device
         Torch device for schedule tensor allocation.
     """
@@ -182,6 +214,7 @@ class LangevinSamplerConfig:
     augmentation: bool = True
     align_to_input: bool = True
     scale_guidance_to_diffusion: bool = True
+    max_guidance_norm: float | None = None
     device: str | torch.device = "cpu"
 
     def __post_init__(self) -> None:
@@ -189,6 +222,8 @@ class LangevinSamplerConfig:
             raise ValueError(f"inverse_temperature ({self.inverse_temperature}) must be positive")
         if self.langevin_factor < 0:
             raise ValueError(f"langevin_factor ({self.langevin_factor}) must be non-negative")
+        if self.max_guidance_norm is not None and self.max_guidance_norm <= 0:
+            raise ValueError(f"max_guidance_norm ({self.max_guidance_norm}) must be positive")
         if self.sde_mode not in ("reverse_sde", "langevin", "ode"):
             raise ValueError(
                 f"sde_mode ({self.sde_mode}) must be 'reverse_sde', 'langevin' or 'ode'"
@@ -317,9 +352,9 @@ class AnnealedLangevinSampler:
         """
         self.check_schedule(schedule)
 
-        t_hat = schedule.t_hat[step_index]  # ty: ignore[unresolved-attribute]
-        dt = schedule.dt[step_index]  # ty: ignore[unresolved-attribute]
-        total_steps = len(schedule.sigma_t)  # ty: ignore[unresolved-attribute]
+        t_hat = schedule.t_hat[step_index]  # ty: ignore[missing-attribute]
+        dt = schedule.dt[step_index]  # ty: ignore[missing-attribute]
+        total_steps = len(schedule.sigma_t)  # ty: ignore[missing-attribute]
 
         return StepParams(
             step_index=step_index,
@@ -443,6 +478,10 @@ class AnnealedLangevinSampler:
             einx.multiply("b, b n c -> b n c", guidance_weight, guidance_direction)
             / context.t_effective
         )
+        if self.config.max_guidance_norm is not None:
+            scaled_delta_contribution = _clip_norm_per_structure(
+                scaled_delta_contribution, self.config.max_guidance_norm
+            )
 
         return torch.as_tensor(scaled_delta_contribution), loss
 

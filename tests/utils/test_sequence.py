@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from biotite.structure import get_residue_count
-from sampleworks.utils.atom_array_utils import make_normalized_atom_id, parse_structure
+from sampleworks.utils.atom_array_utils import make_normalized_atom_id
 from sampleworks.utils.sequence import (
     align_sequences,
     align_to_sequence,
@@ -13,6 +13,7 @@ from sampleworks.utils.sequence import (
     infer_sequence_override,
     validate_seq_with_error,
 )
+from sampleworks.utils.structure_parsing import parse_structure
 
 
 @pytest.mark.parametrize("stacked", [False, True])

@@ -204,10 +204,10 @@ class TestFeaturize:
         seq_5i09_deposited : str
             Full deposited sequence including the unobserved residues.
         """
-        from sampleworks.utils.atom_array_utils import parse_structure
         from sampleworks.utils.guidance_constants import GuidanceType
         from sampleworks.utils.guidance_script_utils import save_trajectory
         from sampleworks.utils.sequence import apply_sequence_override
+        from sampleworks.utils.structure_parsing import parse_structure
 
         structure = apply_sequence_override(structure_5i09_density, seq_5i09_deposited)
         annotated = annotate_structure_for_protpardelle(structure)
@@ -572,6 +572,7 @@ class TestAtom37RoundTrip:
         x_atom37 = torch.randn(1, num_residues, 37, 3, dtype=torch.float64, requires_grad=True)
         out = _convert_atom37_to_flat(x_atom37, res_idx, atom_idx)
         out.sum().backward()
+        assert x_atom37.grad is not None
 
         # Each atom is gathered from a distinct slot exactly once -> unit gradient
         # at gathered slots, zero elsewhere.

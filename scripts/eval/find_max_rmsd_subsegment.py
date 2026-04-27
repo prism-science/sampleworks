@@ -126,9 +126,7 @@ def _process_structure(
 
         out: dict = {
             "protein": protein,
-            "structure_pattern": row.get("structure_pattern", ""),
-            "map_pattern": row.get("map_pattern", ""),
-            "base_map_dir": row.get("base_map_dir", ""),
+            "structure": row.get("structure", ""),
             "resolution": row.get("resolution", ""),
             "original_selection": sel_str,
         }
@@ -182,9 +180,7 @@ def main(args: argparse.Namespace) -> None:
                 [
                     "protein",
                     "selection",
-                    "structure_pattern",
-                    "map_pattern",
-                    "base_map_dir",
+                    "structure",
                     "resolution",
                 ]
             )
@@ -194,9 +190,7 @@ def main(args: argparse.Namespace) -> None:
             detail_df.groupby("protein", sort=False)
             .agg(
                 selection=("selection", lambda s: ";".join(s)),
-                structure_pattern=("structure_pattern", "first"),
-                map_pattern=("map_pattern", "first"),
-                base_map_dir=("base_map_dir", "first"),
+                structure=("structure", "first"),
                 resolution=("resolution", "first"),
             )
             .reset_index()
@@ -220,13 +214,13 @@ if __name__ == "__main__":
         type=Path,
         required=True,
         help="Output CSV from find_altloc_selections.py (columns: protein, selection, "
-        "structure_pattern, map_pattern, base_map_dir, resolution).",
+        "structure, resolution).",
     )
     parser.add_argument(
         "--cif-root",
         type=Path,
         default=None,
-        help="Root directory to resolve structure_pattern entries against.",
+        help="Root directory to resolve relative structure paths against.",
     )
     parser.add_argument("--output-file", type=Path, required=True)
     parser.add_argument(

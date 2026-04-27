@@ -1,5 +1,8 @@
 # Evaluation of SampleWorks Grid Search Results
 
+An export is the folder one `run_analysis` job writes: `manifest.json` and one table file per
+observational unit. The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md).
+
 # External software requirements
 ## tortoize
 SampleWorks relies on tortoize to compute backbone and sidechain dihedral angle outliers.
@@ -19,44 +22,59 @@ running, raising an error if it is not available.
 
 # Running the evaluations
 ## Preparing the output CIF files
-As of this writing, Sampleworks outputs CIF files that primarily contain the output atomic
-coordinates, and not the additional information that many programs, like `tortoize` and
-`phenix.clashscore`, require. Furthermore, many protein structure predictors effectively
-renumber residues. Since our metrics are frequently calculated by comparing selections of atoms or
-residues, we must align to the original _sequence_ of the protein as well. Future versions of
-Sampleworks will handle these issues automatically. For direct script invocation, you should run
-the script `scripts/patch_output_cif_files.py`. This will use the original PDB inputs to
-reconstruct proper output CIF files that are numbered correctly and have all necessary metadata to
-reconstruct the protein structure correctly.
+Older versions of Sampleworks required running `scripts/patch_output_cif_files.py` on the output
+CIF files before evaluation. This is no longer needed. `refined.cif` is now written with the
+residue numbering and metadata of the original PDB entry.
 
-The `run_analysis` presets automate this step for the `analyze_grid_search`, `all`, and `external_tools`
-presets: a sequential `patch_outputs` pre-job runs before evaluation jobs and writes
-`refined-patched.cif` files. Override `PATCH_INPUT_PDB_PATTERN`, `PATCH_RCSB_PATTERN`,
-`PATCH_CIF_PATTERN`, or `PATCH_DEPTH` if your input or output layout differs.
+## Which trials are evaluated
+The evaluation scripts read the results of a `sampleworks` run via `results.json` (see
+[GRID_SEARCH.md](../../GRID_SEARCH.md)). They score the recorded `refined.cif` from `results.json` from each trial. Failed trials and trials not in the provided `results.json` are not scored.
 
-You can run the following command, which assumes:
-- your sampleworks output is stored in `/home/ubuntu/grid_search_results`,
-- the output is organized by RCSB PDB ID in directories like `/home/ubuntu/grid_search_results/1VME/...`,
-  see the `--rcsb-pattern` argument which is a regex to match the RCSB PDB ID
-- the input PDB cif files are stored in `/home/ubuntu/grid_search_inputs` as required for running the
-  the grid search (see GRID_SEARCH.md). The files will have paths like, e.g.,
-  `/home/ubuntu/grid_search_inputs/1VME/1VME_original.cif`. See also the `--input-pdb-pattern`
-  argument, which is a python format string which must use the `pdb_id` variable to refer to the
-  RCSB PDB ID.
+## What each trial is scored against
+The grid search writes `references.csv` next to `results.json`. It has one row per protein name,
+with these columns:
+- `protein_name`, the name of the protein provided to the grid search, e.g. `1VME_0.5occA_0.5occB`.
+- `protein`, generally the RCSB id.
+- `structure`, the reference structure used for comparisons/alignments in each script.
+- `experiment_files`, the experimental data files (e.g. a density map or an MTZ file), as a JSON
+  list of paths, e.g. `["/data/1vme.ccp4", "/data/1vme.mtz"]`. This is a JSON list even for one file. RSCC
+  is computed against each density map (`.map, .mrc, .ccp4`) in the list.
+- `resolution`, map resolution in Å.
+- `altloc_occupancies`, the occupancies used to generate a synthetic map, as JSON. The grid search
+  takes these from the trial's `altloc_occupancies` input (see below). For a multi-model
+  reference structure (see below), the keys must be `model_0`, `model_1` and so on, e.g.
+  `{"model_0": 0.5, "model_1": 0.5}`. With other keys, such as `A` and `B`, the
+  `reference_occupancy` rows are `skipped` and an error is logged. Edit the cell in a copy of
+  `references.csv` to fix this. If the cell is empty, every model gets the same occupancy.
 
-```shell
-pixi run -e analysis python scripts/patch_output_cif_files.py \
-  --input-dir /home/ubuntu/grid_search_results \
-  --rcsb-pattern 'grid_search_results/(pdb_[A-Za-z0-9]{8}|[0-9][A-Za-z0-9]{3})/...' \
-  --cif-pattern 'refined.cif' \
-  --grid-search-input-dir /home/ubuntu/grid_search_inputs \
-  --input-pdb-pattern '{pdb_id}/{pdb_id}_original.cif'
-```
+By default, each row is filled with the structure and the experimental data used to guide the
+protein, so you can run the evaluation scripts straight away. To score against a different
+structure or different data, copy `references.csv` to a new file, edit the copy, and pass it to the
+evaluation scripts with `--references-csv`.
 
-This script searches recursively for all CIF files under the input directory, by default up to 4
-levels deep. If you organize the output more deeply, you can specify the depth with the `--depth`
-argument. It will output a patched CIF files named `refined-patched.cif` along each original `refined.cif`
-file. These `refined-patched.cif` files can be used as input to the remaining evaluation scripts.
+A row is added when the first trial for a given `protein_name` finishes, and is not changed afterwards. If a
+later trial with the same `protein_name` is run with different files (e.g. a rerun into the same
+output directory with another map), the row is kept and a warning is logged. To evaluate such
+trials against their own files, use a new output directory or pass an edited copy.
+
+A reference structure takes one of two forms:
+- **Single model with altlocs** (e.g. most structures deposited in the current PDB).
+- **Multi-model ensemble** (e.g. from the synthetic_sampleworks preprocessing pipeline), one conformer
+  per model, labelled `model_<i>`. All models share one `altloc_id` annotation (enforced by
+  `AtomArrayStack`), used as a flag rather than an identifier: blank on the anchor atoms every conformer
+  shares, non-blank (e.g. `X`) elsewhere. Only blank vs. non-blank matters. Anchor atoms' coordinates
+  may differ slightly (e.g. after per-conformer relaxation) across models.
+
+  How the evaluation scripts use this altloc annotation in multi-model reference structure:
+  - LDDT scores each reference conformer (anchors plus the selection) by interatomic distances, so no
+    superposition is needed.
+  - RMSD superimposes on all common atoms of that conformer, then reports RMSD over the selection.
+  - RSCC aligns to the first model, matching the single-model case where only the first altloc is kept.
+  - `find_altloc_selections.py` takes contiguous runs of non-blank altloc residues as the altloc spans.
+  - `classify_altloc_regions.py` and `find_max_rmsd_subsegment.py` compare every pair of models and
+    report pairs as `model_i-model_j` instead of pairs of altloc IDs like `A-B`.
+
+See `build_reference_frames` in `sampleworks/eval/grid_search_eval_utils.py` for more details.
 
 ## Running the scripts
 Selection strings in the protein configuration CSV are in author numbering, the `auth_asym_id` and
@@ -83,24 +101,23 @@ run_analysis --list
 run_analysis analyze_grid_search --jobs rscc,lddt,bond_geometry
 run_analysis altloc_find
 run_analysis altloc_classify
-run_analysis analyze_grid_search --jobs rscc --set defaults.PATCH_INPUT_PDB_PATTERN='{pdb_id}/{pdb_id}_original.cif'
 ```
 
-The `analyze_grid_search`, `all`, and `external_tools` presets run the CIF patching pre-step before these
-evaluation scripts. If you run the scripts directly, run `scripts/patch_output_cif_files.py` first
-or point `--target-filename` at files that already contain the required metadata. If patched CIFs
-already exist, add `--skip-pre-jobs` to rerun the analyses without repeating the patching step.
+The presets use the `results.json` in `GRID_SEARCH_RESULTS_DIR` and in each of its subdirectories
+(`run_experiments` writes one subdirectory per grid search). Each job writes its files to
+`<results dir>/analysis/<job>`.
 
-For direct script invocation, the equivalent command shape is:
+For direct script invocation, you can run the following command, which assumes:
+- your sampleworks output is stored in `/home/ubuntu/grid_search_results`, with the `results.json`
+  and `references.csv` written by the grid search (see GRID_SEARCH.md),
+- the selections to evaluate are in `/home/ubuntu/protein_analysis_config.csv`, see the
+  `--protein-configs-csv` argument below.
 
 ```shell
 pixi run -e analysis python scripts/eval/<script> \
---grid-search-results-path /home/ubuntu/grid_search_results \
---grid-search-inputs-path /home/ubuntu/grid_search_inputs \
---target-filename 'refined-patched.cif' \
---depth 4 \
+--results-json /home/ubuntu/grid_search_results/results.json \
+--output-dir /home/ubuntu/grid_search_results/analysis/<job> \
 --protein-configs-csv /home/ubuntu/protein_analysis_config.csv \
---occupancies 0.0 0.25 0.5 0.75 1.0 \
 --n-jobs 16
 ```
 Run directly, the scripts log only to the terminal (`run_analysis` already saves each job's output
@@ -112,13 +129,24 @@ pixi run -e analysis python scripts/eval/<script> ... &> <script>.log           
 pixi run -e analysis python scripts/eval/<script> ... 2>&1 | tee <script>.log    # file and terminal
 ```
 
-The `--occupancies` argument is a list of occupancy values to evaluate, which should correspond to
-what you used in the grid search.
+The `--results-json` argument takes one `results.json` per grid search. A value can be a glob
+pattern, such as `'results/*/results.json'`.
+
+The `--references-csv` argument is for an edited copy of `references.csv`, described above. Without it,
+the scripts use the default `references.csv` next to each `results.json`.
+
+Occupancy belongs to the reference, not to the trial. For a synthetic map, the occupancies are the
+`altloc_occupancies` cell of the protein's row in `references.csv`. The grid search fills that cell
+from the `altloc_occupancies` column of its proteins CSV, or from `--altloc-occupancies` for a single
+`sampleworks-guidance` run (see [GRID_SEARCH.md](../../GRID_SEARCH.md)). When the cell is empty, as
+it usually is for experimental data, the occupancies are read from the reference structure. The
+protein name is never parsed for occupancies.
 
 The `--n-jobs` argument is the number of parallel jobs to run; it is not used by all scripts yet but
 speeds some up considerably, especially for the tortoize and clashscore scripts.
 
-The `--depth` argument is the maximum directory depth to recurse into when looking for target CIF files.
+The `--strict` argument makes a job fail when its export breaks the contract in
+[DATA_CONTRACT.md](DATA_CONTRACT.md). Without it, the job logs a warning but still writes the export.
 
 The `--protein-configs-csv` argument is a CSV file describes what parts of each protein to evaluate.
 Examples can be found in `sampleworks/data/`.
@@ -128,98 +156,110 @@ The file has the following columns:
 or a more complete atomworks-style selection syntax. See examples in the files in
 `sampleworks/data/`. Selections are used by the RSCC, LDDT, RMSD, `classify_altloc_regions.py`,
 and `find_max_rmsd_subsegment.py` scripts.
-- `structure_pattern`, the filename of the reference PDB file passed to the sampleworks generation script,
-  probably through an input configuration CSV file if you used the `run_grid_search.py` script. If a
-  different reference structure was used for different occupancies, you can use the variable `occ_str`
-  in the pattern, which is replaced with the occupancy values one by one.
-  The reference takes one of two forms:
-  - **Single model with altlocs** (e.g. a deposited structure).
-  - **Multi-model ensemble** (e.g. from the synthetic_sampleworks preprocessing pipeline), one conformer
-    per model, labelled `model_<i>`. All models share one `altloc_id` annotation (enforced by
-    `AtomArrayStack`), used as a flag rather than an identifier: blank on the anchor atoms every conformer
-    shares, non-blank (e.g. `X`) elsewhere. Only blank vs. non-blank matters. Anchor atoms' coordinates
-    may differ slightly (e.g. after per-conformer relaxation) across models.
-
-    How the evaluation scripts use this altloc annotation in multi-model reference structure:
-    - LDDT scores each reference conformer (anchors plus the selection) by interatomic distances, so no
-      superposition is needed.
-    - RMSD superimposes on all common atoms of that conformer, then reports RMSD over the selection.
-    - RSCC aligns to the first model, matching the single-model case where only the first altloc is kept.
-    - `find_altloc_selections.py` takes contiguous runs of non-blank altloc residues as the altloc spans.
-    - `classify_altloc_regions.py` and `find_max_rmsd_subsegment.py` compare every pair of models and
-      report pairs as `model_i-model_j` instead of pairs of altloc IDs like `A-B`.
-
-  See `build_reference_frames` in `sampleworks/eval/grid_search_eval_utils.py` for more details.
-- `map_pattern`, Similar to `structure_pattern`, but for the density map files.
-- `base_map_dir` The code assumes the maps for each protein are in their own subdirectory of the inputs
-directory specified by `grid_search_inputs_path`, e.g., `processed/1VME`.
 
 ## Evaluation scripts you can run.
 All evaluation scripts are in the `scripts/eval` directory.
 
+Each script below writes an export to `--output-dir`. See [DATA_CONTRACT.md](DATA_CONTRACT.md) for
+the tables and their columns, and [Reading exports](#reading-exports) below. The sections below
+describe the metric tables of each script.
+
+Every metric row has the `output_id` of the CIF file (a row of `trial_outputs.csv`). A row about one
+model of the CIF file also has `ensemble_member`, the number of the model in the CIF file.
+
 ### `run_and_process_tortoize.py`
 Uses the PDB-REDO tortoize program to compute backbone and sidechain dihedral angle outliers.
-It produces two files in the directory where it is run:
-- `tortoize_residues.csv`, detailed information about the each residue's backbone (ramachandran) and
-sidechain (\chi_1, \chi_2) angle z-scores. See PDB-REDO tortoize documentation for more details.
-- `tortoize_protein_stats.csv` Protein-level aggregations of the tortoize results.
+It writes two metric tables:
+- `tortoize_residues.csv`, one row per residue per model per CIF file, with backbone
+(ramachandran) and sidechain (\chi_1, \chi_2) angle z-scores. See PDB-REDO tortoize documentation
+for more details.
+- `tortoize_protein_stats.csv`, one row per model per CIF file, with protein-level aggregations of the
+tortoize results.
+
+A residue is named by `asymID`, `compID` and `seqID` as recorded by tortoize. A `success` row also
+has the author chain (`strandID`), the insertion code (`insCode`) and the secondary structure that
+tortoize assigns to the residue (`ss_type`).
+
+A row is `success` when tortoize reports at least one of the two z-scores. The other z-score is left
+empty, for example the torsion z-score of a glycine. A row is `undefined` when tortoize reports
+neither z-score. If tortoize fails on a CIF file, each model in the file gets one `error` row in each
+table.
 
 ### `run_and_process_phenix_clashscore.py`
-Uses the phenix.clashscore program to compute the clashscore of the protein. It produces a single
-file in the directory where it is run: `clashscore_metrics.csv`, which contains one row per
-_model_ in the CIF file. (If there are 8 models in the CIF file, that CIF file will have 8 rows in
-the output file.) For each model, we report the clashscore as defined by the phenix.clashscore
+Uses the phenix.clashscore program to compute the clashscore of the protein. It writes one metric
+table, `clashscore.csv`, which contains one row per _model_ in the CIF file. (If there are 8 models in the CIF file, that CIF file will have
+8 rows in the table.) For each model, we report the clashscore as defined by the phenix.clashscore
 program, and the number of clashes.
+
+A row is `undefined` when phenix.clashscore reports no clashscore for the model. If phenix.clashscore fails on a CIF file, each model in the file gets one
+`error` row.
 
 ### `bond_geometry_eval.py`
 This script computes bond-length and bond-angle outliers for every bond and angle in every model in
-each CIF file. It produces four files:
-- `bond_length_outliers.csv`, one row per outlier bond, with the the CIF file, model number, bond length and the
+each CIF file. It writes four metric tables:
+- `bond_length.csv`, one row per model per CIF file, with the fraction of outlier bonds in that model.
+- `bond_angle.csv`, one row per model per CIF file, with the fraction of outlier angles in that model.
+- `bond_length_outliers.csv`, one row per outlier bond, with the two atoms, the bond length and the
   RDKit upper and lower bounds for that type of bond.
-- `bond_angle_outliers.csv`, one row per outlier angle, with the the CIF file and model number, where an angle outlier is
+- `bond_angle_outliers.csv`, one row per outlier angle, with the three atoms, where an angle outlier is
   defined as having a distance between the two non-central atoms greater than the expected distance
-  based on the angle type and the lengths of the two bonds. It also reports the RDKit upper and lower
-  _distance_ bounds for that type of angle.
-- `bond_length_violation_fractions.csv`, one row per model per CIF file, with the fraction of outlier bonds in that model.
-- `bond_angle_violation_fractions.csv`, one row per model per CIF file, with the fraction of outlier angles in that model.
+  based on the angle type and the lengths of the two bonds. It reports that distance
+  (`outer_atom_distance`) and the RDKit upper and lower _distance_ bounds for that type of angle.
+
+A bond or angle is an outlier when its distance is outside the RDKit bounds by more than 10%.
+Change this with `--bond-tolerance` (default `0.1`).
+
+The model numbers in the CIF file are expected to be in
+ascending order, as *sampleworks* writes them. A `bond_length` or `bond_angle` row is `error` when the
+calculation fails, and `undefined` when the model has no bonds or angles. If the CIF file cannot be read, each
+model in the file gets one `error` row per table. The outlier tables have no `status`.
 
 ### `rscc_grid_search_script.py`
 This script computes the real-space (electron density) correlation coefficient (RSCC) for every
-selection defined in the file passed to `--protein-configs-csv`, for every occupancy defined by
-`--occupancies`. Model electron density is computed as an average over the models in the CIF file;
-target electron density comes from the map file defined by the `base_map_dir` column in the
-`--protein-configs-csv` file and the occupancy. The code takes values from voxels in the maps
-within 2&#x212B; of the selected atoms' centers. It automatically aligns the maps to the original
-protein structure, but for now this requires the original PDB file (extracted again from the protein
-config file.). An example row is:
+selection defined in the file passed to `--protein-configs-csv`. Model electron density is computed
+as an average over the models in the CIF file; target electron density comes from the density map
+in the `experiment_files` column of `references.csv`. The code takes values from voxels in the maps
+within 2Å of the selected atoms' centers. It automatically aligns the maps to the reference
+structure (the `structure` column of `references.csv`).
 
+The selected atoms are taken from every reference structure listed in `references.csv` as the
+same RCSB id (the `protein` column) and including every altloc or model that contains that atom. If two protein names with the
+same RCSB id list different reference structures, their trials share one set of voxels that
+covers the atoms of both structures. In edge cases it is possible that the RSCC of a trial depends on which other trials
+are evaluated in the same run, if the different reference structures for a given RCSB id in a set of trials are different from another set of trials. For our general use cases we do not use different reference structures for the same RCSB id, so just listing this here for completeness.
 
-The output file, `rscc_metrics.csv`, contains one row per selection per output CIF.
+The metric table, `rscc.csv`, contains one row per output CIF and selection:
 
-| column               | description                                                                        | value                                                                                                                   |
-|----------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-| protein              | an RCSB id                                                                         | 6dur                                                                                                                    |
-| altloc_occupancies  | a dictionary indicating occupancies used in the experiments                        | {'A': 1.0}                                                                                                              |
-| model                | the model used for generation                                                      | boltz2                                                                                                                  |
-| method               | (Boltz-2 only)                                                                     | MD                                                                                                                      |
-| scaler               | the trajectory scaler                                                              | pure_guidance                                                                                                           |
-| ensemble_size        | The number of output models in the `refined_cif_path`                              | 8                                                                                                                       |
-| guidance_weight      |                                                                                    | 0.1                                                                                                                     |
-| gd_steps             | Deprecated.                                                                        | N/A                                                                                                                     |
-| trial_dir            | the output directory used in generation                                            | /data/sampleworks-exp/occ_sweep/grid_search_results/6DUR_1.0occA/boltz2_MD/pure_guidance/ens8_gw0.1                     |
-| refined_cif_path     | the exact CIF file containing generated models                                     | /data/sampleworks-exp/occ_sweep/grid_search_results/6DUR_1.0occA/boltz2_MD/pure_guidance/ens8_gw0.1/refined-patched.cif |
-| protein_dir_name     | the subdirectory in --grid-search-results-path containing results for this protein | 6DUR_1.0occA                                                                                                            |
-| rscc                 | the real-space electron density for the voxels around selected atoms               | 0.16054469603483204                                                                                                     |
-| base_map_path        | The path to the reference/target electron density map used for guidance            | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40_occ_sweeps/processed/6DUR/6DUR_uniform_1.00A.ccp4               |
-| error                | Any error, if the calculation cannot be completed                                  |                                                                                                                         |
-| selection            | The selection string that was used, described above.                               | chain A and resi 13-46                                                                                                  |
+| column        | description                                                                  | value   |
+|---------------|------------------------------------------------------------------------------|---------|
+| evaluation_id | the run of this script and its settings, a row of `evaluations.jsonl`        |         |
+| output_id     | the output CIF, a row of `trial_outputs.csv`                                 |         |
+| selection_id  | the selection of the reference structure, a row of `selections.csv`          |         |
+| reference_id  | the reference structure and its experimental data files, a row of `references.jsonl` |  |
+| status        | `success`, `error` or `skipped`                                              | success |
+| reason        | why the status is not `success`                                              |         |
+| rscc          | the real-space correlation coefficient for the voxels around selected atoms  | 0.1605  |
+
+If `references.csv` lists several density maps for the protein, `rscc` is a JSON dictionary with
+one value per map. Each key is the `file_id` of the map in `files.csv`, e.g.
+`{"3b5d...": 0.1605, "9f2c...": 0.1432}`. A map is left out of the dictionary and an error is
+logged if its calculation fails.
+
+A row is `error` when the calculation fails for every density map. A row is `skipped`, and an
+error is logged, when:
+- no density map is listed for the trial.
+- an experimental data file listed for the trial does not exist. The row has no `reference_id`,
+  because ID is a file hash.
+- the selection doesn't contain any atoms in the reference structure.
+- no reference structure is listed for the trial, or it does not exist. The trial gets a single
+  row, with no `selection_id` and no `reference_id`.
 
 
 ### `lddt_evaluation_script.py`
 Similarly to the RSCC script, this script computes the LDDT for every selection defined in the file
-passed to `--protein-configs-csv`, for every occupancy defined by `--occupancies`.
+passed to `--protein-configs-csv`.
 
-This script produces a single file, `lddt_metrics.csv`, with each row as described in the table below.
+This script writes the two metric tables described below.
 
 The script attempts to assign selections in each of the models in the CIF file to the altlocs defined
 in the input reference structure, using as a
@@ -236,23 +276,160 @@ a measure of how well the generated conformers match the reference altlocs. 1.0 
 and 0.0 indicates a poor clustering. In the example provided, the pseudo-silhouette score is 0.0034,
 indicating that the generated conformers are not well separated and do not reflect the reference altlocs.
 
-| column                | description                                                                                                       | example value                                                                                                                             |
-|-----------------------|-------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
-| protein               | an RCSB id                                                                                                        | 1vme                                                                                                                                      |
-| altloc_occupancies    | ta dictionary indicating occupancies used in the experiments                                                      | {'A': 0.5}                                                                                                                                |
-| model                 | the model used for structure generation                                                                           | boltz2                                                                                                                                    |
-| method                | (Boltz 2 only) the particular Boltz training method                                                               | MD                                                                                                                                        |
-| scaler                | the trajectory scaler used                                                                                        | pure_guidance                                                                                                                             |
-| ensemble_size         | the number of models in the output cif file                                                                       | 8                                                                                                                                         |
-| guidance_weight       |                                                                                                                   | 0.1                                                                                                                                       |
-| gd_steps              | Deprecated                                                                                                        |                                                                                                                                           |
-| trial_dir             | the directory containing generation results                                                                       | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40/grid_search_results/1VME_native_occ/boltz2_MD/pure_guidance/ens8_gw0.1            |
-| refined_cif_path      | the exact CIF file containing generated models                                                                    | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40/grid_search_results/1VME_native_occ/boltz2_MD/pure_guidance/ens8_gw0.1/refined.cif |
-| protein_dir_name      | the subdirectory in --grid-search-results-path containing results for this protein                                | 1VME_native_occ                                                                                                                           |
-| rscc                  | unused                                                                                                            | N/A                                                                                                                                       |
-| base_map_path         | unused                                                                                                            | N/A                                                                                                                                       |
-| error                 | any error, if the calculation cannot be completed                                                                 |                                                                                                                                           |
-| selection             | the selection string that was used, described above (full string will be available, shortened here)               | chain_id == 'A' and ((res_id == 1) or ... or (res_id >= 316 and res_id <= 324) or (res_id == 326) or (res_id == 373))                     |
-| occupancies           | space-separated list of occupancies of the identified clustered states                                            | [0.625, 0.375]                                                                                                                            |
-| avg_silhouette        | the average silhouette score for the clustered conformers/altlocs (see above)                                     | 0.16082633177992867                                                                                                                       |
-| avg_silhouette_to_ref | the pseudo-silhouette score of the generated structures to the reference altlocs in the original generation input | 0.003392312238469336                                                                                                                      |
+`predicted_occupancy.csv` contains one row per output CIF, selection and reference altloc:
+
+| column              | description                                                                   | example value |
+|---------------------|-------------------------------------------------------------------------------|---------------|
+| evaluation_id       | the run of this script, a row of `evaluations.jsonl`                          |               |
+| output_id           | the output CIF, a row of `trial_outputs.csv`                                  |               |
+| selection_id        | the selection of the reference structure, a row of `selections.csv`           |               |
+| altloc_id           | the altloc of the reference structure (`model_<i>` for a multi-model ensemble) | A (or model_0) |
+| reference_id        | the reference structure, a row of `references.jsonl`                          |               |
+| status              | `success`, `error` or `skipped`                                               | success       |
+| reason              | why the status is not `success`                                               |               |
+| predicted_occupancy | the fraction of models in the output CIF that are closest to this altloc      | 0.625         |
+
+`silhouette.csv` contains one row per output CIF and selection:
+
+| column                | description                                                                                                       | example value |
+|-----------------------|-------------------------------------------------------------------------------------------------------------------|---------------|
+| evaluation_id         | the run of this script, a row of `evaluations.jsonl`                                                              |               |
+| output_id             | the output CIF, a row of `trial_outputs.csv`                                                                      |               |
+| selection_id          | the selection of the reference structure, a row of `selections.csv`                                               |               |
+| altloc_ids            | the altlocs of the reference structure that the models were assigned to, as a JSON list                          | ["A", "B"]    |
+| reference_id          | the reference structure, a row of `references.jsonl`                                                              |               |
+| status                | `success`, `error`, `undefined` or `skipped`                                                                      | success       |
+| reason                | why the status is not `success`                                                                                   |               |
+| avg_silhouette        | the average silhouette score for the clustered conformers/altlocs (see above)                                     | 0.1608        |
+| avg_silhouette_to_ref | the pseudo-silhouette score of the generated structures to the reference altlocs in the original generation input | 0.0034        |
+
+The silhouette score does not exist when every model is closest to the same altloc, or
+when each model is closest to a different altloc. The `silhouette` row is still `success`,
+with an empty `avg_silhouette`, though, since `avg_silhouette_to_ref` can be calculated still. The row is `undefined` only when `avg_silhouette_to_ref`
+does not exist either. The `predicted_occupancy` rows are `success` in both cases. Rows are
+`error` only when the calculation fails. Rows are `skipped`, and an error is logged, when the reference structure does not
+exist or has no conformers for the selection, or when an experimental data file listed for
+the trial does not exist (see the `rscc` rows above).
+
+### `rmsd_evaluation_script.py`
+Like the LDDT script, this script compares the models in each CIF file with the altlocs of a
+reference structure, for every selection defined in the `--protein-configs-csv`. Each
+model is superimposed on each altloc of the reference structure, and the all-atom RMSD is computed
+over the selected atoms.
+
+This script writes one metric table, `min_altloc_rmsd.csv`. It contains one row per output CIF,
+selection and reference altloc:
+
+| column        | description                                                                    | example value  |
+|---------------|--------------------------------------------------------------------------------|----------------|
+| evaluation_id | the run of this script, a row of `evaluations.jsonl`                           |                |
+| output_id     | the output CIF, a row of `trial_outputs.csv`                                   |                |
+| selection_id  | the selection of the reference structure, a row of `selections.csv`            |                |
+| altloc_id     | the altloc of the reference structure (`model_<i>` for a multi-model ensemble) | A (or model_0) |
+| reference_id  | the reference structure, a row of `references.jsonl`                           |                |
+| status        | `success`, `error`, `undefined` or `skipped`                                   | success        |
+| reason        | why the status is not `success`                                                |                |
+| min_rmsd      | the lowest RMSD (Å) of any model in the output CIF to this altloc              | 0.42           |
+
+Rows are `error` when the calculation fails, and `skipped` in the same cases as the LDDT rows above.
+
+### `classify_altloc_regions.py`
+This script classifies each altloc selection of a structure file as `side_chain_only`, `small_loop`,
+`large_loop` or `domain_shift`. The selections come from the CSV file written by
+`find_altloc_selections.py`, passed to `--input-csv`. The docstring of the script explains how each
+class is decided. The script does not score trials, so its export has no `trials`, `trial_inputs`
+and `trial_outputs` tables, and its rows have no `output_id`.
+
+This script writes one metric table, `altloc_classification.csv`. It contains one row per selection:
+
+| column                     | description                                                              | example value |
+|----------------------------|--------------------------------------------------------------------------|---------------|
+| evaluation_id              | the run of this script and its settings, a row of `evaluations.jsonl`    |               |
+| selection_id               | the selection and its structure file, a row of `selections.csv`          |               |
+| status                     | `success`, `error`, `undefined` or `skipped`                             | success       |
+| reason                     | why the status is not `success`                                          |               |
+| change_class               | the class of the selection                                               | small_loop    |
+| score                      | the loop score, for `small_loop` and `large_loop`                        | 0.81          |
+| pair_scores                | the loop score of each pair of altlocs, as a JSON dictionary             | {"A-B": 0.81} |
+| n_backbone_altloc_residues | the number of residues in the selection whose backbone atoms have altlocs | 4             |
+
+A row is `skipped`, and an error is logged, when:
+- the structure file does not exist. The file gets a single row, with no `selection_id`.
+- the structure has fewer than two altlocs or models.
+- the selection matches no atoms, or matches atoms in more than one chain.
+- the selection is the union of the other altloc selections, which `find_altloc_selections.py` adds
+  at the end of the selection file.
+
+A row is `undefined` when the loop score cannot be computed for any pair of altlocs. A row is `error`
+when the selection cannot be read.
+
+# Reading exports
+The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md). Read every CSV table as text and
+convert the value columns afterwards. For example, a function like `read_table` below works for both
+kinds of table:
+
+```python
+import json
+from pathlib import Path
+
+import pandas as pd
+
+JSONL_TABLES = {"trials", "evaluations", "references"}
+
+
+def read_table(export, table):
+    if table in JSONL_TABLES:
+        lines = Path(f"{export}/{table}.jsonl").read_text().splitlines()
+        return pd.DataFrame([json.loads(line) for line in lines])
+    return pd.read_csv(f"{export}/{table}.csv", dtype=str, keep_default_na=False, na_values=[""])
+
+
+rscc = read_table("gs1/analysis/rscc", "rscc").astype({"rscc": float})
+```
+
+A JSON Lines table loads with its dictionaries as Python dicts in their cells. `pd.json_normalize` on
+the parsed lines flattens them into columns (`settings.resolution` and so on), and `to_csv` on the
+result gives a CSV to open in a spreadsheet.
+
+## Merging exports
+Load the exports that you need and merge them with pandas, using `read_table`:
+
+```python
+exports = ["gs1/analysis/rscc", "gs2/analysis/rscc"]
+rscc = pd.concat(read_table(e, "rscc") for e in exports).astype({"rscc": float})
+trial_outputs = pd.concat(read_table(e, "trial_outputs") for e in exports).drop_duplicates()
+
+
+def merge_jsonl(exports, table):
+    lines = {line for e in exports for line in Path(f"{e}/{table}.jsonl").read_text().splitlines()}
+    return pd.DataFrame([json.loads(line) for line in sorted(lines)])
+
+
+trials = merge_jsonl(exports, "trials")
+assert trials["trial_id"].is_unique, "the same trial_id has different content in two exports"
+wide = rscc.merge(trial_outputs, on="output_id").merge(trials, on="trial_id")
+```
+
+Metric rows are appended. The shared tables and `reference_occupancy` have the same rows in every
+export, so the repeats are removed: `drop_duplicates` does it for a CSV table, and `merge_jsonl` for a
+JSON Lines table. `merge_jsonl` removes repeated lines before parsing them, because pandas can't
+compare the dictionaries in their cells. This works because a row is always written with its keys in
+sorted order, so the same row is the same line of text in every export.
+
+After merging, each `trial_id` should appear once. If one appears twice, two exports have different
+settings for the same trial. The `assert` above stops there so that you can compare the two rows.
+You can leave the `assert` out: nothing else checks an export when you load it.
+
+The `path` column of `files` can differ between exports, because it records where each job found the
+file. Drop `path` before removing repeats from `files`.
+
+A row with an `ensemble_member` is about that one member, and nothing is summed over a refined CIF
+before it reaches you. For example, the mean clashscore per refined CIF, where rows whose status
+isn't success have empty values and drop out of the mean:
+
+```python
+clashscore = read_table("gs1/analysis/phenix_clashscore", "clashscore").astype(
+    {"clashscore": float}
+)
+per_cif = clashscore.groupby("output_id")["clashscore"].mean()
+```

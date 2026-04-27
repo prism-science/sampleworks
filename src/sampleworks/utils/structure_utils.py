@@ -12,7 +12,6 @@ from biotite.structure import AtomArray, AtomArrayStack, from_template
 from loguru import logger
 
 from sampleworks.core.losses.protocol import LossInputs
-from sampleworks.eval.eval_dataclasses import ProteinConfig
 from sampleworks.models.protocol import GenerativeModelInput
 from sampleworks.utils import atom_array_utils
 from sampleworks.utils.atom_array_utils import (
@@ -23,21 +22,6 @@ from sampleworks.utils.atom_array_utils import (
 )
 from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.framework_utils import match_batch
-
-
-try:
-    from sampleworks.models.protenix.structure_processing import (
-        add_terminal_oxt_atoms as _add_terminal_oxt_atoms,
-        ensure_atom_array as _ensure_atom_array,
-        filter_zero_occupancy as _filter_zero_occupancy,
-    )
-
-    _HAS_PROTENIX = True
-except ImportError:
-    _HAS_PROTENIX = False
-    _add_terminal_oxt_atoms = None  # ty:ignore[invalid-assignment]
-    _ensure_atom_array = None  # ty:ignore[invalid-assignment]
-    _filter_zero_occupancy = None  # ty:ignore[invalid-assignment]
 
 
 # TODO: standardize this more! This needs to have a specified output dataclass that
@@ -113,6 +97,9 @@ class SampleworksProcessedStructure:
                 device=loss_inputs.b_factors.device
             )
             updated_b_factors[..., predicted_indices] = struct_b_factors
+            _warn_about_unmatched_b_factors(
+                self.model_atom_array, self.reconciler.predicted_indices.detach().cpu().numpy()
+            )
 
         return replace(
             loss_inputs,
@@ -122,6 +109,46 @@ class SampleworksProcessedStructure:
                 dtype=loss_inputs.input_coords.dtype,
             ),
         )
+
+
+_MAX_RESIDUES_LISTED = 10
+
+
+def _warn_about_unmatched_b_factors(
+    model_atom_array: AtomArray, matched_model_indices: np.ndarray
+) -> None:
+    """Warn about model atoms that keep the model wrapper's default B-factor.
+
+    Model atoms with no counterpart in the input structure (e.g. residues the deposited
+    model leaves unmodeled) cannot take the input's B-factor, so the forward models use
+    the placeholder the wrapper assigned as though it had been refined.
+
+    Parameters
+    ----------
+    model_atom_array : AtomArray
+        Atoms the model samples, carrying the wrapper's B-factors.
+    matched_model_indices : np.ndarray
+        Indices into ``model_atom_array`` of the atoms matched to an input atom,
+        shape ``(n_common,)``.
+    """
+    unmatched_mask = np.ones(len(model_atom_array), dtype=bool)
+    unmatched_mask[matched_model_indices] = False
+    if not unmatched_mask.any():
+        return
+
+    chain_ids = cast(np.ndarray, model_atom_array.chain_id)[unmatched_mask]
+    res_ids = cast(np.ndarray, model_atom_array.res_id)[unmatched_mask]
+    b_factors = cast(np.ndarray, model_atom_array.b_factor)[unmatched_mask]
+    residues = sorted(set(zip(chain_ids.tolist(), res_ids.tolist(), strict=True)))
+    listed = ", ".join(f"{chain}:{res_id}" for chain, res_id in residues[:_MAX_RESIDUES_LISTED])
+    if len(residues) > _MAX_RESIDUES_LISTED:
+        listed += ", ..."
+    default_b_factors = ", ".join(f"{b:g}" for b in np.unique(b_factors))
+    logger.warning(
+        f"{int(unmatched_mask.sum())} model atoms in {len(residues)} residues are absent from "
+        f"the input structure and keep the model's default B-factor ({default_b_factors}): "
+        f"{listed}"
+    )
 
 
 # TODO: this function could maybe be an atomworks transform/use those?
@@ -135,9 +162,7 @@ def process_structure_to_trajectory_input(
 
     CURRENTLY: Resolves the ground-truth ``AtomArray`` from either the conditioning
     attached to *features* or the ``"asym_unit"`` key of *structure*,
-    applies Protenix-specific preprocessing when needed (OXT atoms,
-    zero-occupancy filtering), masks invalid atoms, and tiles the
-    coordinates to *ensemble_size*.
+    masks invalid atoms, and tiles the coordinates to *ensemble_size*.
 
     IDEALLY: This function should not need to be aware of the model, and should
     produce a cleaned and masked AtomArray and coordinates usable for any model.
@@ -166,7 +191,6 @@ def process_structure_to_trajectory_input(
         tiled coordinates, atom array, and ensemble size.
     """
     atom_array = None
-    needs_protenix_preprocessing = False
 
     # TODO: still a bit jank, but it is better than before I think, and the transform related issues
     # will help when resolved
@@ -178,19 +202,6 @@ def process_structure_to_trajectory_input(
         if "asym_unit" not in structure:
             raise ValueError("structure must contain 'asym_unit' key")
         atom_array = ensure_atom_array_stack(structure["asym_unit"])[0]
-        if conditioning is not None:
-            cond_class = conditioning.__class__.__name__
-            needs_protenix_preprocessing = cond_class == "ProtenixConditioning"
-
-    # Add OXT atoms for Protenix to match the model's internal representation.
-    # Only needed when falling back to structure's asym_unit (true_atom_array was None).
-    if _HAS_PROTENIX and needs_protenix_preprocessing:
-        assert _ensure_atom_array is not None
-        assert _filter_zero_occupancy is not None
-        assert _add_terminal_oxt_atoms is not None
-        atom_array = _ensure_atom_array(atom_array)
-        atom_array = _filter_zero_occupancy(atom_array)
-        atom_array = _add_terminal_oxt_atoms(atom_array, structure.get("chain_info", {}))
 
     # Filter to valid atoms (nonzero occupancy, finite coords) in structure atom space.
     # The deposited structure may have zero-occupancy or NaN-coordinate atoms from
@@ -514,31 +525,21 @@ def canonicalize_mixed_altloc_residues(
     return out[keep]
 
 
-def get_reference_atomarraystack(
-    protein_config: ProteinConfig, altloc_occupancies: dict[str, float]
-) -> tuple[Path | str | None, AtomArrayStack | None]:
-    """Load a reference structure for the given altloc occupancies.
+def get_reference_atomarraystack(ref_path: Path | str) -> AtomArrayStack:
+    """Load a reference structure.
 
     Parameters
     ----------
-    protein_config : ProteinConfig
-        Configuration for the protein.
-    altloc_occupancies : dict[str, float]
-        Mapping of altloc labels to occupancy values,
-        e.g. ``{"A": 0.5, "B": 0.5}``.
+    ref_path : Path | str
+        Structure file of the reference.
 
     Returns
     -------
-    tuple[Path | str | None, AtomArrayStack | None]
-        The reference path and structure, or ``(None, None)`` if no reference exists. Every
-        model in the file is kept, so a multi-model ensemble reference (one model per
-        conformer) comes back with one frame per conformer and a single-model reference with
-        one frame.
+    AtomArrayStack
+        The reference structure. Every model in the file is kept, so a multi-model ensemble
+        reference (one model per conformer) comes back with one frame per conformer and a
+        single-model reference with one frame.
     """
-    ref_path = protein_config.get_reference_structure_path(altloc_occupancies)
-    if ref_path is None:
-        return None, None
-
     # Same loading as load_structure_with_altlocs, which keeps only the first model.
     ref_struct = load_with_author_numbering(ref_path)
     # A modified residue (e.g. CSO) recorded as an altloc at the same position as its canonical
@@ -550,29 +551,44 @@ def get_reference_atomarraystack(
         raise ValueError(f"Unable to load coordinates from {ref_path} Please check file")
     if isinstance(ref_struct, AtomArray):
         ref_struct = from_template(ref_struct, ref_struct.coord[None, :, :])
-    return ref_path, ref_struct
+    return ref_struct
 
 
 def get_reference_structure_coords(
-    protein_config: ProteinConfig,
+    reference_structure_paths: Sequence[Path],
+    selections: Sequence[str],
     protein_key: str,
-    occ_list: Sequence[dict[str, float]] | None = None,
 ) -> dict[str, np.ndarray] | None:
     """
     This has a slightly odd function, which is to output an array of all possible coordinates
-    of a structure, with altlocs mixed in. It returns NO information about which atom is which
-    or whether there are duplicates. It's used for masking density maps.
-    """
-    if occ_list is None:
-        occ_list = [{"A": 0.0, "B": 1.0}, {"A": 1.0, "B": 0.0}]
+    of the reference structures of a protein, with altlocs mixed in. It returns NO information
+    about which atom is which or whether there are duplicates. It's used for masking density
+    maps.
 
+    Parameters
+    ----------
+    reference_structure_paths
+        Structure files of the protein's references. A file that does not exist is skipped.
+    selections
+        Selections to extract coordinates for.
+    protein_key
+        Name of the protein, for log messages.
+
+    Returns
+    -------
+    dict[str, np.ndarray] | None
+        Coordinates of each selection that has any, or ``None`` when no selection has.
+    """
     protein_ref_coords_list: dict[str, list[np.ndarray]] = {
-        selection: [] for selection in protein_config.selection
+        selection: [] for selection in selections
     }
-    for occ in occ_list:
-        ref_path, ref_struct = get_reference_atomarraystack(protein_config, occ)
-        if ref_path and ref_struct:  # if not None, it is already a validated Path object
-            for selection in protein_config.selection:
+    for ref_path in reference_structure_paths:
+        if not Path(ref_path).exists():
+            logger.warning(f"Reference structure for {protein_key} not found: {ref_path}")
+            continue
+        ref_struct = get_reference_atomarraystack(ref_path)
+        if ref_struct:
+            for selection in selections:
                 try:
                     # TODO: enumerate actual exceptions this can raise.
                     # One coordinate set per model: a multi-model ensemble reference holds

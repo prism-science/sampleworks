@@ -7,7 +7,6 @@ from typing import Any, cast, Literal, overload
 
 import einx
 import numpy as np
-from atomworks import parse
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.ccd import ChainType, UNKNOWN_AA
 from atomworks.io.utils.io_utils import infer_pdb_file_type, load_any
@@ -147,34 +146,6 @@ def get_mask_from_old_selection_string(
     if mask.sum() == 0:
         raise ValueError(f"Selection '{selection}' matched no atoms")
     return mask
-
-
-def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> dict[str, Any]:
-    """Parse a structure with the options used by Sampleworks production kwargs in
-    guidance.
-
-    Parameters
-    ----------
-    path : str | Path
-        Path to a PDB or mmCIF structure file.
-    extra_fields : list[str] | None
-        ``atom_site`` columns to load as annotations on top of atomworks' defaults
-        (which already include ``auth_seq_id``), e.g. ``["auth_asym_id"]``.
-
-    Returns
-    -------
-    dict[str, Any]
-        Parsed Atomworks structure and metadata, including ``"asym_unit"`` and
-        ``"chain_info"``.
-    """
-    return parse(
-        Path(path),
-        hydrogen_policy="remove",
-        add_missing_atoms=False,
-        add_bond_types_from_struct_conn=["covale", "disulf"],
-        ccd_mirror_path=None,
-        extra_fields=extra_fields,
-    )
 
 
 def use_author_numbering(atom_array: AtomArray | AtomArrayStack) -> AtomArray | AtomArrayStack:
@@ -905,7 +876,10 @@ def _repeat_counts(keys: np.ndarray) -> np.ndarray:
 
 
 def make_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
-    """Identify each atom by chain, residue number and atom name.
+    """Identify each atom by chain, residue number, insertion code and atom name.
+
+    The insertion code (the letter that numbers residues inserted after a ``res_id``, as in
+    52, 52A, 52B) keeps inserted residues from sharing ids with the residue they follow.
 
     Parameters
     ----------
@@ -915,17 +889,18 @@ def make_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
     Returns
     -------
     np.ndarray
-        Structured array with fields ``chain_id``, ``res_id``, ``atom_name``, shape
-        ``(n_atoms,)``.
+        Structured array with fields ``chain_id``, ``res_id``, ``ins_code``, ``atom_name``,
+        shape ``(n_atoms,)``.
     """
     return np.rec.fromarrays(
         (
             cast(np.ndarray, arr.chain_id),
             cast(np.ndarray, arr.res_id),
+            cast(np.ndarray, arr.ins_code),
             cast(np.ndarray, arr.atom_name),
         ),
         # ty's numpy stubs reject a valid `names` sequence for `rec.fromarrays`.
-        names=("chain_id", "res_id", "atom_name"),  # ty:ignore[invalid-argument-type]
+        names=("chain_id", "res_id", "ins_code", "atom_name"),  # ty:ignore[invalid-argument-type]
     )
 
 
@@ -1023,8 +998,8 @@ def filter_to_common_atoms(
 ) -> tuple[AtomArrayStack, ...] | tuple[tuple[AtomArrayStack, ...], tuple[np.ndarray, ...]]:
     """Filter multiple AtomArrays/AtomArrayStacks to only include common atoms.
 
-    Creates unique identifiers for each atom based on chain_id, res_id, and
-    atom_name, then filters all structures to include only atoms present in all.
+    Creates unique identifiers for each atom based on chain_id, res_id, ins_code, and
+    atom_name (``make_atom_id``), then filters all structures to include only atoms present in all.
     The returned arrays are sorted to ensure atoms are in matching order.
 
     Parameters
@@ -1170,6 +1145,22 @@ def build_pairwise_altloc_arrays(
     return pairs
 
 
+def model_conformer_ids(n_models: int) -> list[str]:
+    """Label the conformers of a multi-model reference structure.
+
+    Parameters
+    ----------
+    n_models
+        Number of models in the structure file. Each model is one conformer.
+
+    Returns
+    -------
+    list[str]
+        ``model_0``, ``model_1`` and so on, in the order of the models in the file.
+    """
+    return [f"model_{i}" for i in range(n_models)]
+
+
 def load_conformer_pairs(
     path: Path,
 ) -> tuple[AtomArray, list[str], dict[tuple[str, str], tuple[AtomArrayStack, AtomArrayStack]]]:
@@ -1198,7 +1189,7 @@ def load_conformer_pairs(
     """
     structure = load_with_author_numbering(path)
     if isinstance(structure, AtomArrayStack) and structure.stack_depth() > 1:
-        conformer_ids = [f"model_{i}" for i in range(structure.stack_depth())]
+        conformer_ids = model_conformer_ids(structure.stack_depth())
         pair_arrays = {
             (conformer_ids[i], conformer_ids[j]): (structure[i : i + 1], structure[j : j + 1])
             for i in range(len(conformer_ids))

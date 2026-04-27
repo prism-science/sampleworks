@@ -61,15 +61,16 @@ def multi_model_reference() -> AtomArrayStack:
 
 class TestSingleModelReference:
     def test_one_frame_per_altloc(self, single_model_reference):
-        frames = build_reference_frames(single_model_reference, SELECTION)
+        frames, conformer_ids = build_reference_frames(single_model_reference, SELECTION)
         assert frames.stack_depth() == 2
+        assert conformer_ids == ["A", "B"]
 
     def test_keeps_anchors_and_selection_only(self, single_model_reference):
-        frames = build_reference_frames(single_model_reference, SELECTION)
+        frames, _ = build_reference_frames(single_model_reference, SELECTION)
         np.testing.assert_array_equal(frames.res_id, [1, 2])
 
     def test_each_frame_holds_its_altloc_coordinates(self, single_model_reference):
-        frames = build_reference_frames(single_model_reference, SELECTION)
+        frames, _ = build_reference_frames(single_model_reference, SELECTION)
         coords = single_model_reference.coord
         np.testing.assert_array_equal(frames.coord[0], coords[[0, 1]])  # anchor + altloc A
         np.testing.assert_array_equal(frames.coord[1], coords[[0, 2]])  # anchor + altloc B
@@ -81,16 +82,17 @@ class TestSingleModelReference:
 
 class TestMultiModelReference:
     def test_one_frame_per_model(self, multi_model_reference):
-        frames = build_reference_frames(multi_model_reference, SELECTION)
+        frames, conformer_ids = build_reference_frames(multi_model_reference, SELECTION)
         assert frames.stack_depth() == 2
+        assert conformer_ids == ["model_0", "model_1"]
 
     def test_keeps_anchors_and_selection_only(self, multi_model_reference):
-        frames = build_reference_frames(multi_model_reference, SELECTION)
+        frames, _ = build_reference_frames(multi_model_reference, SELECTION)
         np.testing.assert_array_equal(frames.res_id, [1, 2])
         np.testing.assert_array_equal(frames.altloc_id, ["", "X"])
 
     def test_preserves_model_order_and_coordinates(self, multi_model_reference):
-        frames = build_reference_frames(multi_model_reference, SELECTION)
+        frames, _ = build_reference_frames(multi_model_reference, SELECTION)
         # Each frame keeps its own model's anchor and selection coordinates, in model order.
         np.testing.assert_array_equal(frames.coord, multi_model_reference.coord[:, [0, 1]])
 

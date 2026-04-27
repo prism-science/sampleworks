@@ -11,7 +11,6 @@ author, moved away from the other.
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 from typing import Literal
 
@@ -21,7 +20,6 @@ import pytest
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure.io.pdb import PDBFile
 from biotite.structure.io.pdbx import CIFFile
-from sampleworks.eval.eval_dataclasses import ProteinConfig
 from sampleworks.synthetic.synthetic_utils import load_structure_for_synthetic_loss
 from sampleworks.utils.atom_array_utils import (
     filter_to_common_atoms,
@@ -34,6 +32,7 @@ from sampleworks.utils.cif_utils import find_altloc_selections
 from sampleworks.utils.structure_utils import get_reference_atomarraystack
 
 from tests.eval.conftest import _REAL_CIF
+from tests.eval.export_reading import read_table
 from tests.script_loader import load_script
 
 
@@ -131,19 +130,6 @@ def _replace_every_refined_cif(fx, id_columns: Literal["label", "auth"]) -> None
         write_cif_with_moved_ids(_REAL_CIF, path, id_columns)
 
 
-def _eval_args(fx) -> argparse.Namespace:
-    """Arguments the RMSD and lDDT scripts take, for one fixture tree."""
-    return argparse.Namespace(
-        grid_search_results_path=fx.grid_search_results_path,
-        grid_search_inputs_path=fx.grid_search_inputs_path,
-        protein_configs_csv=fx.protein_configs_csv,
-        occupancies=[0.5],
-        target_filename="refined.cif",
-        depth=4,
-        n_jobs=1,
-    )
-
-
 def test_label_moved_output_pairs_with_the_reference_on_author_numbering(tmp_path: Path):
     """Read on the author columns, every atom of the label-moved file pairs with the reference."""
     label_moved = write_cif_with_moved_ids(_REAL_CIF, tmp_path / "refined.cif", "label")
@@ -175,18 +161,9 @@ def test_label_moved_output_shares_no_atom_with_the_reference_on_label_numbering
 def test_reference_loader_returns_author_numbering(tmp_path: Path):
     """A label-moved reference comes back from the shared loader on its author columns."""
     label_moved = write_cif_with_moved_ids(_REAL_CIF, tmp_path / "reference.cif", "label")
-    config = ProteinConfig(
-        protein="1vme",
-        base_map_dir=tmp_path,
-        selection=["chain A"],
-        resolution=2.0,
-        map_pattern="{occ_str}.ccp4",
-        structure_pattern="reference.cif",
-    )
 
-    _, reference_stack = get_reference_atomarraystack(config, {"A": 0.5, "B": 0.5})
+    reference_stack = get_reference_atomarraystack(label_moved)
 
-    assert reference_stack is not None
     np.testing.assert_array_equal(
         reference_stack.res_id, read_atom_site_column(label_moved, "auth_seq_id").astype(int)
     )
@@ -315,26 +292,30 @@ def test_rmsd_script_scores_label_moved_output(rscc_fixture_factory, rmsd_script
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1, selections=(_SELECTION,))
     _replace_every_refined_cif(fx, "label")
 
-    rmsd_script.main(_eval_args(fx))
+    rmsd_script.main(fx)
 
-    df = pd.read_csv(fx.grid_search_results_path / "min_altloc_rmsd_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert row["min_rmsd_to_A"] == pytest.approx(0.0, abs=1e-4)
-    assert row["min_rmsd_to_B"] > 0.1
+    rows = read_table(fx.output_dir, "min_altloc_rmsd").set_index("altloc_id")
+    assert (rows["status"] == "success").all(), rows["reason"].tolist()
+    min_rmsd = rows["min_rmsd"].astype(float)
+    assert min_rmsd["A"] == pytest.approx(0.0, abs=1e-4)
+    assert min_rmsd["B"] > 0.1
 
 
 def test_rmsd_script_cannot_pair_author_moved_output(rscc_fixture_factory, rmsd_script):
     """With the author columns moved instead, the evaluator finds no atom to pair.
 
-    An evaluator reading the label columns would fail this way on the label-moved file and
-    score this one, so the two tests together pin which columns are read.
+    The RMSD script records a failed trial as error rows instead of raising. An evaluator
+    reading the label columns would fail this way on the label-moved file and score this
+    one, so the two tests together pin which columns are read.
     """
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1, selections=(_SELECTION,))
     _replace_every_refined_cif(fx, "auth")
 
-    with pytest.raises(RuntimeError, match="No common atoms"):
-        rmsd_script.main(_eval_args(fx))
+    rmsd_script.main(fx)
+
+    rows = read_table(fx.output_dir, "min_altloc_rmsd")
+    assert (rows["status"] == "error").all()
+    assert rows["reason"].str.contains("No common atoms").all()
 
 
 def test_lddt_script_scores_label_moved_output(rscc_fixture_factory, lddt_script):
@@ -342,16 +323,18 @@ def test_lddt_script_scores_label_moved_output(rscc_fixture_factory, lddt_script
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1, selections=(_SELECTION,))
     _replace_every_refined_cif(fx, "label")
 
-    lddt_script.main(_eval_args(fx))
+    lddt_script.main(fx)
 
-    df = pd.read_csv(fx.grid_search_results_path / "lddt_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert pd.isna(row["error"]), row["error"]
-    # Fraction of output models closest to altloc A, then to altloc B, as numpy prints them.
-    occupancies = np.array(row["occupancies"].strip("[]").split(), dtype=float)
-    np.testing.assert_allclose(occupancies, [1.0, 0.0])
-    assert row["avg_silhouette_to_ref"] == pytest.approx(1.0)
+    # Fraction of output models closest to altloc A, then to altloc B.
+    occupancies = read_table(fx.output_dir, "predicted_occupancy").set_index("altloc_id")
+    assert (occupancies["status"] == "success").all(), occupancies["reason"].tolist()
+    assert occupancies["predicted_occupancy"].astype(float).to_dict() == {"A": 1.0, "B": 0.0}
+    # Every model is closest to altloc A, so there is one cluster and no silhouette.
+    (silhouette,) = read_table(fx.output_dir, "silhouette").to_dict("records")
+    assert silhouette["status"] == "success"
+    assert pd.isna(silhouette["avg_silhouette"])
+    assert float(silhouette["avg_silhouette_to_ref"]) == pytest.approx(1.0)
+    assert silhouette["altloc_ids"] == '["A", "B"]'
 
 
 def test_lddt_script_cannot_score_author_moved_output(rscc_fixture_factory, lddt_script):
@@ -363,13 +346,15 @@ def test_lddt_script_cannot_score_author_moved_output(rscc_fixture_factory, lddt
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1, selections=(_SELECTION,))
     _replace_every_refined_cif(fx, "auth")
 
-    lddt_script.main(_eval_args(fx))
+    lddt_script.main(fx)
 
-    df = pd.read_csv(fx.grid_search_results_path / "lddt_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert pd.notna(row["error"])
-    assert np.isnan(row["avg_silhouette_to_ref"])
+    (silhouette,) = read_table(fx.output_dir, "silhouette").to_dict("records")
+    assert silhouette["status"] == "error"
+    assert pd.notna(silhouette["reason"])
+    assert pd.isna(silhouette["avg_silhouette_to_ref"])
+    occupancies = read_table(fx.output_dir, "predicted_occupancy")
+    assert (occupancies["status"] == "error").all()
+    assert set(occupancies["altloc_id"]) == {"A", "B"}
 
 
 @pytest.mark.slow
@@ -380,7 +365,7 @@ def test_rscc_script_scores_label_moved_output(rscc_fixture_factory, rscc_script
 
     rscc_script.main(fx)
 
-    df = pd.read_csv(fx.grid_search_results_path / "rscc_results.csv")
+    df = read_table(fx.output_dir, "rscc").astype({"rscc": float})
     assert len(df) == len(fx.selections)
-    assert df["error"].isna().all(), f"unexpected errors: {df['error'].tolist()}"
+    assert (df["status"] == "success").all(), f"unexpected errors: {df['reason'].tolist()}"
     assert (df["rscc"] > 0.89).all(), f"expected strong self-correlation, got {df['rscc'].tolist()}"

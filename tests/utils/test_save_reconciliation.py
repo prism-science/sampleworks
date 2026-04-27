@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from biotite.structure.io.pdbx import get_structure
 from biotite.structure.io.pdbx.cif import CIFFile
 from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
 from sampleworks.utils.atom_reconciler import AtomReconciler
@@ -191,43 +192,85 @@ def test_relabel_numbers_residues_the_input_lacks_from_their_neighbors():
     np.testing.assert_allclose(relabeled.b_factor, [20.0, 50.0, 20.0, 50.0])
 
 
-@pytest.mark.parametrize(
-    "guidance_type,trajectory_shape",
-    [
-        ("pure_guidance", lambda coords: coords),
-        ("fk_steering", lambda coords: coords.unsqueeze(0)),
-    ],
-)
-def test_save_maps_each_final_and_trajectory_coordinate_set(
-    tmp_path: Path,
-    guidance_type: str,
-    trajectory_shape,
-):
-    """Final, denoised, and next-step CIFs each carry their own coordinates and input labels."""
+def _read_all_models(path: Path) -> np.ndarray:
+    """Read the coordinates of every model in a CIF file.
+
+    Parameters
+    ----------
+    path
+        CIF file to read.
+
+    Returns
+    -------
+    np.ndarray
+        Coordinates, shape ``(models, atoms, 3)``.
+    """
+    return get_structure(CIFFile.read(str(path)), model=None).coord
+
+
+def _trajectory_step(step: int, ensemble_size: int, n_atoms: int) -> torch.Tensor:
+    """Coordinates for one trajectory step, set to ``step + 0.25 * ensemble_member`` everywhere.
+
+    Parameters
+    ----------
+    step
+        Index of the diffusion step.
+    ensemble_size
+        Number of ensemble members.
+    n_atoms
+        Number of atoms per member.
+
+    Returns
+    -------
+    torch.Tensor
+        Coordinates, shape ``(ensemble_size, n_atoms, 3)``.
+    """
+    member_offsets = 0.25 * torch.arange(ensemble_size, dtype=torch.float32)
+    return (step + member_offsets).reshape(ensemble_size, 1, 1).expand(ensemble_size, n_atoms, 3)
+
+
+@pytest.mark.parametrize("guidance_type", ["pure_guidance", "fk_steering"])
+def test_save_maps_each_final_and_trajectory_coordinate_set(tmp_path: Path, guidance_type: str):
+    """Every ensemble member of the final state is saved, every tenth trajectory step is saved
+    with its own coordinates, and FK steering saves its first particle.
+    """
+    n_steps, ensemble_size, n_atoms = 21, 3, 2
     model = build_test_atom_array(chain_ids=["A", "A"], res_ids=[0, 0], atom_names=["N", "CA"])
     struct = build_test_atom_array(chain_ids=["B", "B"], res_ids=[365, 365], atom_names=["N", "CA"])
     reconciler = AtomReconciler.from_arrays(model, struct)
-    final_coords = torch.tensor([[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])
-    denoised_coords = torch.tensor([[[3.0, 0.0, 0.0], [4.0, 0.0, 0.0]]])
-    next_coords = torch.tensor([[[5.0, 0.0, 0.0], [6.0, 0.0, 0.0]]])
+    final_coords = -_trajectory_step(7, ensemble_size, n_atoms)  # (ensemble, atoms, 3)
+    # Next-step coordinates are offset from denoised ones so the two trajectories differ.
+    denoised = [_trajectory_step(i, ensemble_size, n_atoms) for i in range(n_steps)]
+    next_step = [_trajectory_step(i, ensemble_size, n_atoms) + 1000.0 for i in range(n_steps)]
+    if guidance_type == "fk_steering":
+        # Two particles per step, (particles, ensemble, atoms, 3); only particle 0 is saved.
+        denoised = [torch.stack([coords, coords + 500.0]) for coords in denoised]
+        next_step = [torch.stack([coords, coords + 500.0]) for coords in next_step]
 
     save_everything(
         _guidance_config(tmp_path, guidance_type),
-        losses=[],
+        losses=[None, 0.5],
         template_atom_array=relabel_model_residues(model, struct, reconciler),
-        traj_denoised=[trajectory_shape(denoised_coords)],
-        traj_next_step=[trajectory_shape(next_coords)],
+        traj_denoised=denoised,
+        traj_next_step=next_step,
         final_state=final_coords,
         deposit=None,
     )
 
-    paths_and_expected = [
-        (tmp_path / "refined.cif", final_coords),
-        (tmp_path / "trajectory" / "denoised" / "trajectory_0.cif", denoised_coords),
-        (tmp_path / "trajectory" / "next_step" / "trajectory_0.cif", next_coords),
-    ]
-    for path, expected in paths_and_expected:
-        output = load_structure_with_altlocs(path)
-        assert output.chain_id.tolist() == ["B", "B"]
-        assert output.res_id.tolist() == [365, 365]
-        np.testing.assert_allclose(output.coord, expected[0].numpy())
+    np.testing.assert_allclose(_read_all_models(tmp_path / "refined.cif"), final_coords.numpy())
+    output = load_structure_with_altlocs(tmp_path / "refined.cif")
+    assert output.chain_id.tolist() == ["B", "B"]
+    assert output.res_id.tolist() == [365, 365]
+
+    saved_steps = [0, 10, 20]
+    for subdir, offset in [("denoised", 0.0), ("next_step", 1000.0)]:
+        trajectory_dir = tmp_path / "trajectory" / subdir
+        expected_names = {f"trajectory_{step}.cif" for step in saved_steps}
+        assert {path.name for path in trajectory_dir.iterdir()} == expected_names
+        for step in saved_steps:
+            path = trajectory_dir / f"trajectory_{step}.cif"
+            expected = _trajectory_step(step, ensemble_size, n_atoms) + offset
+            np.testing.assert_allclose(_read_all_models(path), expected.numpy())
+            assert load_structure_with_altlocs(path).res_id.tolist() == [365, 365]
+
+    assert (tmp_path / "losses.txt").read_text() == "step,loss\n0,NA\n1,0.5\n"

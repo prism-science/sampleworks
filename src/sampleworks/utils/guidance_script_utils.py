@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import secrets
 import traceback
 from collections import Counter
 from collections.abc import Iterator
@@ -42,10 +43,8 @@ from sampleworks.core.scalers.step_scalers import (
     NoScalingScaler,
 )
 from sampleworks.eval.occupancy_utils import (
-    extract_protein_and_occupancy,
     rcsb_id_from_protein_name,
 )
-from sampleworks.utils.atom_array_utils import parse_structure
 from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.cif_utils import (
     add_category_to_cif,
@@ -72,6 +71,8 @@ from sampleworks.utils.guidance_script_arguments import (
 )
 from sampleworks.utils.msa import MSAManager
 from sampleworks.utils.sequence import apply_sequence_override, infer_sequence_override
+from sampleworks.utils.structure_parsing import parse_structure
+from sampleworks.utils.tracking import write_job_metadata
 
 
 # The following imports aren't compatible with each other and are supported in separate
@@ -79,22 +80,22 @@ from sampleworks.utils.sequence import apply_sequence_override, infer_sequence_o
 try:
     from sampleworks.models.boltz.wrapper import Boltz1Wrapper, Boltz2Wrapper
 except ImportError:
-    Boltz1Wrapper = None  # ty:ignore[invalid-assignment]
+    Boltz1Wrapper = None
     logger.warning("Failed to import Boltz, hopefully you're running a different model")
 try:
     from sampleworks.models.protenix.wrapper import ProtenixWrapper
 except ImportError:
-    ProtenixWrapper = None  # ty:ignore[invalid-assignment]
+    ProtenixWrapper = None
     logger.warning("Failed to import Protenix, hopefully you're running a different model")
 try:
     from sampleworks.models.rf3.wrapper import RF3Wrapper
 except ImportError:
-    RF3Wrapper = None  # ty:ignore[invalid-assignment]
+    RF3Wrapper = None
     logger.warning("Failed to import RF3, hopefully you're running a different model")
 try:
     from sampleworks.models.protpardelle.wrapper import ProtpardelleWrapper
 except (ImportError, OSError):  # OSError can arise from a missing model_params directory
-    ProtpardelleWrapper = None  # ty:ignore[invalid-assignment]
+    ProtpardelleWrapper = None
     logger.warning(
         "Failed to import Protpardelle, hopefully you're running a different model. "
         "If you intended to use Protpardelle, please additionally check that the "
@@ -104,10 +105,11 @@ except (ImportError, OSError):  # OSError can arise from a missing model_params 
 try:
     from sampleworks.models.bioemu2.wrapper import BioEmu2Wrapper
 except ImportError:
-    BioEmu2Wrapper = None  # ty:ignore[invalid-assignment]
+    BioEmu2Wrapper = None
     logger.warning("Failed to import BioEmu2, hopefully you're running a different model")
 
-from sampleworks.utils.torch_utils import try_gpu
+from sampleworks.utils.torch_utils import seed_all_rngs, try_gpu
+from sampleworks.utils.trial_tables import add_trial
 
 
 _RCSB_CACHE = Path("~/.sampleworks/rcsb").expanduser()
@@ -193,6 +195,33 @@ def _logging_deposit_failure(fallback: str) -> Iterator[None]:
         logger.warning(f"{fallback}: {error}")
     except Exception:
         logger.exception(f"{fallback} because of an unexpected error; this is a bug")
+
+
+def _with_override_sequences(deposit: Deposit, structure: dict[str, Any]) -> Deposit:
+    """Extend a deposit that lists fewer residues than the sequence override, or warn.
+
+    Parameters
+    ----------
+    deposit : Deposit
+        Deposited mmCIF.
+    structure : dict[str, Any]
+        Input structure after ``apply_sequence_override``; its ``chain_info`` holds the
+        override sequence of each protein chain.
+
+    Returns
+    -------
+    Deposit
+        ``deposit`` with each protein chain's sequence extended to its override
+        (``Deposit.with_sequences``), or ``deposit`` itself when it cannot be extended.
+    """
+    sequences = {
+        chain_id: info["processed_entity_canonical_sequence"]
+        for chain_id, info in structure["chain_info"].items()
+        if info["chain_type"].is_protein()
+    }
+    with _logging_deposit_failure("Keeping the deposited sequence"):
+        return deposit.with_sequences(sequences)
+    return deposit
 
 
 def save_trajectory(
@@ -775,6 +804,13 @@ def run_guidance(args: GuidanceConfig, model_wrapper, device) -> JobResult:
     handle = logger.add(
         log_path, level="INFO", filter=lambda rec: rec["extra"].get("special", False) is True
     )
+    # Side effect: a run without a seed gets one here, so that the seed is recorded with it.
+    if args.seed is None:
+        args.seed = secrets.randbits(32)
+    seed_all_rngs(args.seed)
+    msa_manager = getattr(model_wrapper, "msa_manager", None)
+    if msa_manager is not None:
+        msa_manager.served_msa_paths.clear()
     started_at = datetime.now()
     try:
         with logger.contextualize(special=True):
@@ -788,7 +824,8 @@ def run_guidance(args: GuidanceConfig, model_wrapper, device) -> JobResult:
     finally:
         logger.remove(handle)
 
-    _write_job_metadata(args.output_dir, args, job_result)
+    served_msa_paths = msa_manager.served_msa_paths if msa_manager is not None else ()
+    write_job_metadata(args.output_dir, args, job_result, served_msa_paths)
     return job_result
 
 
@@ -804,8 +841,9 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
     Parameters
     ----------
     args : GuidanceConfig
-        Run configuration. Its ``guidance_type`` selects the scaler; pure guidance reads
-        ``step_size`` and ``step_scaler_type`` from it, FK steering reads ``guidance_weight``.
+        Run configuration. Its ``guidance_type`` selects the scaler, and its
+        ``guidance_weight`` is the scaler's step size. Pure guidance also reads
+        ``step_scaler_type`` from it.
 
     Returns
     -------
@@ -821,9 +859,8 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
         ``"dataspace"``, ``"noisespace"`` or ``"none"``.
     """
     guidance_type = args.guidance_type
-    # TODO: unify step_size and guidance_weight, no need for both of them now
     if guidance_type == GuidanceType.PURE_GUIDANCE:
-        step_size, step_scaler_type = args.step_size, args.step_scaler_type
+        step_size, step_scaler_type = args.guidance_weight, args.step_scaler_type
     elif guidance_type == GuidanceType.FK_STEERING:
         step_size, step_scaler_type = args.guidance_weight, "noisespace"
     elif guidance_type == GuidanceType.LATENT_OPT:
@@ -865,9 +902,10 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     is_boltz = "Boltz" in wrapper_class_name
     is_bioemu2 = "BioEmu2" in wrapper_class_name
 
-    structure = apply_sequence_override(
-        structure, args.sequence or infer_sequence_override(structure)
-    )
+    sequence_override = args.sequence or infer_sequence_override(structure)
+    structure = apply_sequence_override(structure, sequence_override)
+    if deposit is not None and sequence_override:
+        deposit = _with_override_sequences(deposit, structure)
 
     # Annotate structure with model-specific configuration (including recycling_steps)
     # See https://github.com/prism-science/sampleworks/issues/192 for a plan to organize this
@@ -1103,49 +1141,6 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
         logger.info(f"Saved chiral gradient stats to {stats_path}")
 
 
-def _write_job_metadata(
-    output_dir: str | Path,
-    args: GuidanceConfig,
-    job_result: JobResult,
-) -> None:
-    """Write ``job_metadata.json`` merging GuidanceConfig and JobResult fields.
-
-    Both :py:meth:`GuidanceConfig.as_dict` and :py:meth:`JobResult.as_dict` apply
-    container-to-host path remapping, so the merged file is consistent regardless of
-    where the run executed.
-
-    Parameters
-    ----------
-    output_dir : str | Path
-        Directory in which to write ``job_metadata.json``. Created if missing.
-    args : GuidanceConfig
-        Configuration used for the guidance run. Provides the base metadata payload.
-    job_result : JobResult
-        Completed job result. Its fields (notably ``started_at``, ``finished_at``,
-        ``runtime_seconds``, ``status``, ``exit_code``) are merged on top of the
-        ``GuidanceConfig`` payload.
-
-    Notes
-    -----
-    ``args.protein`` is the grid-search protein name, which may carry occupancy tokens
-    (``3T94_1.0occA``). ``protein`` records the RCSB id parsed from it, so evaluation can match
-    protein configurations keyed by id, and ``protein_name`` keeps the full name. Names that
-    are not an RCSB id plus occupancy tokens are recorded unchanged in both keys.
-    """
-    metadata = args.as_dict()
-    metadata.update(job_result.as_dict())
-    protein_name = str(args.protein)
-    _, altloc_occupancies = extract_protein_and_occupancy(protein_name)
-    if altloc_occupancies:
-        metadata["altloc_occupancies"] = altloc_occupancies
-    metadata["protein"] = rcsb_id_from_protein_name(protein_name) or protein_name
-    metadata["protein_name"] = protein_name
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_dir / "job_metadata.json", "w") as fp:
-        json.dump(metadata, fp)
-
-
 def epoch_seconds(time_to_convert: datetime) -> float:
     """Convert a :class:`datetime.datetime` to seconds since the Unix epoch."""
     return (time_to_convert - datetime(1970, 1, 1)).total_seconds()
@@ -1162,18 +1157,13 @@ def get_job_result(
     """Build the serializable result record for a completed guidance job."""
     start_time = epoch_seconds(started_at)
     end_time = epoch_seconds(ended_at)
-    # Only Boltz2 has a sampling method, and only FK steering a guidance weight and
-    # gradient-descent steps; other runs record None and -1 in their place.
+    # Only Boltz2 has a sampling method; other runs record None in its place.
     is_boltz2 = args.model_name == StructurePredictor.BOLTZ_2
-    is_fk_steering = args.guidance_type == GuidanceType.FK_STEERING
     result = JobResult(
         protein=args.protein,
         model_name=args.model_name,
         method=args.method if is_boltz2 else None,
-        scaler=args.guidance_type,
         ensemble_size=args.ensemble_size,
-        gradient_weight=args.guidance_weight if is_fk_steering else -1.0,
-        gd_steps=args.num_gd_steps if is_fk_steering else -1,
         status=status,
         exit_code=exit_code,
         runtime_seconds=round(end_time - start_time, 2),
@@ -1182,12 +1172,28 @@ def get_job_result(
         log_path=args.log_path or os.path.join(args.output_dir, "run.log"),
         output_dir=args.output_dir,
         loss_type=args.loss_type,
+        altloc_occupancies=args.altloc_occupancies,
     )
     return result
 
 
-def run_guidance_job_queue(job_queue_path: str) -> list[JobResult]:
-    """Load a pickled job queue, reuse one model wrapper, and run all jobs."""
+def run_guidance_job_queue(
+    job_queue_path: str, results_path: Path | None = None
+) -> list[JobResult]:
+    """Load a pickled job queue, reuse one model wrapper, and run all jobs.
+
+    Parameters
+    ----------
+    job_queue_path : str
+        Pickled list of the ``GuidanceConfig`` of each job.
+    results_path : Path | None
+        The grid search's ``results.json``. Each trial is added to it when the trial finishes.
+
+    Returns
+    -------
+    list[JobResult]
+        Result of each job, in the order of the queue.
+    """
     with open(job_queue_path, "rb") as fp:
         job_queue: list[GuidanceConfig] = pickle.load(fp)
 
@@ -1213,6 +1219,12 @@ def run_guidance_job_queue(job_queue_path: str) -> list[JobResult]:
         logger.info(f"Running job {i + 1}/{len(job_queue)}: {job}")
 
         job_result = run_guidance(job, model_wrapper, device)
+        if results_path is not None:
+            # A results.json that cannot be read or written must not stop the remaining trials.
+            try:
+                add_trial(results_path, Path(job.output_dir))
+            except Exception:
+                logger.exception(f"Could not add the trial in {job.output_dir} to {results_path}")
 
         job_results.append(job_result)
         torch.cuda.empty_cache()  # just in case

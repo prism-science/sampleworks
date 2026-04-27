@@ -66,9 +66,7 @@ def _make_args(
 _EXPECTED_COLS = {
     "protein",
     "selection",
-    "structure_pattern",
-    "map_pattern",
-    "base_map_dir",
+    "structure",
     "resolution",
 }
 
@@ -77,7 +75,7 @@ _EXPECTED_COLS = {
 def test_main_writes_expected_output_columns_and_derived_paths(
     tmp_path: Path, resources_dir: Path, find_altloc_script
 ):
-    """Two-row happy path: verifies output schema, derived path columns, and
+    """Two-row happy path: verifies output schema, the structure column, and
     that only span selections appear in the ``selection`` column."""
     input_csv = _altloc_input_csv(tmp_path, resources_dir, n_rows=2)
     output_file = tmp_path / "output.csv"
@@ -92,9 +90,7 @@ def test_main_writes_expected_output_columns_and_derived_paths(
 
     for i, row in df.iterrows():
         assert row["protein"] == f"1VME_{i}"
-        assert row["structure_pattern"] == "1vme_final_carved_edited_0.5occA_0.5occB.cif"
-        assert row["map_pattern"] == "1vme_final_carved_edited_0.5occA_0.5occB_1.80A.ccp4"
-        assert row["base_map_dir"] == "1vme"
+        assert Path(row["structure"]).name == "1vme_final_carved_edited_0.5occA_0.5occB.cif"
         assert row["resolution"] == pytest.approx(1.8)
 
         entries = row["selection"].split(";")
@@ -135,6 +131,4 @@ def test_large_min_span_yields_empty_selection(
 
     assert pd.isna(row["selection"]) or row["selection"] == ""
     assert row["protein"] == "1VME_0"
-    assert row["structure_pattern"] == "1vme_final_carved_edited_0.5occA_0.5occB.cif"
-    assert row["map_pattern"] == "1vme_final_carved_edited_0.5occA_0.5occB_1.80A.ccp4"
-    assert row["base_map_dir"] == "1vme"
+    assert Path(row["structure"]).name == "1vme_final_carved_edited_0.5occA_0.5occB.cif"

@@ -52,10 +52,11 @@ labelled ``model_<i>-model_<j>`` instead of altloc IDs.
 
 Use ``find_altloc_selections.py --min-span 1`` to ensure single-residue side chain only
 selections.
+
+Writes an export with the metric table ``altloc_classification`` under ``--output-dir``.
 """
 
 import argparse
-import json
 import operator
 import re
 from collections.abc import Callable, Mapping
@@ -67,6 +68,7 @@ import numpy as np
 import pandas as pd
 from biotite.structure import AtomArray, AtomArrayStack
 from loguru import logger
+from sampleworks.eval.export_utils import MetricStatus, MetricTable, Selection, write_export
 from sampleworks.eval.grid_search_eval_utils import resolve_cif_path
 from sampleworks.metrics.lddt import AllAtomLDDT
 from sampleworks.metrics.rmsd import AllAtomRMSD
@@ -74,7 +76,6 @@ from sampleworks.utils.atom_array_utils import (
     ATOMWORKS_COMPARISON_OPS,
     BACKBONE_ATOM_TYPES,
     BLANK_ALTLOC_IDS,
-    get_mask_from_old_selection_string,
     load_conformer_pairs,
     parse_selection_string,
 )
@@ -84,20 +85,14 @@ from sampleworks.utils.structure_utils import selection_to_residues
 _ATOMWORKS_CHAIN_RE = re.compile(r"chain_id\s*==\s*['\"]([^'\"]+)['\"]")
 
 
-OUTPUT_COLUMNS = [
-    "protein",
-    "selection",
-    "chain",
-    "start_res",
-    "end_res",
-    "span_length",
-    "classification",
-    "score",
-    "score_metric",
-    "n_backbone_altloc_residues",
-    "n_altlocs",
-    "pair_scores",
-]
+class SkippedSelection(Exception):
+    """A selection that cannot be classified. We fill out the error message with the "reason"
+    in the table."""
+
+
+class UndefinedClassification(Exception):
+    """A selection with no loop score. We fill out the error message with the "reason" in the
+    table."""
 
 
 def _max_contiguous_run(sorted_res_ids: np.ndarray | list[int]) -> int:
@@ -261,13 +256,12 @@ def _classify_selection(
     ],
     altloc_ids: list[str],
     selection_str: str,
-    protein: str,
     structure_altloc_mask: np.ndarray,
     structure_backbone_mask: np.ndarray,
     domain_shift_min_span: int,
     scorer: SpanScorer,
     loop_score_threshold: float,
-) -> tuple[dict, set[tuple[str, int]]] | None:
+) -> tuple[dict, set[tuple[str, int]]]:
     """Classify one contiguous altloc selection into a conformational type.
 
     1. If the span has no backbone altlocs anywhere, it is classified as ``side_chain_only``.
@@ -280,34 +274,26 @@ def _classify_selection(
        score against ``loop_score_threshold`` to classify the span as
        ``small_loop`` or ``large_loop``.
 
-    Returns ``(row_dict, covered_altloc_residues)`` on success or ``None`` if the
-    selection could not be applied.
+    Returns ``(row_dict, covered_altloc_residues)``.
 
-    ``row_dict`` has the keys:
-    ``protein``, ``selection``, ``chain``, ``start_res``, ``end_res``,
-    ``span_length``, ``classification``, ``score``, ``score_metric``,
-    ``n_backbone_altloc_residues``, ``n_altlocs``, and ``pair_scores`` (a
-    JSON encoded ``{pair_label: score}`` map so the dict can be loaded
-    through the CSV intact via ``json.loads``).
+    ``row_dict`` has the value columns of the ``altloc_classification`` table:
+    ``change_class``, ``score``, ``pair_scores`` (a ``{pair_label: score}`` dictionary) and
+    ``n_backbone_altloc_residues``. ``score`` and ``pair_scores`` are left out when the
+    selection is classified without a loop score.
 
     ``covered_altloc_residues`` is the set of ``(chain_id, res_id)`` pairs in the
     span that carry any altloc, used for the caller's residue-coverage invariant
     check.
+
+    Raises ``SkippedSelection`` if the selection matches no atoms or its chain is unclear,
+    ``UndefinedClassification`` if no altloc pair could be scored, and ``ValueError`` or
+    ``SyntaxError`` if the selection cannot be applied.
     """
-    try:
-        if not any(op in selection_str for op in ATOMWORKS_COMPARISON_OPS):
-            sel_mask = get_mask_from_old_selection_string(atom_array, selection_str)
-        else:
-            sel_mask = atom_array.mask(selection_str)
-    except (ValueError, SyntaxError) as e:
-        logger.error(f"[{protein}] failed to apply selection '{selection_str}': {e}")
-        return None
+    sel_mask = atom_array.mask(selection_str)
 
     if not sel_mask.any():
-        logger.warning(f"[{protein}] selection matched no atoms: {selection_str}")
-        return None
+        raise SkippedSelection("the selection matched no atoms")
 
-    sel_res_ids = np.unique(atom_array.res_id[sel_mask])
     sel_chain_ids = np.unique(atom_array.chain_id[sel_mask])
 
     # Chain is taken from the selection string. Fall back to the
@@ -315,20 +301,17 @@ def _classify_selection(
     chain_from_sel = _chain_from_selection(selection_str)
     if chain_from_sel is None:
         if len(sel_chain_ids) != 1:
-            logger.warning(
-                f"{protein} selection '{selection_str}' did not specify a chain and "
-                f"matched atoms that exist in these chains {sel_chain_ids.tolist()}, skipping"
+            raise SkippedSelection(
+                "the selection did not specify a chain and matched atoms that exist in "
+                f"these chains: {sel_chain_ids.tolist()}"
             )
-            return None
         chain = str(sel_chain_ids[0])
     else:
         if not (len(sel_chain_ids) == 1 and str(sel_chain_ids[0]) == chain_from_sel):
-            logger.warning(
-                f"{protein} selection '{selection_str}' has chain "
-                f"'{chain_from_sel}' but mask matched atoms exist in chains "
-                f"{sel_chain_ids.tolist()} skipping"
+            raise SkippedSelection(
+                f"the selection has chain '{chain_from_sel}' but matched atoms exist in "
+                f"chains {sel_chain_ids.tolist()}"
             )
-            return None
         chain = chain_from_sel
 
     sel_altloc_mask = sel_mask & structure_altloc_mask
@@ -343,30 +326,16 @@ def _classify_selection(
     )
     n_backbone = len(backbone_altloc_res_ids)
 
-    row = {
-        "protein": protein,
-        "selection": selection_str,
-        "chain": chain,
-        "start_res": int(sel_res_ids.min()),
-        "end_res": int(sel_res_ids.max()),
-        "span_length": int(len(sel_res_ids)),
-        "n_backbone_altloc_residues": n_backbone,
-        "n_altlocs": len(altloc_ids),
-        # JSON encoded so the pair calculation can be loaded back through the CSV
-        "pair_scores": json.dumps({}),
-        "score_metric": scorer.metric_name,
-        "score": float("nan"),
-        "classification": "",
-    }
+    row: dict = {"n_backbone_altloc_residues": n_backbone}
 
     # Side chain only: no backbone altlocs anywhere in the span.
     if n_backbone == 0:
-        row["classification"] = "side_chain_only"
+        row["change_class"] = "side_chain_only"
         return row, covered_altloc_residues
 
     # Domain shift: contiguous backbone-altloc run exceeds threshold (default 50).
     if _max_contiguous_run(backbone_altloc_res_ids) > domain_shift_min_span:
-        row["classification"] = "domain_shift"
+        row["change_class"] = "domain_shift"
         return row, covered_altloc_residues
 
     # Loop classification via pairwise strategy scores across all altloc pairs
@@ -378,20 +347,18 @@ def _classify_selection(
             pair_scores[f"{altloc_ids[i]}-{altloc_ids[j]}"] = _score_pair_with_scorer(
                 scorer, gt, pred, chain, backbone_altloc_res_ids
             )
-    row["pair_scores"] = json.dumps(pair_scores)
-
-    finite_vals = [v for v in pair_scores.values() if np.isfinite(v)]
-    if not finite_vals:
-        raise RuntimeError(
-            f"[{protein}] could not compute {scorer.metric_name} for any altloc pair "
-            f"in span '{selection_str}' "
-            f"(backbone-altloc residues: {backbone_altloc_res_ids}). "
-            "Refusing to emit an indeterminate classification."
+    finite_scores = {pair: v for pair, v in pair_scores.items() if np.isfinite(v)}
+    if not finite_scores:
+        raise UndefinedClassification(
+            f"could not compute {scorer.metric_name} for any altloc pair "
+            f"(backbone-altloc residues: {backbone_altloc_res_ids})"
         )
 
-    worst = float(scorer.worse_pair_score(finite_vals))
+    # A pair that could not be scored is left out of pair_scores.
+    row["pair_scores"] = finite_scores
+    worst = float(scorer.worse_pair_score(list(finite_scores.values())))
     row["score"] = worst
-    row["classification"] = (
+    row["change_class"] = (
         "small_loop" if scorer.is_small_loop_score(worst, loop_score_threshold) else "large_loop"
     )
     return row, covered_altloc_residues
@@ -403,23 +370,43 @@ def _process_structure(
     domain_shift_min_span: int,
     scoring_strategy: SpanScorer,
     loop_score_threshold: float,
-) -> list[dict]:
+) -> tuple[list[dict], list[Selection]]:
+    """Classify every selection of one structure file.
+
+    Parameters
+    ----------
+    input_row
+        Row of the input CSV, with ``protein``, ``structure`` and ``selection``.
+    cif_root
+        Root directory to resolve a relative ``structure`` path against.
+    domain_shift_min_span
+        A backbone-altloc run longer than this many residues is a ``domain_shift``.
+    scoring_strategy
+        Metric used to tell ``small_loop`` from ``large_loop``.
+    loop_score_threshold
+        Threshold of the loop score.
+
+    Returns
+    -------
+    tuple[list[dict], list[Selection]]
+        The ``altloc_classification`` rows, one per selection, and the selections they point
+        to. A structure file that does not exist gets one ``skipped`` row with no
+        ``selection_id``. Side effect: an error is logged for each row that is not
+        ``success``.
+    """
     protein = str(input_row["protein"])
     cif_path = resolve_cif_path(input_row, cif_root)
-    if not cif_path.exists():
-        logger.error(f"[{protein}] CIF file not found: {cif_path}")
-        return []
-
     selection_field = input_row.get("selection", "")
     if not isinstance(selection_field, str) or not selection_field.strip():
         logger.warning(f"[{protein}] no selections in CSV row for {cif_path}")
-        return []
+        return [], []
+    if not cif_path.exists():
+        reason = f"CIF file not found: {cif_path}"
+        logger.error(f"[{protein}] {reason}")
+        return [{"status": MetricStatus.SKIPPED, "reason": reason}], []
 
     logger.info(f"[{protein}] loading {cif_path}")
     atom_array, conformer_ids, pair_arrays = load_conformer_pairs(cif_path)
-    if len(conformer_ids) < 2:
-        logger.warning(f"[{protein}] structure has <2 conformers ({conformer_ids}); skipping")
-        return []
 
     structure_altloc_mask = ~np.isin(atom_array.altloc_id, list(BLANK_ALTLOC_IDS))
     structure_backbone_mask = np.isin(atom_array.atom_name, BACKBONE_ATOM_TYPES)
@@ -435,8 +422,26 @@ def _process_structure(
     }
 
     rows: list[dict] = []
+    selections: list[Selection] = []
     classified_res_ids: set[tuple[str, int]] = set()
+
+    def unclassified_row(status: MetricStatus, reason: str, selection_id: str | None) -> dict:
+        logger.error(f"[{protein}] selection '{selection_str}' is {status}: {reason}")
+        return {"selection_id": selection_id, "status": status, "reason": reason}
+
     for selection_str in [s.strip() for s in selection_field.split(";") if s.strip()]:
+        try:
+            selection = Selection.of_structure(cif_path, selection_str)
+        # We don't want one selection that cannot be read to stop the other selections.
+        except Exception as e:
+            rows.append(unclassified_row(MetricStatus.ERROR, str(e), None))
+            continue
+        selections.append(selection)
+        selection_id = selection.selection_id
+        if len(conformer_ids) < 2:
+            reason = f"the structure has fewer than two conformers: {conformer_ids}"
+            rows.append(unclassified_row(MetricStatus.SKIPPED, reason, selection_id))
+            continue
         # find_altloc_selections.py may append a combined selection unioning every altloc
         # span (atomworks-style "res_id == .. or .."). Skip only that redundant total union
         # to avoid double-counting. True discontinuous "or" selections are still
@@ -446,28 +451,37 @@ def _process_structure(
             # A single span can cover every altloc residue too (7DMS residue 5). Only the
             # union carries "((" (see cif_utils.find_altloc_selections), so skip on that mark alone.
             if "((" in selection_str:
+                reason = "the selection is the union of the other altloc selections"
+                logger.info(f"[{protein}] skipping selection '{selection_str}': {reason}")
+                rows.append(
+                    {"selection_id": selection_id, "status": MetricStatus.SKIPPED, "reason": reason}
+                )
                 continue
         try:
-            out = _classify_selection(
+            classified_row, covered = _classify_selection(
                 atom_array=atom_array,
                 pair_arrays=pair_arrays,
                 altloc_ids=conformer_ids,
-                selection_str=selection_str,
-                protein=protein,
+                selection_str=selection.selection_text,
                 structure_altloc_mask=structure_altloc_mask,
                 structure_backbone_mask=structure_backbone_mask,
                 domain_shift_min_span=domain_shift_min_span,
                 scorer=scoring_strategy,
                 loop_score_threshold=loop_score_threshold,
             )
-        except RuntimeError as e:
-            # An indeterminate span must not discard the rows already classified in this batch.
-            logger.error(f"[{protein}] skipping selection '{selection_str}': {e}")
+        except SkippedSelection as e:
+            rows.append(unclassified_row(MetricStatus.SKIPPED, str(e), selection_id))
             continue
-        if out is None:
+        except UndefinedClassification as e:
+            rows.append(unclassified_row(MetricStatus.UNDEFINED, str(e), selection_id))
             continue
-        classified_row, covered = out
-        rows.append(classified_row)
+        except (ValueError, SyntaxError) as e:
+            reason = f"failed to apply the selection: {e}"
+            rows.append(unclassified_row(MetricStatus.ERROR, reason, selection_id))
+            continue
+        rows.append(
+            {"selection_id": selection_id, "status": MetricStatus.SUCCESS, **classified_row}
+        )
         classified_res_ids.update(covered)
 
     # residues across all classified spans should equal total unique
@@ -490,7 +504,7 @@ def _process_structure(
             "This typically means --min-span > 1 was used upstream."
         )
 
-    return rows
+    return rows, selections
 
 
 def main(args: argparse.Namespace) -> None:
@@ -509,21 +523,47 @@ def main(args: argparse.Namespace) -> None:
         raise ValueError(f"Input CSV missing required columns: {missing}")
 
     all_rows: list[dict] = []
+    all_selections: list[Selection] = []
     for _, row in input_df.iterrows():
-        all_rows.extend(
-            _process_structure(
-                input_row=row,
-                cif_root=args.cif_root,
-                domain_shift_min_span=args.domain_shift_min_span,
-                scoring_strategy=scoring_strategy,
-                loop_score_threshold=loop_score_threshold,
-            )
+        rows, selections = _process_structure(
+            input_row=row,
+            cif_root=args.cif_root,
+            domain_shift_min_span=args.domain_shift_min_span,
+            scoring_strategy=scoring_strategy,
+            loop_score_threshold=loop_score_threshold,
         )
+        all_rows += rows
+        all_selections += selections
 
-    out_df = pd.DataFrame(all_rows, columns=pd.Index(OUTPUT_COLUMNS))
-    args.output_file.parent.mkdir(parents=True, exist_ok=True)
-    out_df.to_csv(args.output_file, index=False)
-    logger.info(f"Wrote {len(out_df)} classified spans to {args.output_file}")
+    write_export(
+        args.output_dir,
+        # the rows describe structure files, so the export has no trials
+        {},
+        job="classify_altloc_regions",
+        version=1,
+        settings={
+            "domain_shift_min_span": args.domain_shift_min_span,
+            "loop_score_metric": args.loop_score_metric,
+            "loop_score_threshold": loop_score_threshold,
+        },
+        metrics=[
+            MetricTable(
+                name="altloc_classification",
+                version=1,
+                ids=("selection_id",),
+                values={
+                    "change_class": "string",
+                    "score": "float64",
+                    "pair_scores": "JSON dictionary",
+                    "n_backbone_altloc_residues": "int64",
+                },
+                rows=all_rows,
+            )
+        ],
+        selections=all_selections,
+        strict=args.strict,
+    )
+    logger.info(f"Wrote {len(all_rows)} classified spans to {args.output_dir}")
 
 
 if __name__ == "__main__":
@@ -540,15 +580,22 @@ if __name__ == "__main__":
         type=Path,
         required=True,
         help="Output CSV from find_altloc_selections.py (must contain 'protein' "
-        "and 'selection'. May contain 'structure' or 'structure_pattern').",
+        "'selection' and 'structure').",
     )
     parser.add_argument(
         "--cif-root",
         type=Path,
         default=None,
-        help="Optional root directory to resolve 'structure_pattern' entries against.",
+        help="Optional root directory to resolve relative 'structure' paths against.",
     )
-    parser.add_argument("--output-file", type=Path, required=True)
+    parser.add_argument(
+        "--output-dir", type=Path, required=True, help="Folder to write the export to."
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if the export breaks the data contract, instead of logging a warning.",
+    )
     parser.add_argument("--domain-shift-min-span", type=int, default=50)
     parser.add_argument(
         "--loop-score-metric",

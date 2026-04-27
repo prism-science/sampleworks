@@ -1,7 +1,9 @@
-"""Tests for phasing a loss's weight in over the guided steps."""
+"""Tests for phasing a guidance weight in over the trajectory."""
+
+import math
 
 import pytest
-from sampleworks.core.losses.weight_schedule import guidance_progress, WeightSchedule
+from sampleworks.core.losses.weight_schedule import trajectory_progress, WeightSchedule
 
 
 class TestWeightSchedule:
@@ -33,20 +35,34 @@ class TestWeightSchedule:
     @pytest.mark.parametrize(
         ("start", "end"), [(-0.1, 0.5), (0.5, 1.1), (0.8, 0.6)], ids=["below", "above", "reversed"]
     )
-    def test_bounds_outside_the_guided_steps_or_reversed_are_rejected(self, start, end):
+    def test_bounds_outside_the_trajectory_or_reversed_are_rejected(self, start, end):
         with pytest.raises(ValueError, match="0 <= start <= end <= 1"):
             WeightSchedule(start=start, end=end)
 
+    def test_cosine_shape_eases_in_along_sin_squared(self):
+        schedule = WeightSchedule(start=0.0, end=1.0, shape="cosine")
 
-class TestGuidanceProgress:
-    def test_runs_from_zero_at_the_first_guided_step_to_one_at_the_last(self):
-        progress = [guidance_progress(i, first_guided_step=120, num_steps=200) for i in (120, 199)]
+        fractions = [schedule.fraction(p) for p in (0.0, 0.25, 0.5, 1.0)]
 
-        assert progress == [0.0, 1.0]
+        assert fractions == pytest.approx([0.0, math.sin(math.pi / 8) ** 2, 0.5, 1.0])
 
-    def test_is_linear_in_the_step_index(self):
-        assert guidance_progress(150, first_guided_step=100, num_steps=201) == pytest.approx(0.5)
+    def test_unknown_shape_is_rejected(self):
+        with pytest.raises(ValueError, match="shape"):
+            WeightSchedule(start=0.0, end=1.0, shape="sigmoid")  # ty: ignore[invalid-argument-type]
 
-    def test_a_single_guided_step_is_the_last_one(self):
-        """Every scheduled weight must be in full force on the last guided step."""
-        assert guidance_progress(9, first_guided_step=9, num_steps=10) == 1.0
+
+class TestTrajectoryProgress:
+    def test_runs_from_zero_at_the_first_step_to_just_short_of_one_at_the_last(self):
+        assert [trajectory_progress(i, num_steps=200) for i in (0, 199)] == [0.0, 199 / 200]
+
+    def test_cosine_schedule_over_the_trajectory_is_the_mlipdiff_ramp(self):
+        """MLIPDiff ramps guidance by cos^2(pi/2 * t/T) for t = T..1, i.e. t = N - i."""
+        num_steps = 200
+        schedule = WeightSchedule(start=0.0, end=1.0, shape="cosine")
+
+        ramp = [schedule.fraction(trajectory_progress(i, num_steps)) for i in range(num_steps)]
+
+        mlipdiff = [
+            math.cos(0.5 * math.pi * (num_steps - i) / num_steps) ** 2 for i in range(num_steps)
+        ]
+        assert ramp == pytest.approx(mlipdiff, abs=1e-12)

@@ -14,6 +14,7 @@ from typing import Any
 from sampleworks.core.losses.config import LOSS_OPTIONS_KEY, LossConfig
 from sampleworks.core.losses.options import option_type
 from sampleworks.core.losses.registry import get_loss_spec, loss_type_names
+from sampleworks.eval.occupancy_utils import parse_altloc_occupancies
 from sampleworks.utils.guidance_constants import GuidanceType, Losses, StructurePredictor
 from sampleworks.utils.sequence import resolve_sequence_arg
 
@@ -238,7 +239,6 @@ _LATENT_OPT_ATTRS = (
 # from a parsed argparse.Namespace onto a GuidanceConfig instance.
 _DYNAMIC_ATTRS = [
     # pure guidance
-    "step_size",
     "step_scaler_type",
     # fk steering
     "num_particles",
@@ -303,6 +303,11 @@ class GuidanceConfig:
     loss_config: dict[str, Any] = field(default_factory=dict)
     sequence: str | None = None
     deposit_cif: Path | str | None = None
+    # Altloc label to its occupancy in the experimental data, recorded for evaluation.
+    altloc_occupancies: dict[str, float] | None = None
+    # Seed of every global random number generator. Left as None, the run picks one and
+    # records it here, so the trial can be repeated.
+    seed: int | None = None
 
     # DO NOT remove the **kwargs, it is for compatibility with argparse.
     def add_argument(self, name: str, default: Any = None, **kwargs):
@@ -410,6 +415,14 @@ class GuidanceConfig:
                 f"This script is fixed to --guidance-type {guidance_type}."
                 f" Use sampleworks-guidance for other guidance types."
             )
+        try:
+            altloc_occupancies = (
+                None
+                if args.altloc_occupancies is None
+                else parse_altloc_occupancies(args.altloc_occupancies)
+            )
+        except ValueError as err:
+            parser.error(str(err))
 
         config = cls(
             protein=args.protein,
@@ -429,6 +442,8 @@ class GuidanceConfig:
             loss_config=loss_config.to_mapping(),
             sequence=resolve_sequence_arg(args.sequence),
             deposit_cif=args.deposit_cif,
+            altloc_occupancies=altloc_occupancies,
+            seed=args.seed,
         )
 
         # __post_init__ already set defaults for model/guidance-specific
@@ -604,7 +619,7 @@ class GuidanceConfig:
                 setattr(self, attr, getattr(args, attr))
             self.ensemble_size = job.ensemble_size
         else:
-            self.step_size = job.gradient_weight
+            self.guidance_weight = job.gradient_weight
             self.step_scaler_type = args.step_scaler_type
             self.ensemble_size = job.ensemble_size
 
@@ -618,7 +633,8 @@ class GuidanceConfig:
         ``loss_config`` is emitted as a JSON string rather than a nested
         mapping: this dictionary is also written into the output CIF as the
         ``sampleworks`` category, where a nested value would be read as a column
-        of rows and produce a broken category.
+        of rows and produce a broken category. ``altloc_occupancies`` is a JSON
+        string for the same reason.
         """
         output = self.__dict__.copy()
         output["density"] = (
@@ -633,6 +649,9 @@ class GuidanceConfig:
         output["loss_type"] = self.loss_type
         output["loss_config"] = json.dumps(
             self.resolved_loss_config().remapped_paths(_remap_container_path)
+        )
+        output["altloc_occupancies"] = (
+            None if self.altloc_occupancies is None else json.dumps(self.altloc_occupancies)
         )
         return output
 
@@ -829,7 +848,22 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
         "entity_poly_seq, struct_asym and pdbx_poly_seq_scheme categories. Defaults to the "
         "RCSB entry named by --protein.",
     )
+    parser.add_argument(
+        "--altloc-occupancies",
+        type=str,
+        default=None,
+        help="Occupancy of each altloc in the experimental data, e.g. 0.25occA_0.75occB for a "
+        "synthetic map made with those occupancies. Recorded as altloc_occupancies in "
+        "job_metadata.json, where evaluation reads the reference occupancies from.",
+    )
     parser.add_argument("--output-dir", type=str, default="output", help="Output directory")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed. Without it, the run picks a random seed and records it in "
+        "job_metadata.json. Pass a recorded seed to repeat a trial.",
+    )
     parser.add_argument(
         "--log-path", type=str, default="", help="Log file path (default: output-dir/run.log)"
     )
@@ -902,7 +936,12 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
 ######################
 def add_pure_guidance_args(parser: argparse.ArgumentParser | GuidanceConfig):
     """Add CLI arguments specific to pure guidance sampling."""
-    parser.add_argument("--step-size", type=float, default=0.1, help="Gradient step")
+    parser.add_argument(
+        "--guidance-weight",
+        type=float,
+        default=0.1,
+        help="Weight of the guidance, which is the step size of the step scaler",
+    )
     parser.add_argument(
         "--step-scaler-type",
         type=str,
@@ -1133,6 +1172,7 @@ class JobConfig:
     log_path: str
     sequence: str | None = None
     deposit_cif: Path | None = None
+    altloc_occupancies: dict[str, float] | None = None
 
 
 @dataclass
@@ -1142,10 +1182,7 @@ class JobResult:
     protein: str
     model_name: str
     method: str | None
-    scaler: str
     ensemble_size: int
-    gradient_weight: float
-    gd_steps: int
     status: str
     exit_code: int
     runtime_seconds: float
@@ -1156,6 +1193,7 @@ class JobResult:
     # Comma-separated loss names. Results written before losses were selectable
     # were all density runs.
     loss_type: str = DEFAULT_LOSS_TYPE.value
+    altloc_occupancies: dict[str, float] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a dictionary representation of the job result.

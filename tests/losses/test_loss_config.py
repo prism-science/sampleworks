@@ -104,13 +104,16 @@ class TestParsing:
     def test_weight_schedule_is_parsed_and_round_trips(self):
         mapping = {
             "real_space_density": {"weight": 0.5},
-            "structure_factor": {"weight": 0.5, "weight_schedule": {"start": 0.6, "end": 1.0}},
+            "structure_factor": {
+                "weight": 0.5,
+                "weight_schedule": {"start": 0.6, "end": 1.0, "shape": "cosine"},
+            },
         }
 
         config = LossConfig.from_mapping(mapping)
 
         assert config.entries[0].weight_schedule is None
-        assert config.entries[1].weight_schedule == WeightSchedule(start=0.6, end=1.0)
+        assert config.entries[1].weight_schedule == WeightSchedule(0.6, 1.0, shape="cosine")
         assert config.to_mapping() == mapping
 
     def test_mapping_survives_json_and_pickle(self):
@@ -145,11 +148,11 @@ class TestValidation:
 
     @pytest.mark.parametrize(
         "schedule",
-        [{"start": 0.6}, {"start": 0.6, "end": 1.0, "shape": "linear"}, [0.6, 1.0]],
+        [{"start": 0.6}, {"start": 0.6, "end": 1.0, "kind": "linear"}, [0.6, 1.0]],
         ids=["missing-end", "extra-key", "not-a-mapping"],
     )
-    def test_weight_schedule_must_give_exactly_start_and_end(self, schedule):
-        with pytest.raises(ValueError, match=r"exactly the keys \['end', 'start'\]"):
+    def test_weight_schedule_must_give_start_and_end_and_at_most_shape(self, schedule):
+        with pytest.raises(ValueError, match="the keys 'start' and 'end'"):
             LossConfig.from_mapping({"real_space_density": {"weight_schedule": schedule}})
 
     def test_weight_schedule_bounds_are_checked(self):

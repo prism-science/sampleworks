@@ -72,7 +72,11 @@ pixi run -e bioemu2 sampleworks-guidance --model bioemu2 --guidance-type pure_gu
 `run_grid_search.py --model bioemu2` takes `--bioemu2-mode` and `--bioemu2-no-msa-server`. A grid
 spans several proteins, so it fetches MSAs from ColabFold rather than taking one `--msa-path`.
 
-`BIOEMU2_MSA_CACHE` and `BIOEMU2_EMBEDS_CACHE` (BioEmu2's own caches) apply as documented upstream.
+MSAs are fetched through sampleworks' `MSAManager` and cached in `MSA_CACHE_DIR` (default
+`~/.sampleworks/msa`), the cache every other model uses, so `BIOEMU2_MSA_CACHE` is not used.
+Chains with identical sequences share one alignment. Each chain gets one A3M, as RF3 does, so a
+heteromer's cross-chain paired rows reach BioEmu2 as unpaired rows.
+`BIOEMU2_EMBEDS_CACHE` (BioEmu2's own embedding cache) applies as documented upstream.
 The checkpoint resolves from `--model-checkpoint`, `BIOEMU2_CHECKPOINT`,
 `/checkpoints/bioemu2-preview/checkpoint.ckpt`, then
 `/mnt/diffuse-shared/raw/checkpoints/bioemu2-preview/checkpoint.ckpt`.
@@ -165,7 +169,7 @@ checkpoint on a GPU.
 - Unguided 1VME, 200 steps, ensemble of 8: BioEmu2's own `EDMSampler` gives 8/8 physical samples,
   median CA-RMSD to the input 2.24 Å; the same embeddings through `AF3EDMSampler` give 8/8
   physical, median 2.73 Å.
-- Pure guidance on the 1VME density with `--gradient-normalization --step-size 0.1`: final loss
+- Pure guidance on the 1VME density with `--gradient-normalization --guidance-weight 0.1`: final loss
   0.0147 against 0.0483 unguided, median CA-RMSD 1.80 Å, but 0/8 samples pass BioEmu2's
   high-quality physicality check (all `bad_bonds_backbone`). Without gradient normalization,
   step size 0.1 does not move the loss. Guidance strength needs tuning in the occupancy sweep.
@@ -178,7 +182,7 @@ high-quality physicality check, and the median CA-RMSD to the input.
 | Run | Density loss | Physical | Median CA-RMSD |
 | --- | --- | --- | --- |
 | Unguided | 0.0556 | 8/8 | 2.58 Å |
-| Pure guidance, `--gradient-normalization --step-size 0.1` | 0.0147 | 0/8 | 1.82 Å |
+| Pure guidance, `--gradient-normalization --guidance-weight 0.1` | 0.0147 | 0/8 | 1.82 Å |
 | IT-opt, `--which-latent pair` (defaults) | 0.0249 | 8/8 | 1.69 Å |
 
 - IT-opt halves the loss and keeps every sample physical.

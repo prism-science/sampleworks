@@ -5,16 +5,21 @@ from pathlib import Path
 from typing import Any
 
 import joblib
-import pandas as pd
 from loguru import logger
-from pandas import DataFrame
-from sampleworks.eval.grid_search_eval_utils import parse_eval_args, setup_evaluation_parameters
+from sampleworks.eval.eval_dataclasses import Trial
+from sampleworks.eval.export_utils import MetricStatus, MetricTable, write_export
+from sampleworks.eval.grid_search_eval_utils import (
+    load_trial_tables,
+    parse_eval_args,
+    results_json_paths,
+    setup_evaluation_parameters,
+)
 
 
 # TODO make more general: https://github.com/prism-science/sampleworks/issues/93
 def main(args: argparse.Namespace) -> None:
     """
-    Run tortoize on all trial CIF files and output residue/protein-level CSV stats.
+    Run tortoize on the refined CIF of every trial and write the z-scores as an export.
 
     Parameters
     ----------
@@ -30,110 +35,140 @@ def main(args: argparse.Namespace) -> None:
     # The dropped variable is a list of ProteinConfigs, not used yet in this script
     all_trials, _ = setup_evaluation_parameters(args)
 
-    # Now loop over trials with joblib and get back tuples of trial level metrics
+    # Now loop over trials with joblib and get back the rows of each trial
     tortoize_results = joblib.Parallel(n_jobs=args.n_jobs)(
-        joblib.delayed(get_stats_for_single_path)(trial.refined_cif_path) for trial in all_trials
+        joblib.delayed(get_stats_for_single_trial)(trial) for trial in all_trials
     )
-    if not tortoize_results:
-        logger.error("No trials successfully processed, check that result files are available.")
-        return
 
-    all_residue_results, all_protein_results = tuple(zip(*tortoize_results, strict=True))
+    residue_table = MetricTable(
+        name="tortoize_residues",
+        version=1,
+        ids=("output_id", "ensemble_member", "asymID", "compID", "seqID"),
+        values={
+            "strandID": "string",
+            "insCode": "string",
+            "ss_type": "string",
+            "ramachandran_z_score": "float64",
+            "torsion_z_score": "float64",
+        },
+        rows=[row for residue_rows, _ in tortoize_results for row in residue_rows],
+    )
+    protein_table = MetricTable(
+        name="tortoize_protein_stats",
+        version=1,
+        ids=("output_id", "ensemble_member"),
+        values={
+            "ramachandran_z_score": "float64",
+            "ramachandran_jackknife_sd": "float64",
+            "torsion_z_score": "float64",
+            "torsion_jackknife_sd": "float64",
+        },
+        rows=[row for _, protein_rows in tortoize_results for row in protein_rows],
+    )
+    write_export(
+        args.output_dir,
+        load_trial_tables(results_json_paths(args)),
+        job="tortoize",
+        version=1,
+        settings={},
+        metrics=[residue_table, protein_table],
+        strict=args.strict,
+    )
 
-    output_file = args.grid_search_results_path / "tortoize_residues.csv"
-    pd.concat(all_residue_results).to_csv(output_file, index=False)
-    logger.info(f"Residue results saved to {output_file}")
 
-    output_file = args.grid_search_results_path / "tortoize_protein_stats.csv"
-    pd.concat(all_protein_results).to_csv(output_file, index=False)
-    logger.info(f"Protein-level stats saved to {output_file}")
-
-
-def flatten_residues(tortoize_json: dict[str, Any]) -> pd.DataFrame:
+def z_score_row(ids: dict[str, Any], values: dict[str, Any], scored: str) -> dict[str, Any]:
     """
-    Flattens tortoize JSON into one dict per residue across all models.
-    See test/1cbs.json for an example of the tortoize output JSON
-
-    Output keys per residue:
-      - model (e.g. "1")
-      - asymID
-      - compID
-      - seqID
-      - ss_type (taken from ramachandran["ss-type"] if present, else torsion["ss-type"])
-      - ramachandran_z_score (ramachandran["z-score"])
-      - torsion_z_score (torsion["z-score"])
-    """
-    out: list[dict[str, Any]] = []
-
-    # This is possibly over-robust. Claude Sonnet wrote it and I checked/modified it.
-    model_block = tortoize_json.get("model", {})
-    for model_id, model_data in model_block.items():
-        residues = (model_data or {}).get("residues", [])
-        if not residues:
-            logger.warning(f"No residues found in model {model_id}")
-            continue
-        for r in residues:
-            rama = (r or {}).get("ramachandran", {})
-            tors = (r or {}).get("torsion", {})
-            pdb_info = (r or {}).get("pdb", {})
-
-            ss_type: str | None = rama.get("ss-type", None)
-            if ss_type is None:
-                ss_type = tors.get("ss-type", None)
-
-            out.append(
-                {
-                    "model": str(model_id),
-                    "asymID": r.get("asymID", None),
-                    "compID": r.get("compID", None),
-                    "seqID": r.get("seqID", None),
-                    "strandID": pdb_info.get("strandID", None),
-                    "insCode": pdb_info.get("insCode", None),
-                    "ss_type": ss_type,
-                    "ramachandran_z_score": rama.get("z-score", None),
-                    "torsion_z_score": tors.get("z-score", None),
-                }
-            )
-
-    return pd.DataFrame(out)
-
-
-def get_protein_level_z_scores(tortoize_json: dict[str, Any]) -> pd.DataFrame:
-    """
-    Extracts protein-level z-scores for torsion and Ramachandran angles from tortoize JSON output.
-    See test/1cbs.json for an example of the tortoize output JSON
-
+    Build the row of one residue or one ensemble member from the values tortoize reported.
 
     Parameters
     ----------
-    tortoize_json : dict[str, Any]
-        Parsed JSON output from tortoize command.
+    ids : dict[str, Any]
+        The ID columns of the row.
+    values : dict[str, Any]
+        The value columns of the row. A value that tortoize did not report is None.
+    scored : str
+        What the row is about, "residue" or "ensemble member", for the reason of the row.
 
     Returns
     -------
-    pd.DataFrame
-        DataFrame with columns: model, ramachandran_z_score, torsion_z_score,
-        ramachandran_jackknife_sd, torsion_jackknife_sd.
+    dict[str, Any]
+        A ``success`` row if tortoize reported the Ramachandran or the torsion z-score, and
+        an ``undefined`` row if it reported neither.
     """
-
-    out: list[dict[str, Any]] = []
-    model_block = tortoize_json.get("model", {})
-    for model_id, model_data in model_block.items():
-        out.append(
-            {
-                "model": str(model_id),
-                "ramachandran_z_score": model_data.get("ramachandran-z", None),
-                "ramachandran_jackknife_sd": model_data.get("ramachandran-jackknife-sd", None),
-                "torsion_z_score": model_data.get("torsion-z", None),
-                "torsion_jackknife_sd": model_data.get("torsion-jackknife-sd", None),
-            }
-        )
-    return pd.DataFrame(out)
+    if values["ramachandran_z_score"] is None and values["torsion_z_score"] is None:
+        reason = f"tortoize reported no z-score for this {scored}"
+        return ids | {"status": MetricStatus.UNDEFINED, "reason": reason}
+    return ids | {"status": MetricStatus.SUCCESS} | values
 
 
-def get_stats_for_single_path(path: Path) -> tuple[DataFrame, DataFrame]:
+def flatten_residues(model_data: dict[str, Any], ids: dict[str, Any]) -> list[dict[str, Any]]:
     """
-    Run tortoize on a single CIF file and extract residue/protein-level stats.
+    Flattens the tortoize JSON of one model into one row per residue.
+    See test/1cbs.json for an example of the tortoize output JSON
+
+    Parameters
+    ----------
+    model_data : dict[str, Any]
+        The entry of one model in the JSON output from the tortoize command.
+    ids : dict[str, Any]
+        The ``output_id`` and ``ensemble_member`` of the rows.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        One row per residue, with the residue as tortoize reports it (``asymID``, ``compID``,
+        ``seqID``), its author chain and insertion code (``strandID``, ``insCode``), its
+        secondary structure (``ss_type``), ``ramachandran_z_score`` and ``torsion_z_score``.
+    """
+    rows = []
+    for residue in model_data.get("residues", []):
+        residue_ids = ids | {
+            column: residue.get(column) for column in ("asymID", "compID", "seqID")
+        }
+        ramachandran = residue.get("ramachandran", {})
+        torsion = residue.get("torsion", {})
+        values = {
+            "strandID": residue.get("pdb", {}).get("strandID"),
+            "insCode": residue.get("pdb", {}).get("insCode"),
+            "ss_type": ramachandran.get("ss-type") or torsion.get("ss-type"),
+            "ramachandran_z_score": ramachandran.get("z-score"),
+            "torsion_z_score": torsion.get("z-score"),
+        }
+        rows.append(z_score_row(residue_ids, values, "residue"))
+    return rows
+
+
+def get_protein_level_z_scores(model_data: dict[str, Any], ids: dict[str, Any]) -> dict[str, Any]:
+    """
+    Extracts protein-level z-scores for torsion and Ramachandran angles from the tortoize
+    JSON of one model.
+    See test/1cbs.json for an example of the tortoize output JSON
+
+    Parameters
+    ----------
+    model_data : dict[str, Any]
+        The entry of one model in the JSON output from the tortoize command.
+    ids : dict[str, Any]
+        The ``output_id`` and ``ensemble_member`` of the row.
+
+    Returns
+    -------
+    dict[str, Any]
+        Row with ramachandran_z_score, torsion_z_score, ramachandran_jackknife_sd and
+        torsion_jackknife_sd.
+    """
+    values = {
+        "ramachandran_z_score": model_data.get("ramachandran-z"),
+        "ramachandran_jackknife_sd": model_data.get("ramachandran-jackknife-sd"),
+        "torsion_z_score": model_data.get("torsion-z"),
+        "torsion_jackknife_sd": model_data.get("torsion-jackknife-sd"),
+    }
+    return z_score_row(ids, values, "ensemble member")
+
+
+def run_tortoize(path: Path) -> dict[str, Any]:
+    """
+    Run tortoize on a single CIF file.
 
     Parameters
     ----------
@@ -142,31 +177,61 @@ def get_stats_for_single_path(path: Path) -> tuple[DataFrame, DataFrame]:
 
     Returns
     -------
-    tuple[DataFrame, DataFrame]
-        (residue_df, protein_df). Both are empty DataFrames on failure.
+    dict[str, Any]
+        The tortoize JSON of each model in the file, by model number.
+
+    Raises
+    ------
+    subprocess.CalledProcessError, json.JSONDecodeError, OSError
+        If tortoize fails or its output cannot be read.
     """
-    logger.info(f"Processing {path}")
+    output = subprocess.check_output(["tortoize", str(path)], stderr=subprocess.PIPE)
+    return json.loads(output).get("model", {})
+
+
+def get_stats_for_single_trial(trial: Trial) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Run tortoize on the refined CIF of one trial and extract residue/protein-level stats.
+
+    Parameters
+    ----------
+    trial : Trial
+        The trial to process.
+
+    Returns
+    -------
+    tuple[list[dict[str, Any]], list[dict[str, Any]]]
+        (residue_rows, protein_rows). An ensemble member that tortoize gave no result for
+        has one ``error`` row in each, and its residue row names no residue.
+    """
+    logger.info(f"Processing {trial.refined_cif_path}")
+    failure = None
+    models = {}
     try:
-        output = subprocess.check_output(["tortoize", str(path)])
-        result = json.loads(output)
+        models = run_tortoize(trial.refined_cif_path)
     except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as e:
-        logger.error(f"Failed to process {path}: {e}")
-        return pd.DataFrame(), pd.DataFrame()
+        logger.error(f"Failed to process {trial.refined_cif_path}: {e}")
+        # tortoize explains a failure on stderr
+        stderr = e.stderr.decode().strip() if isinstance(e, subprocess.CalledProcessError) else ""
+        failure = stderr or str(e)
 
-    residues = flatten_residues(result)
-    if residues.empty:
-        logger.warning(f"No residues found in {path}")
-        return pd.DataFrame(), pd.DataFrame()
-
-    residues["path"] = path
-
-    protein_level_stats = get_protein_level_z_scores(result)
-    protein_level_stats["path"] = path
-    return residues, protein_level_stats
+    residue_rows, protein_rows = [], []
+    for ensemble_member in trial.ensemble_members:
+        ids = {"output_id": trial.output_id, "ensemble_member": ensemble_member}
+        # tortoize names a model by its number in the CIF file
+        model_data = models.get(str(ensemble_member))
+        if model_data is None:
+            reason = failure or "tortoize reported no result for this ensemble member"
+            error_row = ids | {"status": MetricStatus.ERROR, "reason": reason}
+            residue_rows.append(error_row)
+            protein_rows.append(error_row)
+            continue
+        residue_rows += flatten_residues(model_data, ids)
+        protein_rows.append(get_protein_level_z_scores(model_data, ids))
+    return residue_rows, protein_rows
 
 
 if __name__ == "__main__":
-    argparse_description = "Crawl the workspace root for CIF files matching "
-    argparse_description += "--target-filename and run tortoize on them."
+    argparse_description = "Run tortoize on the refined CIF of each trial in --results-json."
     eval_args = parse_eval_args(description=argparse_description)
     main(eval_args)

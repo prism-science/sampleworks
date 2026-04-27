@@ -4,15 +4,22 @@
 # but static analysis can't always prove that.
 import argparse
 import itertools
+from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
-from biotite.structure import AtomArray, BadStructureError, index_distance
+from biotite.structure import AtomArray, index_distance
 from biotite.structure.io.pdbx import CIFFile, get_structure
 from loguru import logger
 from peppr.bounds import get_distance_bounds
-from sampleworks.eval.grid_search_eval_utils import parse_eval_args, setup_evaluation_parameters
+from sampleworks.eval.export_utils import MetricStatus, MetricTable, write_export
+from sampleworks.eval.grid_search_eval_utils import (
+    load_trial_tables,
+    parse_eval_args,
+    results_json_paths,
+    setup_evaluation_parameters,
+)
 from scipy.special import comb
 from tqdm import tqdm
 
@@ -38,10 +45,7 @@ def bond_length_violations(pose: AtomArray, tolerance: float = 0.1) -> tuple[flo
     outlier_info : pd.DataFrame
         DataFrame containing information about the outliers, including atom indices and distances.
     """
-    try:
-        bounds = check_pose_and_get_bounds(pose)
-    except (ValueError, BadStructureError):
-        return np.nan, pd.DataFrame()
+    bounds = check_pose_and_get_bounds(pose)
 
     bond_indices = np.sort(pose.bonds.as_array()[:, :2], axis=1)
     if len(bond_indices) == 0:
@@ -182,7 +186,7 @@ def bond_angle_violations(pose: AtomArray, tolerance: float = 0.1) -> tuple[floa
                 "center_atom_residue_name": center_atom.res_name.item(),
                 "center_atom_chain_id": center_atom.chain_id.item(),
                 "center_atom_atom_id": center_atom.atom_name.item(),
-                "bond_length": bond_length.item(),
+                "outer_atom_distance": bond_length.item(),
                 "lower_bound": lower_bound,
                 "upper_bound": upper_bound,
             }
@@ -194,58 +198,149 @@ def bond_angle_violations(pose: AtomArray, tolerance: float = 0.1) -> tuple[floa
     return invalid_fraction, pd.DataFrame(outlier_info)
 
 
+def outlier_table(
+    name: str, atoms: tuple[str, ...], distance_column: str, rows: list[dict]
+) -> MetricTable:
+    """Describe an outlier table of the export.
+
+    Parameters
+    ----------
+    name
+        Name of the table.
+    atoms
+        Column prefix of each atom of an outlier, such as ``atom1``. Each atom is identified
+        by its chain, residue number, residue name and atom name.
+    distance_column
+        Column with the distance that is outside its bounds.
+    rows
+        One row per outlier.
+
+    Returns
+    -------
+    MetricTable
+        The table, without ``status`` and ``reason`` columns.
+    """
+    atom_columns = [
+        f"{atom}_{column}"
+        for atom in atoms
+        for column in ("chain_id", "residue_id", "residue_name", "atom_id")
+    ]
+    return MetricTable(
+        name=name,
+        version=1,
+        ids=("output_id", "ensemble_member", *atom_columns),
+        values=dict.fromkeys((distance_column, "lower_bound", "upper_bound"), "float64"),
+        rows=rows,
+        has_status=False,
+    )
+
+
+def check_ensemble_member(
+    check: Callable[[AtomArray, float], tuple[float, pd.DataFrame]],
+    pose: AtomArray,
+    ids: dict[str, object],
+    tolerance: float,
+) -> tuple[dict, list[dict]]:
+    """Run one check on one ensemble member of a refined CIF.
+
+    Parameters
+    ----------
+    check
+        ``bond_length_violations`` or ``bond_angle_violations``.
+    pose
+        The ensemble member, with bonds.
+    ids
+        The ``output_id`` and ``ensemble_member`` of the rows.
+    tolerance
+        Relative tolerance for the deviation of a distance from its RDKit bounds.
+
+    Returns
+    -------
+    tuple[dict, list[dict]]
+        The row with the fraction of outliers, and one row per outlier. The first row has
+        the status ``error`` if the check raises, and ``undefined`` if the ensemble member
+        has nothing to check. There are no outlier rows then.
+    """
+    try:
+        outlier_fraction, outliers = check(pose, tolerance)
+    except Exception as error:
+        return {**ids, "status": MetricStatus.ERROR, "reason": str(error)}, []
+    if np.isnan(outlier_fraction):
+        reason = "the ensemble member has no bonds or bond angles to check"
+        return {**ids, "status": MetricStatus.UNDEFINED, "reason": reason}, []
+    fraction_row = {**ids, "status": MetricStatus.SUCCESS, "outlier_fraction": outlier_fraction}
+    return fraction_row, [{**ids, **outlier} for outlier in outliers.to_dict("records")]
+
+
 def main(args: argparse.Namespace):
     # The unused variable is a list of ProteinConfigs, not used yet in this script
     all_trials, _ = setup_evaluation_parameters(args)
 
-    all_bond_length_outliers = []
-    all_bond_angle_outliers = []
-    all_bond_length_violation_fractions = []
-    all_bond_angle_violation_fractions = []
+    # The check behind each of the tables ``bond_length`` and ``bond_angle``. The outliers
+    # that a check finds are written to ``<table>_outliers``.
+    checks = {"bond_length": bond_length_violations, "bond_angle": bond_angle_violations}
+    rows: dict[str, list[dict]] = {
+        name: [] for check in checks for name in (check, f"{check}_outliers")
+    }
     # TODO parallelize this with joblib
     for trial in tqdm(all_trials):
-        # get the refined cif file
-        ciffile = CIFFile.read(trial.refined_cif_path)
-        structures = get_structure(ciffile, include_bonds=True)
-        structures = ensure_atom_array_stack(structures)
-        for model_n, s in enumerate(structures):
-            bond_angle_violation_fraction, bond_angle_outliers = bond_angle_violations(s)
-            bond_length_violation_fraction, bond_length_outliers = bond_length_violations(s)
-            bond_angle_outliers["model"] = str(trial.refined_cif_path)
-            bond_angle_outliers["model_n"] = model_n
-            bond_length_outliers["model"] = str(trial.refined_cif_path)
-            bond_length_outliers["model_n"] = model_n
+        try:
+            ciffile = CIFFile.read(trial.refined_cif_path)
+            structures = ensure_atom_array_stack(get_structure(ciffile, include_bonds=True))
+            # The model numbers of the CIF, which are expected to be in ascending order, as
+            # sampleworks writes them. ``structures`` has the models in the order of the file.
+            model_numbers = ciffile.block["atom_site"]["pdbx_PDB_model_num"].as_array(int)
+            ensemble_members = list(zip(np.unique(model_numbers).tolist(), structures, strict=True))
+        except Exception as error:
+            logger.error(f"Cannot read {trial.refined_cif_path}: {error}")
+            for name, ensemble_member in itertools.product(checks, trial.ensemble_members):
+                rows[name].append(
+                    {
+                        "output_id": trial.output_id,
+                        "ensemble_member": ensemble_member,
+                        "status": MetricStatus.ERROR,
+                        "reason": str(error),
+                    }
+                )
+            continue
+        for ensemble_member, pose in ensemble_members:
+            ids = {"output_id": trial.output_id, "ensemble_member": ensemble_member}
+            for name, check in checks.items():
+                fraction_row, outlier_rows = check_ensemble_member(
+                    check, pose, ids, args.bond_tolerance
+                )
+                rows[name].append(fraction_row)
+                rows[f"{name}_outliers"] += outlier_rows
 
-            all_bond_length_outliers.append(bond_length_outliers)
-            all_bond_angle_outliers.append(bond_angle_outliers)
-
-            all_bond_length_violation_fractions.append(
-                {
-                    "outlier_fraction": bond_length_violation_fraction,
-                    "model": str(trial.refined_cif_path),
-                    "model_n": model_n,
-                }
-            )
-            all_bond_angle_violation_fractions.append(
-                {
-                    "outlier_fraction": bond_angle_violation_fraction,
-                    "model": str(trial.refined_cif_path),
-                    "model_n": model_n,
-                }
-            )
-
-    grid_search_dir = args.grid_search_results_path
-    pd.concat(all_bond_length_outliers).to_csv(
-        grid_search_dir / "bond_length_outliers.csv", index=False
-    )
-    pd.concat(all_bond_angle_outliers).to_csv(
-        grid_search_dir / "bond_angle_outliers.csv", index=False
-    )
-    pd.DataFrame(all_bond_length_violation_fractions).to_csv(
-        grid_search_dir / "bond_length_violation_fractions.csv", index=False
-    )
-    pd.DataFrame(all_bond_angle_violation_fractions).to_csv(
-        grid_search_dir / "bond_angle_violation_fractions.csv", index=False
+    fraction_tables = [
+        MetricTable(
+            name=name,
+            version=1,
+            ids=("output_id", "ensemble_member"),
+            values={"outlier_fraction": "float64"},
+            rows=rows[name],
+        )
+        for name in checks
+    ]
+    outlier_tables = [
+        outlier_table(
+            "bond_length_outliers", ("atom1", "atom2"), "bond_length", rows["bond_length_outliers"]
+        ),
+        outlier_table(
+            "bond_angle_outliers",
+            ("atom1", "atom2", "center_atom"),
+            "outer_atom_distance",
+            rows["bond_angle_outliers"],
+        ),
+    ]
+    write_export(
+        args.output_dir,
+        load_trial_tables(results_json_paths(args)),
+        job="bond_geometry",
+        version=1,
+        settings={"tolerance": args.bond_tolerance},
+        metrics=[*fraction_tables, *outlier_tables],
+        strict=args.strict,
     )
 
 

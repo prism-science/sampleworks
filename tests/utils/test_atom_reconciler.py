@@ -255,6 +255,24 @@ class TestFromArrays:
 
         assert _pairs(rec) == {index: index for index in range(len(input_array))}
 
+    def test_copies_listed_ahead_of_an_interleaved_chain_pair_by_sequence(self):
+        # A model that lists the copies of one entity together names input chain C as B.
+        predicted_array = _named_chains(
+            ["A", "B", "C"], {"A": ["GLY", "SER"], "B": ["GLY", "SER"], "C": ["TRP", "TYR"]}
+        )
+        input_array = _named_chains(
+            ["A", "B", "C"], {"A": ["GLY", "SER"], "B": ["TRP", "TYR"], "C": ["GLY", "SER"]}
+        )
+
+        rec = AtomReconciler.from_arrays(predicted_array, input_array)
+
+        input_to_predicted_chain = {"A": "A", "B": "C", "C": "B"}
+        assert {
+            str(input_array.chain_id[i]): str(predicted_array.chain_id[p])
+            for i, p in _pairs(rec).items()
+        } == input_to_predicted_chain
+        assert rec.n_common == len(input_array)
+
     def test_chain_unlike_every_unpaired_chain_raises(self):
         predicted_array = _named_chains(["A", "B"], {"A": ["GLY", "SER"], "B": ["TRP", "TYR"]})
         input_array = _named_chains(["A", "X"], {"A": ["GLY", "SER"], "X": ["CYS", "CYS"]})

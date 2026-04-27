@@ -4,7 +4,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-from biotite.structure import array, Atom, AtomArray
+from atomworks.io.utils.io_utils import load_any
+from biotite.structure import array, Atom, AtomArray, concatenate
+from biotite.structure.info import residue
+from biotite.structure.io.pdb import PDBFile
 from sampleworks.utils.atom_array_utils import (
     BLANK_ALTLOC_IDS,
     load_structure_with_altlocs,
@@ -133,3 +136,73 @@ def altlocs_to_ensemble_cif(cif_path: Path, output_path: Path) -> Path:
     ensemble.set_annotation("occupancy", removed["occupancy"][0])
     ensemble.set_annotation("b_factor", removed["b_factor"][0])
     return save_structure_to_cif(ensemble, output_path)
+
+
+def load_peptide_with_hetero_mse(resources_dir: Path) -> AtomArray:
+    """Chain A residues 140-160 of 1VME, with MSE 146 and MSE 156 flagged HETATM.
+
+    Parameters
+    ----------
+    resources_dir
+        The tests' resource directory.
+
+    Returns
+    -------
+    AtomArray
+        The 21-residue peptide, with a ``BondList``.
+    """
+    atoms = load_any(
+        resources_dir / "1vme" / "1VME_single_001_density_input.cif", model=1, altloc="first"
+    )
+    atoms = atoms[(atoms.chain_id == "A") & (atoms.res_id >= 140) & (atoms.res_id <= 160)]
+    atoms.hetero[:] = atoms.res_name == "MSE"
+    return atoms
+
+
+def hetero_residue(res_name: str, chain_id: str, res_id: int, offset: float) -> AtomArray:
+    """CCD ideal coordinates of ``res_name`` as a HETATM residue, shifted by ``offset`` Angstrom.
+
+    Parameters
+    ----------
+    res_name
+        CCD code.
+    chain_id
+        Chain ID for every atom.
+    res_id
+        Residue number for every atom.
+    offset
+        Shift added to every coordinate, in Angstrom.
+
+    Returns
+    -------
+    AtomArray
+        The residue, with its CCD bonds.
+    """
+    atoms = residue(res_name)
+    atoms.chain_id[:] = chain_id
+    atoms.res_id[:] = res_id
+    atoms.hetero[:] = True
+    atoms.coord += offset
+    return atoms
+
+
+def write_pdb_with_misgrouped_hetatms(peptide: AtomArray, path: Path) -> Path:
+    """Write ``peptide`` plus NA 201 and NA 202, all under chain A, as a PDB file.
+
+    Parameters
+    ----------
+    peptide
+        Chain A atoms, with HETATM residues flagged in ``hetero``.
+    path
+        Output ``.pdb`` path.
+
+    Returns
+    -------
+    Path
+        ``path``.
+    """
+    ions = [hetero_residue("NA", "A", 201, 30.0), hetero_residue("NA", "A", 202, 40.0)]
+    pdb_file = PDBFile()
+    pdb_file.set_structure(concatenate([peptide, *ions]))
+    pdb_file.write(path)
+    return path

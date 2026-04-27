@@ -107,6 +107,30 @@ def test_a_deposited_structure_scores_like_a_well_refined_one_and_noise_raises_i
     assert penalty(loss_1vme, noisy) > penalty(loss_1vme, coordinates)
 
 
+@pytest.mark.parametrize("noise", [0.0, 0.5])
+def test_score_combines_its_components_as_the_molprobity_score_does(loss_1vme, protein_1vme, noise):
+    """The penalty is the MolProbity score of Chen et al. (2010) without its 0.5 offset.
+
+    Deposited 1VME has under 1% rotamer outliers and over 2% non-favored Ramachandran
+    residues, so its score tests the floors; the noised copy is above both.
+    """
+    rng = np.random.default_rng(0)
+    coordinates = as_batch(
+        protein_1vme.coord + rng.normal(scale=noise, size=protein_1vme.coord.shape)
+    )
+    clashscore = loss_1vme.clashscore(coordinates[0]).item()
+    rotamer_outliers = loss_1vme.rotamer_outliers(coordinates).item()
+    outside_favored = loss_1vme.ramachandran_outside_favored(coordinates).item()
+
+    expected = (
+        0.426 * np.log1p(clashscore)
+        + 0.33 * np.log1p(max(0.0, rotamer_outliers - 1.0))
+        + 0.25 * np.log1p(max(0.0, outside_favored - 2.0))
+    )
+
+    assert penalty(loss_1vme, coordinates).item() == pytest.approx(expected, rel=1e-5)
+
+
 def test_gradients_are_finite_and_a_descent_step_lowers_the_score(loss_1vme, protein_1vme):
     rng = np.random.default_rng(1)
     noisy = as_batch(protein_1vme.coord + rng.normal(scale=0.3, size=protein_1vme.coord.shape))
@@ -169,12 +193,34 @@ def cysteine_sulfurs(bonded: bool) -> AtomArray:
     return sulfurs
 
 
-@pytest.mark.parametrize("bonded", [True, False])
-def test_only_an_explicitly_bonded_sulfur_pair_is_excluded_from_clashes(bonded):
+# Unbonded, the pair overlaps by 1.55 A, far past the 0.4 A clash cutoff: one full clash
+# among two heavy atoms is 500 per 1000 atoms.
+@pytest.mark.parametrize(("bonded", "expected_clashscore"), [(True, 0.0), (False, 500.0)])
+def test_only_an_explicitly_bonded_sulfur_pair_is_excluded_from_clashes(
+    bonded, expected_clashscore
+):
     sulfurs = cysteine_sulfurs(bonded)
     loss = MolProbityLossFunction()
     loss.prepare(LossInputs.from_atom_array(sulfurs, ensemble_size=1))
 
     clashscore = loss.clashscore(torch.as_tensor(sulfurs.coord)).item()
 
-    assert (clashscore == 0.0) is bonded
+    assert clashscore == pytest.approx(expected_clashscore, rel=1e-3)
+
+
+def test_sequence_neighbors_never_clash_but_the_same_atoms_across_a_chain_break_do(protein_1vme):
+    residue_starts = struc.get_residue_starts(protein_1vme)
+    neighbors = protein_1vme[residue_starts[10] : residue_starts[12]]
+    broken = neighbors.copy()
+    second = broken.res_id == broken.res_id[-1]
+    broken.res_id[second] += 1  # a numbering gap: the residues are no longer adjacent
+
+    clashscores = []
+    for residues in (neighbors, broken):
+        loss = MolProbityLossFunction()
+        loss.prepare(LossInputs.from_atom_array(residues, ensemble_size=1))
+        clashscores.append(loss.clashscore(torch.as_tensor(residues.coord)).item())
+
+    assert clashscores[0] == 0.0
+    # The 1.33 A peptide C-N pair alone is one full clash once adjacency is lost.
+    assert clashscores[1] >= 0.99 * 1000.0 / len(broken)

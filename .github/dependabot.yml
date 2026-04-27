@@ -1,0 +1,30 @@
+# Dependabot version updates.
+#
+# Python and conda dependencies are not covered: they are locked by pixi, which Dependabot
+# does not support (it would bump pyproject.toml without regenerating pixi.lock). Refresh
+# those with the Relock workflow instead.
+#
+# Commit prefixes follow Conventional Commits, so the squash-merged PR title bumps no version.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # The root Dockerfiles take their base images from build arguments, which Dependabot
+  # does not follow; only the checkpoint image pins its base image in a FROM line.
+  - package-ecosystem: docker
+    directory: /docker/checkpoint-image
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
