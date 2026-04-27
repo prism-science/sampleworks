@@ -317,9 +317,9 @@ class AnnealedLangevinSampler:
         """
         self.check_schedule(schedule)
 
-        t_hat = schedule.t_hat[step_index]  # ty: ignore[unresolved-attribute]
-        dt = schedule.dt[step_index]  # ty: ignore[unresolved-attribute]
-        total_steps = len(schedule.sigma_t)  # ty: ignore[unresolved-attribute]
+        t_hat = schedule.t_hat[step_index]  # ty: ignore[missing-attribute]
+        dt = schedule.dt[step_index]  # ty: ignore[missing-attribute]
+        total_steps = len(schedule.sigma_t)  # ty: ignore[missing-attribute]
 
         return StepParams(
             step_index=step_index,

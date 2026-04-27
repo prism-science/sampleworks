@@ -531,6 +531,73 @@ def _align_chain_to_sequence(
     return np.repeat(residue_seq_idx, np.diff(starts))
 
 
+def _resolved_residue_count(atom_array: AtomArray | AtomArrayStack, chain_id: str) -> int:
+    """Number of residues with coordinates in one chain of ``atom_array``."""
+    return len(get_residue_starts(atom_array[..., np.asarray(atom_array.chain_id) == chain_id]))
+
+
+def infer_sequence_override(structure: dict[str, Any]) -> str | None:
+    """Return the file's own protein sequences when a protein chain has unresolved residues.
+
+    Every model wrapper generates the full ``processed_entity_canonical_sequence`` of each
+    chain, so when the structure file states a sequence (its entity_poly_seq category) longer
+    than its resolved residues, the input and model atom arrays only pair correctly after
+    :func:`apply_sequence_override` places each resolved residue in that sequence.
+
+    Parameters
+    ----------
+    structure : dict[str, Any]
+        Atomworks-parsed structure with ``"asym_unit"`` and ``"chain_info"``.
+
+    Returns
+    -------
+    str or None
+        The sequence of every protein chain, joined by ``":"``
+        (:data:`CHAIN_SEQUENCE_SEPARATOR`) in ``chain_info`` order, when any protein chain
+        has unresolved residues; ``None`` when no protein chain has unresolved residues, the
+        file states no sequence (atomworks then reads it off the coordinates), or a stated
+        sequence has residues outside the 20 canonical amino acids (e.g. ``X`` for UNK).
+    """
+    protein_chain_info = {
+        chain_id: info
+        for chain_id, info in structure["chain_info"].items()
+        if info["chain_type"].is_protein()
+    }
+    atom_array = structure["asym_unit"]
+    # The unprocessed key only marks that atomworks read the file's entity_poly
+    # (it is "" if the file does not have an entity_poly).
+    # It then takes the processed sequence from entity_poly_seq, which also lists unresolved
+    # residues.
+    gapped_chain_ids = [
+        chain_id
+        for chain_id, info in protein_chain_info.items()
+        if "unprocessed_entity_canonical_sequence" in info
+        and len(info["processed_entity_canonical_sequence"])
+        > _resolved_residue_count(atom_array, chain_id)
+    ]
+    if not gapped_chain_ids:
+        return None
+
+    stated_sequences = [
+        info["processed_entity_canonical_sequence"] for info in protein_chain_info.values()
+    ]
+    non_canonical = sorted(set("".join(stated_sequences)) - _CANONICAL_AMINO_ACIDS)
+    if non_canonical:
+        logger.warning(
+            f"Protein chains {gapped_chain_ids} have unresolved residues, but the stated "
+            f"sequences have non-canonical residues {non_canonical}, so they cannot be the "
+            f"sequence override; model atoms in these chains may be paired with the wrong input "
+            f"residues. Pass --sequence to give one."
+        )
+        return None
+
+    logger.info(
+        f"Protein chains {gapped_chain_ids} have unresolved residues; using the sequences stated "
+        f"in the structure file as the sequence override. Pass --sequence to choose others."
+    )
+    return CHAIN_SEQUENCE_SEPARATOR.join(stated_sequences)
+
+
 def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> dict[str, Any]:
     """Return a structure with its protein-chain sequences overridden when provided.
 
@@ -603,3 +670,108 @@ def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> 
     updated_arr.set_annotation("seq_idx", seq_idx)
 
     return {**structure, "chain_info": updated_chain_info, "asym_unit": updated_arr}
+
+
+def _chain_sequence_positions(
+    chain_id: str, residue_ids: np.ndarray, info: dict[str, Any]
+) -> np.ndarray:
+    """Position of each observed residue of one polymer chain in its deposited sequence.
+
+    Parameters
+    ----------
+    chain_id : str
+        Chain being placed, used in error messages.
+    residue_ids : np.ndarray
+        ``res_id`` of each observed residue in order, shape ``(n_residues,)``.
+    info : dict[str, Any]
+        The chain's ``chain_info`` entry.
+
+    Returns
+    -------
+    np.ndarray
+        0-based sequence position of each residue, shape ``(n_residues,)``.
+
+    Raises
+    ------
+    ValueError
+        If the chain is not fully observed and its residues cannot be placed through
+        ``info["res_id"]``, including when a residue number is repeated (insertion codes).
+    """
+    sequence_length = len(info["processed_entity_canonical_sequence"])
+    # A fully observed chain needs no numbering, which also keeps insertion-code residues apart.
+    if len(residue_ids) == sequence_length:
+        return np.arange(len(residue_ids), dtype=np.int64)
+    if "res_id" not in info:
+        raise ValueError(
+            f"Chain {chain_id} has {len(residue_ids)} observed residues but a sequence of "
+            f"{sequence_length}, and its chain_info has no res_id numbering to place them"
+        )
+    observed_ids, observed_counts = np.unique(residue_ids, return_counts=True)
+    deposited_ids, deposited_counts = np.unique(np.asarray(info["res_id"]), return_counts=True)
+    repeated = np.union1d(
+        observed_ids[observed_counts > 1],
+        np.intersect1d(deposited_ids[deposited_counts > 1], observed_ids),
+    )
+    if repeated.size:
+        raise ValueError(
+            f"Chain {chain_id} is partially observed and repeats res_id(s) "
+            f"{repeated[:10].tolist()} (insertion codes), so its residues cannot be placed by "
+            f"number. For a protein chain, a sequence override places them by alignment"
+        )
+    position_of = {int(res_id): i for i, res_id in enumerate(info["res_id"])}
+    unplaced = sorted({int(res_id) for res_id in residue_ids} - position_of.keys())
+    if unplaced:
+        raise ValueError(
+            f"Chain {chain_id}: res_id(s) {unplaced[:10]} are not in the deposited sequence "
+            f"numbering (chain_info res_id)"
+        )
+    return np.array([position_of[int(res_id)] for res_id in residue_ids], dtype=np.int64)
+
+
+def annotate_sequence_positions(atom_array: AtomArray, chain_info: dict[str, Any]) -> AtomArray:
+    """Return a copy annotated with each atom's position in its chain's deposited sequence.
+
+    Parameters
+    ----------
+    atom_array : AtomArray
+        Atoms to annotate. Not modified.
+    chain_info : dict[str, Any]
+        Atomworks ``chain_info`` for the structure the atoms came from.
+
+    Returns
+    -------
+    AtomArray
+        Copy with an int64 ``seq_idx`` annotation: the 0-based index into
+        ``processed_entity_canonical_sequence``. Chains that already carry a
+        ``seq_idx >= 0`` (e.g. from ``apply_sequence_override``) keep it.
+
+    Raises
+    ------
+    ValueError
+        If a partially observed polymer chain has a residue whose ``res_id`` is not in
+        ``chain_info[chain_id]["res_id"]``.
+    """
+    annotated = atom_array.copy()
+    chain_ids = np.asarray(annotated.chain_id)
+    if "seq_idx" in annotated.get_annotation_categories():
+        seq_idx = np.asarray(annotated.seq_idx, dtype=np.int64)
+    else:
+        # -1: atom has no position in a deposited polymer sequence.
+        seq_idx = np.full(len(chain_ids), -1, dtype=np.int64)
+    preserved_chains = set(chain_ids[seq_idx >= 0])
+
+    starts = get_residue_starts(annotated, add_exclusive_stop=True)
+    residue_sizes = np.diff(starts)
+    residue_chain_ids = chain_ids[starts[:-1]]
+    residue_ids = np.asarray(annotated.res_id)[starts[:-1]]
+    for chain_id, info in chain_info.items():
+        if chain_id in preserved_chains or not info["chain_type"].is_polymer():
+            continue
+        in_chain = residue_chain_ids == chain_id
+        if not in_chain.any():
+            continue
+        positions = _chain_sequence_positions(chain_id, residue_ids[in_chain], info)
+        seq_idx[np.repeat(in_chain, residue_sizes)] = np.repeat(positions, residue_sizes[in_chain])
+
+    annotated.set_annotation("seq_idx", seq_idx)
+    return annotated
