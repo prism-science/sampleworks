@@ -376,7 +376,7 @@ def weighted_rigid_align_differentiable(
         raise e
 
     if backend_name == "torch":
-        weights_expanded = (mask * weights).unsqueeze(-1)  # type: ignore[union-attr]
+        weights_expanded = (mask * weights).unsqueeze(-1)  # ty: ignore[missing-union-attribute]
 
         true_centroid = (true_coords * weights_expanded).sum(
             dim=1,  # type: ignore[call-arg]

@@ -31,6 +31,7 @@ from loguru import logger
 from sampleworks.core.losses.config import build_loss
 from sampleworks.core.losses.registry import LossBuildContext
 from sampleworks.core.samplers.edm import AF3EDMSampler, EDMSamplerConfig
+from sampleworks.core.samplers.schedule import NoiseScheduleConfig
 from sampleworks.core.scalers.fk_steering import FKSteering
 from sampleworks.core.scalers.latent_optimization import LatentOptimization  # IT-opt wiring (added)
 from sampleworks.core.scalers.protocol import StepScalerProtocol
@@ -70,7 +71,7 @@ from sampleworks.utils.guidance_script_arguments import (
     validate_model_checkpoint,
 )
 from sampleworks.utils.msa import MSAManager
-from sampleworks.utils.sequence import apply_sequence_override
+from sampleworks.utils.sequence import apply_sequence_override, infer_sequence_override
 
 
 # The following imports aren't compatible with each other and are supported in separate
@@ -78,22 +79,22 @@ from sampleworks.utils.sequence import apply_sequence_override
 try:
     from sampleworks.models.boltz.wrapper import Boltz1Wrapper, Boltz2Wrapper
 except ImportError:
-    Boltz1Wrapper = None  # ty:ignore[invalid-assignment]
+    Boltz1Wrapper = None
     logger.warning("Failed to import Boltz, hopefully you're running a different model")
 try:
     from sampleworks.models.protenix.wrapper import ProtenixWrapper
 except ImportError:
-    ProtenixWrapper = None  # ty:ignore[invalid-assignment]
+    ProtenixWrapper = None
     logger.warning("Failed to import Protenix, hopefully you're running a different model")
 try:
     from sampleworks.models.rf3.wrapper import RF3Wrapper
 except ImportError:
-    RF3Wrapper = None  # ty:ignore[invalid-assignment]
+    RF3Wrapper = None
     logger.warning("Failed to import RF3, hopefully you're running a different model")
 try:
     from sampleworks.models.protpardelle.wrapper import ProtpardelleWrapper
 except (ImportError, OSError):  # OSError can arise from a missing model_params directory
-    ProtpardelleWrapper = None  # ty:ignore[invalid-assignment]
+    ProtpardelleWrapper = None
     logger.warning(
         "Failed to import Protpardelle, hopefully you're running a different model. "
         "If you intended to use Protpardelle, please additionally check that the "
@@ -103,7 +104,7 @@ except (ImportError, OSError):  # OSError can arise from a missing model_params 
 try:
     from sampleworks.models.bioemu2.wrapper import BioEmu2Wrapper
 except ImportError:
-    BioEmu2Wrapper = None  # ty:ignore[invalid-assignment]
+    BioEmu2Wrapper = None
     logger.warning("Failed to import BioEmu2, hopefully you're running a different model")
 
 from sampleworks.utils.torch_utils import try_gpu
@@ -844,7 +845,9 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     is_boltz = "Boltz" in wrapper_class_name
     is_bioemu2 = "BioEmu2" in wrapper_class_name
 
-    structure = apply_sequence_override(structure, args.sequence)
+    structure = apply_sequence_override(
+        structure, args.sequence or infer_sequence_override(structure)
+    )
 
     # Annotate structure with model-specific configuration (including recycling_steps)
     # See https://github.com/prism-science/sampleworks/issues/192 for a plan to organize this
@@ -894,11 +897,9 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
 
         structure = annotate_structure_for_protpardelle(structure)
         edm_sampler_kwargs = {
-            "s_max": 80,
-            "s_min": 0.001,
+            "schedule": NoiseScheduleConfig(sigma_data=10.3, s_max=80, s_min=0.001),
             "gamma_0": 0.08,
             "gamma_min": 0.00,
-            "sigma_data": 10.3,
             "step_scale": 1.0,
         }
     elif is_bioemu2:
