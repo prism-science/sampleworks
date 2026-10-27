@@ -11,7 +11,7 @@ from sampleworks.core.losses.protocol import (
     LossFunctionProtocol,
     prepare_loss_if_needed,
 )
-from sampleworks.core.losses.weight_schedule import guidance_progress
+from sampleworks.core.losses.weight_schedule import trajectory_progress
 from sampleworks.core.samplers.protocol import TrajectorySampler
 from sampleworks.core.scalers.protocol import GuidanceOutput, StepScalerProtocol
 from sampleworks.models.protocol import FlowModelWrapper
@@ -115,13 +115,12 @@ class PureGuidance:
                 starting_context.noise_scale
             )
 
-        first_guided_step = max(self.starting_step, self.guidance_start)
         for i in tqdm(range(self.starting_step, self.num_steps)):
             context = sampler.get_context_for_step(i, schedule)
             apply_guidance = i >= self.guidance_start
 
             if apply_guidance:
-                progress = guidance_progress(i, first_guided_step, self.num_steps)
+                progress = trajectory_progress(i, self.num_steps)
                 context = context.with_loss(loss_at_progress(loss_function, progress), loss_inputs)
 
             context = context.with_reconciler(

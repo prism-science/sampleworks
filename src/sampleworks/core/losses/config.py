@@ -23,10 +23,10 @@ Weights are resolved at build time: omitting them all gives every loss ``1/N``,
 so a single-loss run is unweighted and a two-loss run is a plain average
 unless the user says otherwise.
 
-A loss can also be phased in over the guided steps with a ``weight_schedule``
-(see :class:`~sampleworks.core.losses.weight_schedule.WeightSchedule`); here the
-structure-factor term is off for the first 60% of guided steps and ramps up to
-its full weight at the last one::
+A loss can also be phased in over the trajectory with a ``weight_schedule``
+(see :class:`~sampleworks.core.losses.weight_schedule.WeightSchedule`). Its bounds
+are fractions of all the steps, like the guidance start. Here the structure-factor
+term is off for the first 60% of the trajectory and then eases in along a cosine::
 
     real_space_density:
       weight: 0.5
@@ -35,6 +35,7 @@ its full weight at the last one::
       weight_schedule:
         start: 0.6
         end: 1.0
+        shape: cosine
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ class LossEntry:
         Option values for this loss. Options that are absent take the defaults
         declared in :mod:`sampleworks.core.losses.options`.
     weight_schedule
-        How the weight is phased in over the guided steps; ``None`` applies the
+        How the weight is phased in over the trajectory; ``None`` applies the
         full weight throughout.
     """
 
@@ -512,7 +513,8 @@ def _parse_weight_schedule(loss: Losses, raw: Any) -> WeightSchedule | None:
     loss
         The loss the schedule belongs to, for error messages.
     raw
-        The configured value: ``None`` or a ``{start, end}`` mapping.
+        The configured value: ``None`` or a ``{start, end}`` mapping with an optional
+        ``shape``.
 
     Returns
     -------
@@ -522,15 +524,18 @@ def _parse_weight_schedule(loss: Losses, raw: Any) -> WeightSchedule | None:
     Raises
     ------
     ValueError
-        If ``raw`` is not a mapping with exactly the keys ``start`` and ``end``,
-        or its bounds are invalid.
+        If ``raw`` is not a mapping with the keys ``start`` and ``end`` and at most
+        ``shape`` besides, or its bounds or shape are invalid.
     """
     if raw is None:
         return None
-    expected = {schedule_field.name for schedule_field in dataclasses.fields(WeightSchedule)}
-    if not isinstance(raw, Mapping) or set(raw) != expected:
+    required = {"start", "end"}
+    if not isinstance(raw, Mapping) or not required <= set(raw) <= required | {"shape"}:
         raise ValueError(
-            f"'{WEIGHT_SCHEDULE_KEY}' for loss '{loss.value}' must be a mapping with exactly "
-            f"the keys {sorted(expected)} (fractions of the guided steps), got {raw!r}."
+            f"'{WEIGHT_SCHEDULE_KEY}' for loss '{loss.value}' must be a mapping with the keys "
+            f"'start' and 'end' (fractions of the trajectory) and optionally 'shape', "
+            f"got {raw!r}."
         )
-    return WeightSchedule(start=float(raw["start"]), end=float(raw["end"]))
+    return WeightSchedule(
+        start=float(raw["start"]), end=float(raw["end"]), shape=raw.get("shape", "linear")
+    )

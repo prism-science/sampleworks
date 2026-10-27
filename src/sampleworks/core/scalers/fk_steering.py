@@ -19,7 +19,7 @@ from sampleworks.core.losses.protocol import (
     LossFunctionProtocol,
     prepare_loss_if_needed,
 )
-from sampleworks.core.losses.weight_schedule import guidance_progress
+from sampleworks.core.losses.weight_schedule import trajectory_progress
 from sampleworks.core.samplers.protocol import (
     SamplerStepOutput,
     StepParams,
@@ -261,7 +261,6 @@ class FKSteering:
 
         coords_4d_current = coords.reshape(num_particles, self.ensemble_size, -1, 3)
 
-        first_guided_step = max(self.starting_step, self.guidance_start)
         pbar = tqdm(range(self.starting_step, self.num_steps), desc="FK Steering")
         for i in pbar:
             context = sampler.get_context_for_step(i, schedule)
@@ -270,7 +269,7 @@ class FKSteering:
             if apply_guidance:
                 # A scheduled loss changes between steps; the potential increments below then
                 # sum to the loss in force at the end, as for any annealed FK potential.
-                progress = guidance_progress(i, first_guided_step, self.num_steps)
+                progress = trajectory_progress(i, self.num_steps)
                 context = context.with_loss(loss_at_progress(loss_function, progress), loss_inputs)
 
             context = context.with_reconciler(
