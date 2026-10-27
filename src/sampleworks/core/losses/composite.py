@@ -121,13 +121,13 @@ class CompositeLoss:
         return total
 
     def at_progress(self, progress: float) -> CompositeLoss:
-        """Return the combination in force at ``progress`` through the guided steps.
+        """Return the combination in force at ``progress`` through the trajectory.
 
         Parameters
         ----------
         progress
-            Position in the guided steps, 0 at the first and 1 at the last (see
-            :func:`~sampleworks.core.losses.weight_schedule.guidance_progress`).
+            Position in the trajectory, ``i / N`` for step ``i`` of ``N`` (see
+            :func:`~sampleworks.core.losses.weight_schedule.trajectory_progress`).
 
         Returns
         -------

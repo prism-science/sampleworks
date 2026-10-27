@@ -54,6 +54,8 @@ Ensembles are managed _outside_ the model, by `TrajectoryScalerProtocol`. Curren
 
 For FlowModelWrappers, guidance must be time-aware: we may want to anneal potentials with noise level (global fold early, local chemistry late), gate terms that only make sense at certain stages (e.g., downsample a 1 Å target map while the structure is still an atom cloud), and keep guidance from swamping the model prior. `StepParams` carries the time ( t ∈ [1, 0]), which it may transform into the appropriate parameter (e.g. `t_hat`) for the model `step` and other per-step information scalers need.
 
+Guidance schedules are `WeightSchedule`s evaluated at progress `p = i / N` over the whole trajectory. `AF3EDMSampler` caps the guidance term at the model score's norm and then scales it by `EDMSamplerConfig.guidance_ramp` (by default the MLIPDiff cosine ramp). Per-loss `weight_schedule`s scale each loss's weight, so they change the gradient before the cap.
+
 ### 6. Differentiability End-to-End
 
 Gradients must flow from the experimental observable back to atomic coordinates (or arbitrary internal representations in the model, potentially all the way back to input features/embeddings), so every forward model (density, structure factors) must be differentiable.
@@ -146,11 +148,11 @@ structure_factor:
 
 Weights default to `1/N`, so combining losses does not change what the guidance step size
 means. Omit them all or give them all; a partly-weighted configuration is an error.
-An entry can also carry `weight_schedule: {start, end}` to phase its weight in over the guided
-steps (fractions, 0 at the first guided step and 1 at the last): off before `start`, linear up
-to full at `end`. Trajectory scalers apply it through `ScheduledLossFunctionProtocol.at_progress`;
-a physical-plausibility prior scheduled late repairs geometry without fighting the data term
-early on.
+An entry can also carry `weight_schedule: {start, end, shape}` to phase its weight in over the
+trajectory (fractions `i / N` of all `N` steps, the unit of `--guidance-start`): off before
+`start`, rising to full at `end`, linearly or, with `shape: cosine`, along `sin²`. Trajectory
+scalers apply it through `ScheduledLossFunctionProtocol.at_progress`; a physical-plausibility
+prior scheduled late repairs geometry without fighting the data term early on.
 
 **Adding a loss type** is three things and no argparse edits: implement the loss in
 `core/losses/`, declare its options as a frozen dataclass in `core/losses/options.py`, and
