@@ -11,6 +11,7 @@ import torch
 from jaxtyping import Float
 from loguru import logger
 
+from sampleworks.core.losses.weight_schedule import trajectory_progress, WeightSchedule
 from sampleworks.core.samplers.protocol import SamplerSchedule, SamplerStepOutput, StepParams
 from sampleworks.core.samplers.schedule import NoiseScheduleConfig
 from sampleworks.models.protocol import FlowModelWrapper, GenerativeModelInput
@@ -90,9 +91,10 @@ class EDMSamplerConfig:
         Whether to also align the noisy state to the denoised prediction
         before computing the denoising direction. This is from Boltz-1, and doesn't work
         well during inference for non-Boltz models.
-    scale_guidance_to_diffusion
-        Whether to rescale the guidance direction to match the magnitude
-        of the diffusion denoising update.
+    guidance_ramp
+        Schedule that ramps the whole guidance term in over the trajectory, or ``None`` for
+        no ramp. Like per-loss weight schedules, it is evaluated at progress ``i / N``.
+        Defaults to the MLIPDiff ramp ``WeightSchedule(0, 1, "cosine")``.
     device
         Torch device for schedule tensor allocation.
     """
@@ -105,7 +107,7 @@ class EDMSamplerConfig:
     augmentation: bool = True
     align_to_input: bool = True
     alignment_reverse_diffusion: bool = False
-    scale_guidance_to_diffusion: bool = True
+    guidance_ramp: WeightSchedule | None = WeightSchedule(0.0, 1.0, "cosine")
     device: str | torch.device = "cpu"
 
 
@@ -139,8 +141,7 @@ class AF3EDMSampler:
             (``schedule``, ``gamma_min``, ``gamma_0``, ``noise_scale``,
             ``step_scale``) and runtime flags
             (``augmentation``, ``align_to_input``,
-            ``alignment_reverse_diffusion``, ``scale_guidance_to_diffusion``,
-            ``device``).
+            ``alignment_reverse_diffusion``, ``guidance_ramp``, ``device``).
         """
         self.config = config
 
@@ -267,7 +268,14 @@ class AF3EDMSampler:
         align_transform: Mapping[str, torch.Tensor] | None,
         allow_gradients: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """Apply guidance from scaler to the denoising direction.
+        r"""Apply guidance from scaler to the denoising direction.
+
+        Treats the scaler's weighted gradient :math:`w g` as the negative DPS likelihood score
+        and adds it to the model score, capped at the model score's norm and ramped in by
+        ``config.guidance_ramp`` :math:`R` (MLIPDiff, arXiv:2610.33315):
+        :math:`\delta \leftarrow \delta + R(p)\,\mathrm{clip}(\hat{t}\,w g, \lVert\delta\rVert)`
+        at :math:`p = i / N`. Per-loss weight schedules are evaluated at the same :math:`p`
+        and are already part of :math:`g`, before the cap.
 
         Returns
         -------
@@ -302,15 +310,22 @@ class AF3EDMSampler:
                 guidance_direction, align_transform, rotation_only=True
             )
 
-        if self.config.scale_guidance_to_diffusion:
-            delta_norm = torch.linalg.norm(delta, dim=(-1, -2), keepdim=True)
-            # scaler handles any adjustment/clipping of guidance direction, but we have diffusion
-            # update magnitude here, so can optionally scale to match
-            guidance_direction = guidance_direction * delta_norm
+        ramp = 1.0
+        if self.config.guidance_ramp is not None:
+            progress = trajectory_progress(context.step_index, cast(int, context.total_steps))
+            ramp = self.config.guidance_ramp.fraction(progress)
 
-        scaled_delta_contribution = (
+        # delta = -t_hat * model score, so adding the DPS likelihood score -w * g to the model
+        # score adds t_hat * w * g here; the Euler step then scales it by the step's variance.
+        likelihood_term = (
             einx.multiply("b, b n c -> b n c", guidance_weight, guidance_direction)
-            / context.t_effective
+            * context.t_effective
+        )
+        delta_norm = torch.linalg.norm(delta, dim=(-1, -2), keepdim=True)
+        likelihood_norm = torch.linalg.norm(likelihood_term, dim=(-1, -2), keepdim=True)
+        # Cap the likelihood score at the model score's norm so guidance never outruns the prior
+        scaled_delta_contribution = (
+            ramp * likelihood_term * torch.clamp(delta_norm / (likelihood_norm + 1e-8), max=1.0)
         )
         proposal_shift = self.config.step_scale * context.dt * scaled_delta_contribution  # ty: ignore[unsupported-operator] (dt will be Array if check_context didn't raise)
 
