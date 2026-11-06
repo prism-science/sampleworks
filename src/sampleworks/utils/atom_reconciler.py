@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-from biotite.structure import AtomArray
+from biotite.structure import AtomArray, AtomArrayStack
 from jaxtyping import Float
 from loguru import logger
 
@@ -146,11 +146,11 @@ def _pair_input_chains(predicted_array: AtomArray, input_array: AtomArray) -> At
     predicted_chains = _chains_in_order(predicted_array)
     input_chains = _chains_in_order(input_array)
     predicted_names = [
-        _chain_residues(predicted_array[predicted_array.chain_id == chain]).names
+        chain_residues(predicted_array[predicted_array.chain_id == chain]).names
         for chain in predicted_chains
     ]
     input_residues = [
-        _chain_residues(input_array[input_array.chain_id == chain]) for chain in input_chains
+        chain_residues(input_array[input_array.chain_id == chain]) for chain in input_chains
     ]
     # Best pair first: highest identity, closest residue count, same chain ID, earliest chains.
     candidates = sorted(
@@ -188,7 +188,7 @@ def _pair_input_chains(predicted_array: AtomArray, input_array: AtomArray) -> At
 
 
 class ChainResidues(NamedTuple):
-    """A chain's atoms grouped into residues by :func:`_chain_residues`.
+    """A chain's atoms grouped into residues by :func:`chain_residues`.
 
     Attributes
     ----------
@@ -211,7 +211,7 @@ class ChainResidues(NamedTuple):
     labels: list[str]
 
 
-def _chain_residues(chain_array: AtomArray) -> ChainResidues:
+def chain_residues(chain_array: AtomArray | AtomArrayStack) -> ChainResidues:
     """Group a chain's atoms into residues, keyed by ``(res_id, ins_code)``.
 
     A residue under microheterogeneity (two residue names at one position) has both names.
@@ -382,8 +382,8 @@ def _input_chain_seq_idx(
         ``(n_input_atoms,)``. All ``-1`` when the chains already match residue for residue in
         order, so residue order alone lines them up.
     """
-    predicted_names = _chain_residues(predicted_chain_array).names
-    input_residues = _chain_residues(input_chain_array)
+    predicted_names = chain_residues(predicted_chain_array).names
+    input_residues = chain_residues(input_chain_array)
     _warn_mixed_chain(chain, input_residues)
     if len(input_residues.names) == len(predicted_names) and all(
         input_res & predicted_res

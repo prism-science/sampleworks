@@ -8,13 +8,13 @@ import pytest
 import torch
 from biotite.structure import AtomArray
 from sampleworks.utils.atom_reconciler import (
-    _chain_residues,
     _fill_substitutions,
     _input_chain_seq_idx,
     _pair_input_chains,
     _place_input_residues,
     _sequence_identity,
     AtomReconciler,
+    chain_residues,
 )
 from sampleworks.utils.frame_transforms import random_rotation_matrix
 
@@ -516,7 +516,7 @@ class TestPlaceInputResidues:
         """
         input_chain_array = _chain_a(res_ids, input_names)
         return _place_input_residues(
-            _chain_residues(input_chain_array),
+            chain_residues(input_chain_array),
             input_chain_array,
             [frozenset([name]) for name in predicted_names],
         )
