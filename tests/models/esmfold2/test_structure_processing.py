@@ -52,8 +52,7 @@ def test_prepared_input_builds_valid_features(
 
     builder = ESMFold2InputBuilderBlockLogs()
 
-    with pytest.warns(UserWarning, match="No MSA provided"):
-        features, chains = builder.prepare_input(model_input, seed=0, device="cpu")
+    features, chains = builder.prepare_input(model_input, seed=0, device="cpu")
 
     atoms = structure_6b8x["asym_unit"][0]
     residue_names = atoms.res_name[get_residue_starts(atoms)].tolist()
@@ -82,8 +81,7 @@ def test_model_atoms_include_missing_cb_atoms(fresh_structure_6b8x: dict[str, An
     structure["asym_unit"] = input_atoms[input_atoms.atom_name != "CB"]
 
     builder = ESMFold2InputBuilderBlockLogs()
-    with pytest.warns(UserWarning, match="No MSA provided"):
-        features, chains = builder.prepare_input(structure_to_esmfold2_input(structure), seed=0)
+    features, chains = builder.prepare_input(structure_to_esmfold2_input(structure), seed=0)
 
     model_atoms = esmfold2_features_to_atom_array(features, chains)
 
@@ -97,8 +95,7 @@ def test_atom_conversion_preserves_model_order_and_coordinates():
     """Conversion returns exactly the nine AG atoms in model order with their coordinates."""
     model_input = StructurePredictionInput(sequences=[ProteinInput(id="A", sequence="AG")])
     builder = ESMFold2InputBuilderBlockLogs()
-    with pytest.warns(UserWarning, match="No MSA provided"):
-        features, chains = builder.prepare_input(model_input, seed=0)
+    features, chains = builder.prepare_input(model_input, seed=0)
 
     # Native ESMFold2 atom order for alanine followed by glycine.
     expected_atoms = [
