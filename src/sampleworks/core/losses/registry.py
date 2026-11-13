@@ -27,6 +27,7 @@ from sampleworks.core.losses.options import (
     option_type,
     RealSpaceDensityOptions,
     StructureFactorOptions,
+    TorchRefOptions,
 )
 from sampleworks.utils.guidance_constants import Losses
 
@@ -157,6 +158,14 @@ LOSS_SPECS: dict[Losses, LossSpec] = {
         options_cls=BondGeometryOptions,
         builder_path="sampleworks.core.losses.geometry:build_bond_geometry_loss",
         description="Bond-length and steric-clash penalty; combine with a data loss.",
+    ),
+    Losses.TORCHREF: LossSpec(
+        name=Losses.TORCHREF,
+        options_cls=TorchRefOptions,
+        builder_path="sampleworks.core.losses.torchref_loss:build_torchref_loss",
+        description="TorchRef refinement targets: sigma_A ML X-ray likelihood (MTZ) plus "
+        "geometry restraints, with TorchRef's scaler.",
+        required_options=("mtzfile",),
     ),
 }
 

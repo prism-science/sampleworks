@@ -211,6 +211,7 @@ readiness table, and [docs/IT_OPT_TESTING.md](docs/IT_OPT_TESTING.md) for how to
 | `structure_factor`             | Fit to structure-factor amplitudes from an MTZ                         | `--mtzfile`, `--expcolumns`, `--resolution`, `--bulk-solvent`, `--scattering-factor-mode`, ... |
 | `diffuse_bragg`                | Fit to Bragg amplitudes and anisotropic diffuse intensities (lunus.sf) | `--bragg-target`, `--diffuse-target`, `--bragg-weight`, `--resolution`, ...                    |
 | `bond_geometry`                | Bond-length and steric-clash penalty; combine with a data loss         | `--bond-tolerance`, `--clash-padding`, `--bond-power`                                          |
+| `torchref`                     | TorchRef refinement targets: sigma_A ML on MTZ amplitudes plus geometry restraints | `--mtzfile`, `--expcolumns`, `--resolution`, `--xray-mode`, `--geometry-weight`        |
 
 ```bash
 sampleworks-guidance --model boltz2 --guidance-type pure_guidance \
@@ -266,6 +267,12 @@ first and 1 at the last; `start == end` switches it on in one step). Adding this
     start: 0.6
     end: 1.0
 ```
+
+The `torchref` loss evaluates TorchRef's own refinement targets on the sampled ensemble,
+each member a TorchRef model combined in a `MixedModel` at fractions 1/N: its scaler
+(refit every call), its X-ray target and per-member geometry restraints, weighted as in
+TorchRef refinement.
+It needs TorchRef, which the `boltz` and `boltz-dev` environments carry.
 
 ## Grid Search
 
