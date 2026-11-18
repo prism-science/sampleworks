@@ -5,6 +5,8 @@ import os
 import pickle
 import traceback
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,6 +56,7 @@ from sampleworks.utils.deposit_ids import (
     annotate_deposit_ids,
     Deposit,
     DEPOSIT_LABEL_ANNOTATIONS,
+    DepositMismatchError,
     place_in_deposit,
     set_deposited_structure,
 )
@@ -167,6 +170,29 @@ def _load_deposit(protein: str, deposit_cif: Path | str | None = None) -> Deposi
             f"CIF for {protein!r} could not be loaded: {error}"
         )
         return None
+
+
+@contextmanager
+def _logging_deposit_failure(fallback: str) -> Iterator[None]:
+    """Log a failure to label a structure from the deposit, without raising it.
+
+    We don't want a failure here to fail saving coordinates after sampling. Instead we will
+    write the structure without the deposit ids.
+
+    A structure that does not fit the deposit (``DepositMismatchError``) is logged as a
+    warning. Any other exception is a bug and is logged as an error with its traceback.
+
+    Parameters
+    ----------
+    fallback : str
+        Start of the log message: what the caller does when labelling fails.
+    """
+    try:
+        yield
+    except DepositMismatchError as error:
+        logger.warning(f"{fallback}: {error}")
+    except Exception:
+        logger.exception(f"{fallback} because of an unexpected error; this is a bug")
 
 
 def save_trajectory(
@@ -286,10 +312,8 @@ def relabel_model_residues(
     relabeled.ins_code = ins_code[residue_of_atom]
     relabeled.b_factor[model_idx] = struct_atom_array.b_factor[struct_idx]
     if deposit is not None:
-        try:
+        with _logging_deposit_failure("Numbering model residues without the deposit"):
             return place_in_deposit(relabeled, struct_atom_array, model_idx, struct_idx, deposit)
-        except ValueError as error:
-            logger.warning(f"Numbering model residues without the deposit: {error}")
     residue_labels = list(
         zip(
             chain.tolist(),
@@ -329,17 +353,17 @@ def _write_structure_cif(
     metadata : dict[str, Any] | None
         Optional Sampleworks metadata added to the output CIF.
     """
-    cif_file = CIFFile()
+    cif_file = None
     annotated = set(DEPOSIT_LABEL_ANNOTATIONS) <= set(atom_array.get_annotation_categories())
     if deposit is not None and annotated:
-        try:
-            set_deposited_structure(cif_file, atom_array, deposit)
-        except (ValueError, KeyError) as error:
-            # A deposit the structure does not fit must not cost a completed run its coordinates.
-            logger.warning(f"Writing {output_path} without polymer entity categories: {error}")
-            cif_file = CIFFile()
-            set_structure(cif_file, atom_array)
-    else:
+        with _logging_deposit_failure(f"Writing {output_path} without polymer entity categories"):
+            # A failed set_deposited_structure can leave rows behind, so keep the file only
+            # if it succeeds.
+            deposited_cif_file = CIFFile()
+            set_deposited_structure(deposited_cif_file, atom_array, deposit)
+            cif_file = deposited_cif_file
+    if cif_file is None:
+        cif_file = CIFFile()
         set_structure(cif_file, atom_array)
     renumber_atom_site_ids(cif_file)
     if metadata is not None:
@@ -362,14 +386,10 @@ def _with_deposit_ids(atom_array: AtomArray, deposit: Deposit | None) -> AtomArr
     AtomArray
         Annotated copy (``annotate_deposit_ids``), or ``atom_array`` when it cannot be placed.
     """
-    if deposit is None:
-        return atom_array
-    try:
-        return annotate_deposit_ids(atom_array, deposit)
-    except (ValueError, KeyError) as error:
-        # A deposit the structure does not fit must not cost a completed run its coordinates.
-        logger.warning(f"Writing outputs without polymer entity categories: {error}")
-        return atom_array
+    if deposit is not None:
+        with _logging_deposit_failure("Writing outputs without polymer entity categories"):
+            return annotate_deposit_ids(atom_array, deposit)
+    return atom_array
 
 
 def _save_trajectory(
@@ -561,7 +581,9 @@ def load_guidance_structure(structure_path: str | Path) -> dict[str, Any]:
     structure_path = Path(structure_path)
     safe_structure_path = resolve_mixed_hetatm_atom_altlocs(structure_path)
     try:
-        structure = parse_structure(safe_structure_path)
+        # Saving matches residues to the deposit by author chain name, which atomworks
+        # only loads on request.
+        structure = parse_structure(safe_structure_path, extra_fields=["auth_asym_id"])
     finally:
         # resolve_mixed_hetatm_atom_altlocs always returns a Path (pinned by
         # test_always_returns_path), so comparing Paths cannot mistake the
@@ -575,21 +597,59 @@ def load_guidance_structure(structure_path: str | Path) -> dict[str, Any]:
     return structure
 
 
+def saving_template(
+    refined_structure: dict, guidance_metadata: dict[str, Any], deposit: Deposit | None
+) -> AtomArray:
+    """Return the structure to save a run's coordinates into, with deposited ids.
+
+    If the model has its own atoms (a different atom count from the input), we save into the
+    model's atoms and give them the ids of the input and the deposit
+    (``relabel_model_residues``). Otherwise we save into the input's atoms with their
+    deposited ids (``_with_deposit_ids``).
+
+    Parameters
+    ----------
+    refined_structure : dict
+        Atomworks structure dict of the input; its ``"asym_unit"`` is the input's atoms.
+    guidance_metadata : dict[str, Any]
+        ``GuidanceOutput.metadata`` of the run. If it has ``"model_atom_array"``, it also has
+        ``"struct_atom_array"`` and ``"reconciler"``.
+    deposit : Deposit | None
+        Deposited mmCIF to label the structure from; ``None`` leaves it unlabeled.
+
+    Returns
+    -------
+    AtomArray
+        One model of the structure to save. It has the ``DEPOSIT_LABEL_ANNOTATIONS`` if it
+        could be placed in ``deposit``.
+    """
+    model_atom_array = guidance_metadata.get("model_atom_array")
+    # Use model's internal atom accounting template for mismatch runs when available
+    # Wrappers must guarantee model atom arrays have valid coords and occupancy.
+    if model_atom_array is not None:
+        return relabel_model_residues(
+            model_atom_array,
+            guidance_metadata["struct_atom_array"],
+            guidance_metadata["reconciler"],
+            deposit,
+        )
+    input_atom_array = ensure_atom_array_stack(refined_structure["asym_unit"])[0]
+    return _with_deposit_ids(input_atom_array, deposit)
+
+
 def save_everything(
     args: GuidanceConfig,
     losses: list[Any],
-    refined_structure: dict,
+    template_atom_array: AtomArray,
     traj_denoised: list[Any],
     traj_next_step: list[Any],
-    final_state: torch.Tensor | None = None,
-    model_atom_array: AtomArray | None = None,
+    final_state: torch.Tensor,
     *,
     deposit: Deposit | None,
 ) -> None:
     """Save everything: refined structure/ensemble CIF, trajectories, and losses.
 
-    When `final_state` is provided, its coordinates are written into the
-    `refined_structure` atom array (respecting the occupancy/NaN validity mask) before
+    The `final_state` coordinates are written into copies of `template_atom_array` before
     saving.  Both the denoised and next-step trajectories are saved as
     multi-model CIF files (subsampled every 10 steps via ``save_trajectory``).
 
@@ -601,19 +661,15 @@ def save_everything(
         written to a JSON file in the same directory, and inserted into the output CIF file.
     losses : list[Any]
         Per-step loss values (may contain ``None`` entries for unguided steps).
-    refined_structure : dict
-        Atomworks structure dict whose ``"asym_unit"`` is used as the template
-        for saving.
+    template_atom_array : AtomArray
+        One model of the structure to save (``saving_template``), with one atom per atom of
+        ``final_state``. Wrappers must give model atom arrays valid coordinates and occupancy.
     traj_denoised : list[Any]
         Denoised-prediction trajectory tensors, one per diffusion step.
     traj_next_step : list[Any]
         Next-step (noisy) trajectory tensors, one per diffusion step.
-    final_state : torch.Tensor | None
-        Final coordinates with shape ``(ensemble, atoms, 3)``.  If ``None``,
-        the `refined_structure`'s existing coordinates are saved as-is.
-    model_atom_array : AtomArray | None
-        Optional model-space atom template. When provided (mismatch runs),
-        this template is used for final structure and trajectory saving.
+    final_state : torch.Tensor
+        Final coordinates with shape ``(ensemble, atoms, 3)``.
     deposit : Deposit | None
         Deposited mmCIF (from ``_load_deposit``) whose ids and categories are written into the
         outputs; ``None`` writes outputs without them.
@@ -622,25 +678,9 @@ def save_everything(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("Saving results")
-    base_atom_array = ensure_atom_array_stack(refined_structure["asym_unit"])[0]
-    if model_atom_array is None or final_state is None:
-        # Place the input here; relabel_model_residues already placed a model.
-        base_atom_array = _with_deposit_ids(base_atom_array, deposit)
-
-    # Use model's internal atom accounting template for mismatch runs when available
-    # Wrappers must guarantee model atom arrays have valid coords and occupancy.
-    atom_array_for_saving: AtomArray = (
-        model_atom_array if model_atom_array is not None else base_atom_array
-    )
-
-    if final_state is not None:
-        ensemble_size = final_state.shape[0]
-
-        ensemble_array = stack([atom_array_for_saving.copy() for _ in range(ensemble_size)])
-        _write_coords_into_array(ensemble_array, final_state.detach().cpu().numpy())
-        atom_array = ensemble_array
-    else:
-        atom_array = base_atom_array
+    ensemble_size = final_state.shape[0]
+    atom_array = stack([template_atom_array.copy() for _ in range(ensemble_size)])
+    _write_coords_into_array(atom_array, final_state.detach().cpu().numpy())
 
     metadata = args.as_dict()
     _write_structure_cif(
@@ -657,7 +697,7 @@ def save_everything(
     save_trajectory(
         args.guidance_type,
         traj_denoised,  # <--- the difference is here!
-        atom_array_for_saving,
+        template_atom_array,
         output_dir,
         "denoised",
         save_every=10,
@@ -666,7 +706,7 @@ def save_everything(
     save_trajectory(
         args.guidance_type,
         traj_next_step,  # <--- and here!
-        atom_array_for_saving,
+        template_atom_array,
         output_dir,
         "next_step",
         save_every=10,
@@ -790,7 +830,7 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
 def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     """Run one configured guidance trajectory and save its outputs."""
     guidance_type = args.guidance_type
-    # Read before sampling, so a --deposit-cif that cannot be used fails before any compute.
+    # Read the deposit first so that a bad --deposit-cif fails before sampling.
     deposit = _load_deposit(args.protein, args.deposit_cif)
     structure = load_guidance_structure(args.structure)
     logger.info("Creating loss function")
@@ -1024,20 +1064,13 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
         raise TypeError("Unknown guidance type!")
 
     metadata = result.metadata or {}
-    model_atom_array = metadata.get("model_atom_array")
-    if model_atom_array is not None:
-        model_atom_array = relabel_model_residues(
-            model_atom_array, metadata["struct_atom_array"], metadata["reconciler"], deposit
-        )
-
     save_everything(
         args,
         losses,
-        refined_structure,
+        saving_template(refined_structure, metadata, deposit),
         traj_denoised,
         traj_next_step,
         final_state=torch.as_tensor(result.final_state),
-        model_atom_array=model_atom_array,
         deposit=deposit,
     )
 

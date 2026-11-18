@@ -61,11 +61,10 @@ def test_save_restores_input_numbering_and_keeps_model_only_atoms_in_residue(tmp
     save_everything(
         _guidance_config(tmp_path),
         losses=[],
-        refined_structure={"asym_unit": struct.copy()},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[],
         traj_next_step=[],
         final_state=coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
         deposit=None,
     )
 
@@ -106,11 +105,10 @@ def test_save_writes_modeled_met_and_input_b_factors_at_mse_position(tmp_path: P
     save_everything(
         _guidance_config(tmp_path),
         losses=[],
-        refined_structure={"asym_unit": unfiltered},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[],
         traj_next_step=[],
         final_state=coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
         deposit=None,
     )
 
@@ -215,11 +213,10 @@ def test_save_maps_each_final_and_trajectory_coordinate_set(
     save_everything(
         _guidance_config(tmp_path, guidance_type),
         losses=[],
-        refined_structure={"asym_unit": struct.copy()},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[trajectory_shape(denoised_coords)],
         traj_next_step=[trajectory_shape(next_coords)],
         final_state=final_coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
         deposit=None,
     )
 
