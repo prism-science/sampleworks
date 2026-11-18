@@ -28,6 +28,7 @@ from sampleworks.utils.guidance_script_utils import (
     get_model_and_device,
     load_guidance_structure,
     save_everything,
+    saving_template,
 )
 
 from tests.utils.atom_array_builders import build_test_atom_array
@@ -89,7 +90,6 @@ def test_save_everything_uses_model_atom_array_for_mismatch(
     5-atom model template (not the 3-atom input structure) carrying exactly the
     coordinates of its slice of ``final_state``.
     """
-    refined_structure = {"asym_unit": build_test_atom_array(n_atoms=3, with_occupancy=True)}
     model_atom_array = build_test_atom_array(n_atoms=5, with_occupancy=False)
 
     # (ensemble=2, atoms=5, 3)
@@ -109,11 +109,10 @@ def test_save_everything_uses_model_atom_array_for_mismatch(
     save_everything(
         args,
         losses=[],
-        refined_structure=refined_structure,
+        template_atom_array=model_atom_array,
         traj_denoised=[],
         traj_next_step=[],
         final_state=final_state,
-        model_atom_array=model_atom_array,
         deposit=guidance_script_utils._load_deposit(args.protein),
     )
 
@@ -167,7 +166,7 @@ def test_load_deposit_raises_for_a_local_file_it_cannot_use(resources_dir: Path)
 def test_run_guidance_rejects_an_unusable_deposit_before_loading_anything_else(
     tmp_path: Path, resources_dir: Path
 ):
-    """A named deposit that cannot be used fails first, before the structure is even read."""
+    """An unusable ``--deposit-cif`` fails before the structure is read."""
     args = GuidanceConfig(
         protein="1vme",
         structure=tmp_path / "missing.cif",
@@ -332,14 +331,15 @@ def test_save_everything_writes_validated_metadata_to_all_cifs(
         output_dir=str(tmp_path),
     )
 
+    deposit = guidance_script_utils._load_deposit(args.protein)
     save_everything(
         args,
         losses=[],
-        refined_structure={"asym_unit": atom_array},
+        template_atom_array=saving_template({"asym_unit": atom_array}, {}, deposit),
         traj_denoised=[coords],
         traj_next_step=[coords],
         final_state=coords,
-        deposit=guidance_script_utils._load_deposit(args.protein),
+        deposit=deposit,
     )
 
     assert len(fetch_calls) == 1

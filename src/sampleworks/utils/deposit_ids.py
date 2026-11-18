@@ -10,6 +10,8 @@ categories that describe its chains, entities and ligands.
 """
 
 from collections import Counter
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, Self, TypeVar
@@ -113,6 +115,10 @@ def _rows_where(category: CIFCategory, column_name: str, values: set[str]) -> di
 def _blank_to_empty(values: np.ndarray) -> np.ndarray:
     """Map CIF null markers (``.``/``?``) to empty strings so insertion codes compare equal."""
     return np.where(np.isin(values, [".", "?"]), "", values)
+
+
+class DepositMismatchError(ValueError):
+    """Raised when a structure does not fit the deposited mmCIF."""
 
 
 _Label = tuple[str, str, str]  # deposited (label_asym_id, label_seq_id, label_entity_id)
@@ -245,7 +251,7 @@ class Deposit:
 
     @cached_property
     def chain_positions(self) -> dict[str, tuple[_PolySeqSchemePosition, ...]]:
-        """Polymer positions of each deposited chain in ``scheme`` order, by ``asym_id``."""
+        """Map each deposited chain (``asym_id``) to its polymer positions in ``scheme`` order."""
         chains: dict[str, list[_PolySeqSchemePosition]] = {}
         for position in self.scheme:
             chains.setdefault(position.asym_id, []).append(position)
@@ -351,6 +357,33 @@ def _backbone_linked(atom_array: AtomArray | AtomArrayStack) -> np.ndarray:
     return linked
 
 
+def _recorded_author_ids(
+    residue_atoms: AtomArray | AtomArrayStack,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the author chain and residue number that the input file recorded per residue.
+
+    Atomworks loads an mmCIF by label ids and keeps the author ids as the ``auth_asym_id``
+    and ``auth_seq_id`` annotations. A PDB file, or a structure built in memory, has neither.
+
+    Parameters
+    ----------
+    residue_atoms : AtomArray | AtomArrayStack
+        One atom per residue (``_residue_atoms``).
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray] | None
+        ``auth_asym_id`` and ``auth_seq_id`` as strings, each of shape ``(n_residues,)``, or
+        ``None`` when either annotation is missing.
+    """
+    if not {"auth_asym_id", "auth_seq_id"} <= set(residue_atoms.get_annotation_categories()):
+        return None
+    return (
+        np.asarray(residue_atoms.auth_asym_id).astype(str),
+        np.asarray(residue_atoms.auth_seq_id).astype(str),
+    )
+
+
 def _polymer_residues(atom_array: AtomArray | AtomArrayStack, deposit: Deposit) -> np.ndarray:
     """Decide which residues of a structure belong to a polymer chain.
 
@@ -416,7 +449,7 @@ def _positions_by_lookup(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If a polymer residue has no position or its name is not among the monomers of its
         sequence position, or no residue is placed.
     """
@@ -430,7 +463,7 @@ def _positions_by_lookup(
     polymer = polymer | sequenced
     unmatched = {key for key, is_polymer in zip(keys, polymer) if is_polymer and key not in lookup}
     if unmatched:
-        raise ValueError(
+        raise DepositMismatchError(
             f"{len(unmatched)} residue(s) have no deposited pdbx_poly_seq_scheme row, "
             f"e.g. {sorted(unmatched)[:3]}"
         )
@@ -440,10 +473,12 @@ def _positions_by_lookup(
         if is_polymer and _canonical_monomer(name) not in lookup[key].monomers
     }
     if renamed:
-        raise ValueError(f"Residue names disagree with the deposit, e.g. {sorted(renamed)[:3]}")
+        raise DepositMismatchError(
+            f"Residue names disagree with the deposit, e.g. {sorted(renamed)[:3]}"
+        )
     positions = [lookup[key] if is_polymer else None for key, is_polymer in zip(keys, polymer)]
     if not any(positions):
-        raise ValueError("Structure has no polymer residues")
+        raise DepositMismatchError("Structure has no polymer residues")
     return positions
 
 
@@ -452,7 +487,7 @@ def _fit_deposited_chain(
     observed: list[frozenset[str]],
     chain_positions: dict[str, tuple[_PolySeqSchemePosition, ...]],
 ) -> tuple[str, np.ndarray]:
-    """Find the one deposited chain that a chain is named after and whose sequence it fits.
+    """Find the deposited chain that has this chain's name and contains its sequence.
 
     Parameters
     ----------
@@ -471,7 +506,7 @@ def _fit_deposited_chain(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If the chain fits no deposited chain of its name, fits several, or fits one in several
         equally good ways.
     """
@@ -495,14 +530,16 @@ def _fit_deposited_chain(
     # A chain fit ambiguously still contains the sequence, so it competes with a unique fit.
     candidates = sorted({*fits, *ambiguous})
     if not candidates:
-        raise ValueError(
+        raise DepositMismatchError(
             f"Structure chain {chain} fits no deposited chain with that label or author name"
         )
     if len(candidates) > 1:
-        raise ValueError(f"Structure chain {chain} fits several deposited chains: {candidates}")
+        raise DepositMismatchError(
+            f"Structure chain {chain} fits several deposited chains: {candidates}"
+        )
     (asym_id,) = candidates
     if asym_id in ambiguous:
-        raise ValueError(
+        raise DepositMismatchError(
             f"Structure chain {chain} fits the deposited sequence in several equally good ways "
             f"(chain {asym_id} around position {ambiguous[asym_id]}): a gap inside a run of "
             "repeated residues cannot be placed from the sequence alone"
@@ -544,10 +581,10 @@ def _positions_by_alignment(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If no chain has polymer residues, a chain does not fit exactly one deposited chain in
-        one way (``_fit_deposited_chain``), a residue number carries a name its deposited
-        position does not list, or two chains fit the same deposited chain.
+        one way (``_fit_deposited_chain``), a residue has a name that the deposit does not
+        list at its position, or two chains fit the same deposited chain.
     """
     positions: list[_PolySeqSchemePosition | None] = [None] * residue_atoms.array_length()
     chain_of_asym_id: dict[str, str] = {}  # deposited asym_id -> chain of the structure
@@ -558,22 +595,22 @@ def _positions_by_alignment(
         residues = chain_residues(residue_atoms[..., rows])
         asym_id, indices = _fit_deposited_chain(str(chain), residues.names, chain_positions)
         if asym_id in chain_of_asym_id:
-            raise ValueError(
+            raise DepositMismatchError(
                 f"Structure chains {chain_of_asym_id[asym_id]} and {chain} both fit deposited "
                 f"chain {asym_id}"
             )
         chain_of_asym_id[asym_id] = str(chain)
         for row, residue in zip(rows, residues.residue_of_atom, strict=True):
             position = chain_positions[asym_id][indices[residue]]
-            # Two names under one residue number were aligned as one residue matching either.
+            # Each atom's residue name must be one that the deposit lists at that position.
             if _canonical_monomer(str(residue_atoms.res_name[row])) not in position.monomers:
-                raise ValueError(
+                raise DepositMismatchError(
                     f"Structure chain {chain} has conflicting names for residue "
                     f"{residues.labels[residue]}"
                 )
             positions[row] = position
     if not chain_of_asym_id:
-        raise ValueError("Structure has no polymer chains")
+        raise DepositMismatchError("Structure has no polymer chains")
     return positions
 
 
@@ -596,7 +633,7 @@ def _one_residue_per_position(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If two atoms share a position, monomer, atom name and altloc.
     """
     residue_of_atom = get_residue_positions(atom_array, np.arange(atom_array.array_length()))
@@ -614,7 +651,7 @@ def _one_residue_per_position(
     )
     shared = sorted({atom[:2] for atom, count in atoms.items() if count > 1})
     if shared:
-        raise ValueError(
+        raise DepositMismatchError(
             f"{len(shared)} deposited position(s) name several residues, e.g. {shared[:3]}"
         )
 
@@ -624,8 +661,9 @@ def _resolve_deposit_positions(
 ) -> list[_PolySeqSchemePosition | None]:
     """Find the deposited polymer position of each residue in a structure.
 
-    Three methods are tried in turn: ``(chain_id, res_id, ins_code)`` as deposited author ids,
-    ``(chain_id, res_id)`` as deposited label chain and sequence position, then sequence
+    If the input file recorded author ids (``_recorded_author_ids``), they are tried first.
+    Then three methods are tried in turn: ``(chain_id, res_id, ins_code)`` as deposited author
+    ids, ``(chain_id, res_id)`` as deposited label chain and sequence position, then sequence
     alignment (``_positions_by_alignment``). The first that places every polymer residue, with
     no two at one position (``_one_residue_per_position``), is used.
 
@@ -643,55 +681,74 @@ def _resolve_deposit_positions(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If no method places every polymer residue; the message gives the reason each failed.
-        The author lookup fails for a residue whose author ids several deposited positions
-        share, since they do not say which position it is.
+        The author lookup fails when several deposited positions share a residue's author
+        ids, because the ids then do not identify one position.
 
     Notes
     -----
-    Which ids the residues carry is inferred, not recorded: inputs are loaded without saying
-    whether they were read by label or author ids. Author ids are tried first, so residues
-    whose label ids also read as valid author ids, with matching names, are placed by author
-    ids.
+    A PDB file or a structure built in memory has no recorded author ids, so which ids its
+    residues carry is inferred. Author ids are tried first, so residues whose label ids also
+    read as valid author ids, with matching names, are placed by author ids. If their label ids
+    place them at other positions, we log a warning.
     """
     residue_atoms = _residue_atoms(atom_array)
     polymer = _polymer_residues(atom_array, deposit)
     chain_ids, res_ids = residue_atoms.chain_id, residue_atoms.res_id.astype(str)
     scheme = deposit.scheme
-    errors: list[str] = []
-    try:
-        keys = list(zip(chain_ids, res_ids, residue_atoms.ins_code, strict=True))
-        author_keys = Counter(position.author_key for position in scheme)
-        shared = sorted({key for key in keys if author_keys[key] > 1})
+    author_positions = {position.author_key: position for position in scheme}
+    times_deposited = Counter(position.author_key for position in scheme)
+
+    def by_author_ids(
+        chains: np.ndarray, numbers: np.ndarray
+    ) -> list[_PolySeqSchemePosition | None]:
+        """Place residues by reading ``(chain, number, ins_code)`` as deposited author ids."""
+        keys = list(zip(chains, numbers, residue_atoms.ins_code, strict=True))
+        shared = sorted({key for key in keys if times_deposited[key] > 1})
         if shared:
-            raise ValueError(
+            raise DepositMismatchError(
                 f"{len(shared)} residue(s) have author ids that several deposited positions "
                 f"share, e.g. {shared[:3]}"
             )
-        positions = _positions_by_lookup(
-            keys, {p.author_key: p for p in scheme}, residue_atoms, polymer
-        )
-        _one_residue_per_position(positions, atom_array)
-        return positions
-    except ValueError as error:
-        errors.append(f"author lookup: {error}")
-    try:
+        return _positions_by_lookup(keys, author_positions, residue_atoms, polymer)
+
+    def by_label_ids() -> list[_PolySeqSchemePosition | None]:
+        """Place residues by reading ``(chain, number)`` as deposited label ids."""
         keys = list(zip(chain_ids, res_ids, strict=True))
-        positions = _positions_by_lookup(
-            keys, {(p.asym_id, p.seq_id): p for p in scheme}, residue_atoms, polymer
-        )
-        _one_residue_per_position(positions, atom_array)
+        label_positions = {(p.asym_id, p.seq_id): p for p in scheme}
+        return _positions_by_lookup(keys, label_positions, residue_atoms, polymer)
+
+    methods: list[tuple[str, Callable[[], list[_PolySeqSchemePosition | None]]]] = [
+        ("author lookup", lambda: by_author_ids(chain_ids, res_ids)),
+        ("label lookup", by_label_ids),
+        (
+            "sequence alignment",
+            lambda: _positions_by_alignment(residue_atoms, polymer, deposit.chain_positions),
+        ),
+    ]
+    recorded = _recorded_author_ids(residue_atoms)
+    if recorded is not None:
+        methods.insert(0, ("recorded author ids", lambda: by_author_ids(*recorded)))
+    errors: list[str] = []
+    for name, place in methods:
+        try:
+            positions = place()
+            _one_residue_per_position(positions, atom_array)
+        except DepositMismatchError as error:
+            errors.append(f"{name}: {error}")
+            continue
+        if name == "author lookup":
+            with suppress(DepositMismatchError):
+                if by_label_ids() != positions:
+                    logger.warning(
+                        "The residue ids place the structure at different deposited positions "
+                        "when read as author ids and as label ids. This happens when the author "
+                        "and label chain names of a homo-oligomer are permuted. Placing it by "
+                        "author ids."
+                    )
         return positions
-    except ValueError as error:
-        errors.append(f"label lookup: {error}")
-    try:
-        positions = _positions_by_alignment(residue_atoms, polymer, deposit.chain_positions)
-        _one_residue_per_position(positions, atom_array)
-        return positions
-    except ValueError as error:
-        errors.append(f"sequence alignment: {error}")
-    raise ValueError("; ".join(errors))
+    raise DepositMismatchError("; ".join(errors))
 
 
 def _walk_deposited_positions(
@@ -726,7 +783,7 @@ def _walk_deposited_positions(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If a chain has no placed residue, a counted position falls outside the deposited chain
         or lists a different monomer, or two residues share a position
         (``_one_residue_per_position``).
@@ -745,7 +802,7 @@ def _walk_deposited_positions(
             continue  # ligands and waters
         placed = np.flatnonzero([positions[row] is not None for row in rows])  # ranks in rows
         if placed.size == 0:
-            raise ValueError(f"Chain {chain} has no residue placed in the deposit")
+            raise DepositMismatchError(f"Chain {chain} has no residue placed in the deposit")
         nearest = placed[
             np.clip(np.searchsorted(placed, np.arange(rows.size), "right") - 1, 0, None)
         ]
@@ -759,9 +816,11 @@ def _walk_deposited_positions(
             name = str(residue_atoms.res_name[row])
             residue = f"{name} {chain} {residue_atoms.res_id[row]}{residue_atoms.ins_code[row]}"
             if not 0 <= index < len(deposited):
-                raise ValueError(f"{residue} lies outside deposited chain {anchor.asym_id}")
+                raise DepositMismatchError(
+                    f"{residue} lies outside deposited chain {anchor.asym_id}"
+                )
             if _canonical_monomer(name) not in deposited[index].monomers:
-                raise ValueError(
+                raise DepositMismatchError(
                     f"{residue} lands on deposited {sorted(deposited[index].monomers)} at "
                     f"{anchor.asym_id} {deposited[index].seq_id}"
                 )
@@ -782,6 +841,9 @@ def _match_deposited_ligands(
     ``chain_id`` equals ``asym_id`` or ``pdb_strand_id`` (inputs may carry either). Residues
     without a match, such as a ligand missing from the deposited mmCIF, are left out.
 
+    If the input file recorded author ids (``_recorded_author_ids``), they are used in place
+    of ``chain_id`` and ``res_id``.
+
     Parameters
     ----------
     residue_atoms : AtomArray | AtomArrayStack
@@ -798,7 +860,7 @@ def _match_deposited_ligands(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If a residue matches several scheme rows.
     """
     if not nonpoly:
@@ -816,12 +878,16 @@ def _match_deposited_ligands(
     ):
         for chain in (asym, strand):
             candidates.setdefault((chain, number, code, monomer), set()).add(index)
+    chains, numbers = _recorded_author_ids(residue_atoms) or (
+        residue_atoms.chain_id,
+        residue_atoms.res_id.astype(str),
+    )
     ligands: dict[int, int] = {}
     for residue, (position, *key) in enumerate(
         zip(
             positions,
-            residue_atoms.chain_id,
-            residue_atoms.res_id.astype(str),
+            chains,
+            numbers,
             residue_atoms.ins_code,
             residue_atoms.res_name,
             strict=True,
@@ -829,7 +895,9 @@ def _match_deposited_ligands(
     ):
         matches = candidates.get(tuple(key), set()) if position is None else set()
         if len(matches) > 1:
-            raise ValueError(f"{key[3]} {key[0]} {key[1]}{key[2]} names several deposited ligands")
+            raise DepositMismatchError(
+                f"{key[3]} {key[0]} {key[1]}{key[2]} names several deposited ligands"
+            )
         if matches:
             (ligands[residue],) = matches
     return ligands
@@ -838,9 +906,9 @@ def _match_deposited_ligands(
 def _unmatched_ligand_entity_ids(deposit: Deposit, residue_names: list[str]) -> dict[str, str]:
     """Choose the entity id of each ligand or water that matches no deposited residue.
 
-    An entity is one chemically distinct molecule, so another copy of a deposited component
-    (a second glycerol) takes that component's deposited entity. A component the deposit lacks
-    gets a new entity, numbered after the highest deposited one.
+    An entity is one chemically distinct molecule. So another copy of a deposited component
+    (a second glycerol) reuses the deposited entity of that component. A component that is
+    not in the deposit gets a new entity, numbered after the highest deposited one.
 
     Parameters
     ----------
@@ -875,14 +943,26 @@ def place_in_deposit(
     input_indices: np.ndarray,
     deposit: Deposit,
 ) -> AtomArray:
-    """Label a model with the deposited ids of its residues, using the input it was matched to.
+    """Give a model's residues the chain, residue and entity IDs they have in the deposited mmCIF.
 
-    Models renumber residues and build ones the input lacks, so their own numbering cannot be
-    looked up in the deposited mmCIF. Instead, the input residues are placed in the deposited
-    mmCIF (``_resolve_deposit_positions``), each model residue with a matched atom takes the
-    position of its input residue, and residues the model built are placed by counting from
-    their neighbors along the deposited chain (``_walk_deposited_positions``). A model residue
-    matched to an input ligand stays a ligand, whatever the model wrote as its ``hetero`` flag.
+    The deposited mmCIF is the PDB entry file as it was submitted, with its own IDs. A structure
+    prediction model often numbers its residues differently from that file, and it can build
+    residues the input file does not have. So the model's own numbers cannot be used directly.
+
+    To address this, we:
+
+    1. Find each residue of the input file in the deposited mmCIF.
+    2. Give each model residue that shares atoms with an input residue
+       the IDs of that input residue.
+    3. Give each residue the model built the IDs that follow its neighbors
+       along the deposited chain.
+
+    A model residue that matches an input ligand stays a ligand, even if the model marks it
+    differently (its ``hetero`` flag).
+
+    A model residue is also treated as a ligand if it shares no atom with the input and its
+    name is not in the deposited sequence, e.g. a ligand that was filtered out of the input.
+    It keeps its own chain and number (``annotate_deposit_ids``).
 
     Parameters
     ----------
@@ -902,10 +982,10 @@ def place_in_deposit(
 
     Raises
     ------
-    ValueError
-        If the input or a model residue cannot be placed, e.g. a free amino acid that shares
-        no atom with the input: its name is in the deposited sequence, so it is counted as a
-        built polymer residue.
+    DepositMismatchError
+        If the input or a model residue cannot be placed. One example is a free amino acid
+        that shares no atom with the input. Its name is in the deposited sequence, so it is
+        treated as a polymer residue that the model built.
 
     Notes
     -----
@@ -953,9 +1033,9 @@ def annotate_deposit_ids(
       (``_match_deposited_ligands``) takes the ids of that row the same way, and the row index
       as the ``deposit_nonpoly_row`` annotation.
     - Any other ligand or water keeps its author ids and gets a label chain the deposit does
-      not use, one per ligand residue and one for the waters of each author chain. Its entity
-      is the deposited entity of its component, or a new one when the deposit lacks the
-      component (``_unmatched_ligand_entity_ids``).
+      not use, one per ligand residue and one for the waters of each author chain. It reuses
+      the deposited entity of its component. If the component is not in the deposit, it gets
+      a new entity (``_unmatched_ligand_entity_ids``).
 
     Residues outside the polymer have no sequence position (``.``).
 
@@ -976,7 +1056,7 @@ def annotate_deposit_ids(
 
     Raises
     ------
-    ValueError
+    DepositMismatchError
         If ``positions`` is omitted and the residues cannot be placed, or a residue matches
         several deposited ligands.
     """
@@ -1061,7 +1141,7 @@ def _carried_categories(
     Rows of ``entity``, ``entity_poly`` and ``entity_poly_seq`` are kept for the polymer
     entities in ``polymer_labels``, and rows of ``struct_asym`` and ``pdbx_poly_seq_scheme``
     for their chains. Ligands in ``ligand_rows`` keep their rows of ``pdbx_nonpoly_scheme``
-    and ``struct_asym``, and ``ligand_entity_ids`` their rows of ``entity``. In
+    and ``struct_asym``. Rows of ``entity`` are kept for ``ligand_entity_ids``. In
     ``pdbx_poly_seq_scheme``, ``auth_seq_num`` and ``auth_mon_id`` are ``?`` at positions the
     output does not model.
 
@@ -1076,7 +1156,8 @@ def _carried_categories(
     ligand_rows : list[int]
         Sorted rows of ``pdbx_nonpoly_scheme`` matched to ligands and waters in the output.
     ligand_entity_ids : set[str]
-        Entity ids of the ligands and waters in the output; ids the deposit lacks are ignored.
+        Entity ids of the ligands and waters in the output. Ids that are not in the deposit
+        are ignored.
 
     Returns
     -------
@@ -1171,11 +1252,11 @@ def _add_modeled_monomers(
 def _add_new_ligand_rows(
     categories: dict[str, dict[str, list[str]]], atom_array: AtomArray | AtomArrayStack
 ) -> None:
-    """Add ``struct_asym`` and ``entity`` rows for ligands and waters the deposit doesn't have.
+    """Add ``entity`` and ``struct_asym`` rows for ligands and waters the deposit doesn't have.
 
-    These residues carry the label chain and entity ids ``annotate_deposit_ids`` gave them.
-    Each gets a ``struct_asym`` row; an ``entity`` row is added only for an entity the deposit
-    lacks. Columns other than ``id``, ``type`` and ``entity_id`` are unknown (``?``).
+    These residues carry the entity and label chain ids ``annotate_deposit_ids`` gave them.
+    Each one gets a ``struct_asym`` row. An ``entity`` row is added only if the entity is not
+    in the deposit. Columns other than ``id``, ``type`` and ``entity_id`` are unknown (``?``).
 
     Parameters
     ----------
@@ -1286,18 +1367,25 @@ def _relabeled_struct_conn_partners(
 
     Raises
     ------
-    KeyError
+    DepositMismatchError
         If a bond partner is not a residue in ``relabel``.
     """
     partner_labels: dict[str, np.ndarray] = {}
     for partner in (1, 2):
-        partners = zip(
-            struct_conn[f"ptnr{partner}_label_asym_id"].as_array(str),
-            struct_conn[f"ptnr{partner}_label_seq_id"].as_array(str),
-            _blank_to_empty(struct_conn[f"pdbx_ptnr{partner}_PDB_ins_code"].as_array(str)),
-            struct_conn[f"ptnr{partner}_label_comp_id"].as_array(str),
-            strict=True,
+        partners = list(
+            zip(
+                struct_conn[f"ptnr{partner}_label_asym_id"].as_array(str),
+                struct_conn[f"ptnr{partner}_label_seq_id"].as_array(str),
+                _blank_to_empty(struct_conn[f"pdbx_ptnr{partner}_PDB_ins_code"].as_array(str)),
+                struct_conn[f"ptnr{partner}_label_comp_id"].as_array(str),
+                strict=True,
+            )
         )
+        unwritten = sorted({key for key in partners if key not in relabel})
+        if unwritten:
+            raise DepositMismatchError(
+                f"struct_conn bonds name residues that are not written, e.g. {unwritten[:3]}"
+            )
         asym_ids, seq_ids = zip(*(relabel[key] for key in partners), strict=True)
         partner_labels[f"ptnr{partner}_label_asym_id"] = np.array(asym_ids)
         partner_labels[f"ptnr{partner}_label_seq_id"] = np.array(seq_ids)
@@ -1342,10 +1430,10 @@ def set_deposited_structure(
     Raises
     ------
     ValueError
-        If ``atom_array`` lacks the annotations ``annotate_deposit_ids`` sets, or has no
-        deposited polymer residue.
-    KeyError
-        If a ``struct_conn`` bond partner is not a written residue.
+        If ``atom_array`` lacks the annotations ``annotate_deposit_ids`` sets.
+    DepositMismatchError
+        If ``atom_array`` has no deposited polymer residue, or a ``struct_conn`` bond partner
+        is not a written residue.
     """
     missing = {*DEPOSIT_LABEL_ANNOTATIONS, _DEPOSIT_NONPOLY_ROW} - set(
         atom_array.get_annotation_categories()
@@ -1367,7 +1455,7 @@ def set_deposited_structure(
     ]
     polymer_labels = {label for label in labels if label is not None}
     if not polymer_labels:
-        raise ValueError("Output has no deposited polymer residues")
+        raise DepositMismatchError("Output has no deposited polymer residues")
 
     ligand_rows = sorted(set(atom_array.get_annotation(_DEPOSIT_NONPOLY_ROW).tolist()) - {-1})
 
