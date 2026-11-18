@@ -11,12 +11,13 @@ minimized, so moving away from the target must not lower the value (see
 `LossFunctionProtocol`). A term written as a score to maximize fails here.
 
 Only *loss-agnostic* checks live here:
-- Absolute loss thresholds ARE shared, but the value is per-loss (see `_LOSS_THRESHOLDS`):
-  RealSpace's loss is MSE on normalized density (sigma units), so a wrong/random model
-  scores ~O(1) while the true model scores ~0. Correlation is still checked relatively
-  (true < perturbed < random, monotonic) on top of the absolute bar.
-- The batch=1 occupancy-gradient check IS shared (every loss consumes the single
-  conformer's occupancy); see `test_gradients_wrt_occupancies` below. Tests that change
+- Absolute loss thresholds ARE shared, but the value is per-loss (see
+  `LossBundle.recovery_threshold`): RealSpace's loss is MSE on normalized density (sigma
+  units), so a wrong/random model scores ~O(1) while the true model scores ~0. Correlation
+  is still checked relatively (true < perturbed < random, monotonic) on top of the
+  absolute bar.
+- The occupancy-gradient check IS shared (every loss consumes each conformer's
+  occupancy); see `test_gradients_wrt_occupancies` below. Tests that change
   atom count / topology (single-atom) or rely on the density loss's `prepare()` (vmap) /
   `structure_to_loss_input` stay in the loss-specific files, since not every loss
   is independent of topology information or implements those methods.
@@ -25,6 +26,12 @@ Each loss runs against its own self-consistent data bundle (see `loss_case`): th
 real_space case uses the recentered carved 1vme cif + `.ccp4` map; diffuse_bragg scores
 Bragg alone here, since its diffuse term is an ensemble property that is identically
 zero for the single conformer the contract scores.
+
+Some loss terms are zero for a single conformer: the diffuse term needs distinct
+conformations. To test them, a bundle's coordinate fixture may return several
+conformations, and its loss fixture uses a target generated from those conformations.
+diffuse_bragg registers its two-configuration 1vme ensemble once per Bragg weight. Every
+test runs on every bundle.
 """
 
 from dataclasses import dataclass
@@ -37,63 +44,93 @@ from tests.losses.loss_input_helpers import build_loss_input_tensors_without_coo
 
 
 # real_space and structure_factor exercise CUDA-targeted code on the `device` fixture
-# (try_gpu), so those params are gpu-marked; diffuse_bragg runs on CPU in ~15 s for the
-# whole module and is left unmarked so `tests` covers it. Deliberately NOT `slow`: measured
-# warm per-test time is ~1s at most (the SFC gradient-descent loop; the rest are sub-0.5s).
+# (try_gpu), so those params are gpu-marked; diffuse_bragg runs on CPU and is
+# left unmarked so `tests` covers it. Deliberately NOT `slow`: measured warm per-test time
+# on the GPU losses is sub-0.5s.
 # The fixed cost is a one-time import, the session-scoped synthetic target generation, and
 # session-scoped loss construction, paid once per pytest invocation and not skippable by
 # `slow`-marking these tests.
 
 
 @dataclass(frozen=True)
+class LossBundle:
+    """Fixtures and recovery tolerance for one loss contract case."""
+
+    coordinates_fixture: str  # returns ([N, 3] or [n_conformations, N, 3] coords, atom array)
+    loss_fixture: str  # loss prepared on a target generated from those coordinates
+    recovery_threshold: float  # absolute loss bar the true coordinates must score below
+
+
+@dataclass(frozen=True)
 class LossCase:
-    """A loss function bundled with a standard set of per-atom inputs for one structure."""
+    """A loss function bundled with the conformations its target was generated from."""
 
     name: str
     loss_function: LossFunctionProtocol
-    coords: torch.Tensor  # [N, 3]
+    coords: torch.Tensor  # [n_conformations, N, 3]; one conformation for a single structure
     elements: torch.Tensor  # [N]
     b_factors: torch.Tensor  # [N]
-    occupancies: torch.Tensor  # [N]
+    occupancies: torch.Tensor  # [N], per-atom occupancy of the whole ensemble
+    recovery_threshold: float
 
     def batch(self, n: int = 1, coords: torch.Tensor | None = None) -> dict:
-        """Build a [B, ...] kwargs dict by expanding the stored inputs over a batch."""
-        c = self.coords if coords is None else coords
+        """Build loss kwargs for ``coords`` repeated ``n`` times along the batch axis.
+
+        ``coords`` is ``[n_conformations, N, 3]`` and defaults to the stored conformations.
+        The ``B = n * n_conformations`` rows split the stored occupancy equally, as the
+        guidance loop does.
+        """
+        coordinates = (self.coords if coords is None else coords).repeat(n, 1, 1)  # [B, N, 3]
+        batch_size = coordinates.shape[0]
         return dict(
-            coordinates=c.unsqueeze(0).expand(n, -1, -1),
-            elements=self.elements.unsqueeze(0).expand(n, -1),
-            b_factors=self.b_factors.unsqueeze(0).expand(n, -1),
-            occupancies=self.occupancies.unsqueeze(0).expand(n, -1),
+            coordinates=coordinates,
+            elements=self.elements.expand(batch_size, -1),
+            b_factors=self.b_factors.expand(batch_size, -1),
+            occupancies=(self.occupancies / batch_size).expand(batch_size, -1),
         )
 
 
-# Per-loss bundles: each param resolves its OWN coordinates/atom_array/loss so the
-# inputs are self-consistent with that loss's target. real_space uses the recentered
-# carved 1vme (matches its .ccp4 map frame); structure_factor uses the crystal-frame
-# chain-A model the synthetic MTZ was generated from (recentering corrupts SF symmetry
-# mates). New losses register here alongside a matching entry in `_LOSS_THRESHOLDS`.
-_LOSS_BUNDLES = {
-    "real_space": ("test_coordinates_1vme", "loss_function_1vme"),
-    "structure_factor": ("test_coordinates_1vme_sf", "loss_function_1vme_sf"),
-    "diffuse_bragg": ("test_coordinates_1vme_diffuse_bragg", "loss_function_1vme_diffuse_bragg"),
-}
-_GPU_BUNDLES = {"real_space", "structure_factor"}
-
-# Absolute loss bar for the TRUE structure, per loss. RealSpace's loss is MSE on
-# normalized density (sigma units): for our 1VME case the true structure scores ~0.0018,
-# a 0.5 A perturbation ~0.034, and random coordinates ~O(1). The 0.01 bar sits ~5x above
-# the true loss (robust to device/precision variance) yet ~3x below the 0.5 A-perturbed
+# Each bundle resolves its OWN coordinates/atom_array/loss so the inputs are
+# self-consistent with that loss's target. real_space uses the recentered carved 1vme
+# (matches its .ccp4 map frame); structure_factor uses the crystal-frame chain-A model the
+# synthetic MTZ was generated from (recentering corrupts SF symmetry mates).
+#
+# recovery_threshold is the absolute loss bar for the TRUE coordinates. RealSpace's loss is
+# MSE on normalized density (sigma units): for our 1VME case the true structure scores
+# ~0.0018, a 0.5 A perturbation ~0.034, and random coordinates ~O(1). The 0.01 bar sits ~5x
+# above the true loss (robust to device/precision variance) yet ~3x below the 0.5 A-perturbed
 # loss, so it comfortably passes the truth while meaningfully failing a wrong structure.
 # SFC (normalize_amplitude=True -> normalized E-values) measured on the synthetic MTZ:
 # true ~2e-14, a 0.5 A perturbation ~0.34, and random ~0.44, so the 0.1 bar sits well
 # above numerical zero and ~3x below the smallest perturbation signal. diffuse_bragg
 # (normalize=True, fit_scale=True -> 1 - cos^2 on |F|) measured on the single-configuration
-# target: true ~1e-14, a 0.5 A perturbation ~0.3, so 1e-3 sits far from both.
-_LOSS_THRESHOLDS = {
-    "real_space": 0.01,
-    "structure_factor": 0.1,
-    "diffuse_bragg": 1e-3,
+# target: true ~1e-14, a 0.5 A perturbation ~0.3, so 1e-3 sits far from both. On the
+# two-configuration target (86499 reflections) the truth scores 2e-14 pure Bragg and 6e-10
+# pure diffuse. Diffuse is looser because its anisotropic component survives subtracting a
+# large radial background, which amplifies the relative error of the intensities it came from.
+_LOSS_BUNDLES = {
+    "real_space": LossBundle("test_coordinates_1vme", "loss_function_1vme", 0.01),
+    "structure_factor": LossBundle("test_coordinates_1vme_sf", "loss_function_1vme_sf", 0.1),
+    "diffuse_bragg": LossBundle(
+        "test_coordinates_1vme_diffuse_bragg", "loss_function_1vme_diffuse_bragg", 1e-3
+    ),
+    "diffuse_bragg-ensemble-bragg": LossBundle(
+        "ensemble_coordinates_1vme_diffuse_bragg",
+        "loss_function_1vme_diffuse_bragg_ensemble_bragg",
+        1e-6,
+    ),
+    "diffuse_bragg-ensemble-diffuse": LossBundle(
+        "ensemble_coordinates_1vme_diffuse_bragg",
+        "loss_function_1vme_diffuse_bragg_ensemble_diffuse",
+        1e-6,
+    ),
+    "diffuse_bragg-ensemble-mixed": LossBundle(
+        "ensemble_coordinates_1vme_diffuse_bragg",
+        "loss_function_1vme_diffuse_bragg_ensemble_mixed",
+        1e-6,
+    ),
 }
+_GPU_BUNDLES = {"real_space", "structure_factor"}
 
 
 @pytest.fixture(
@@ -102,14 +139,24 @@ _LOSS_THRESHOLDS = {
         for name in _LOSS_BUNDLES
     ]
 )
-def loss_case(request, device: torch.device) -> LossCase:
-    """Resolve one loss's self-consistent (loss, coords, per-atom inputs) bundle."""
-    coords_fixture, loss_fixture = _LOSS_BUNDLES[request.param]
-    coords, atom_array = request.getfixturevalue(coords_fixture)
-    elements, b_factors, occupancies = build_loss_input_tensors_without_coords(atom_array, device)
-
-    loss_function = request.getfixturevalue(loss_fixture)
-    return LossCase(request.param, loss_function, coords, elements, b_factors, occupancies)
+def loss_case(request) -> LossCase:
+    """Resolve one bundle's (loss, conformations, per-atom inputs), on the coords' device."""
+    bundle = _LOSS_BUNDLES[request.param]
+    coords, atom_array = request.getfixturevalue(bundle.coordinates_fixture)
+    coords = coords.reshape(-1, *coords.shape[-2:])  # [n_conformations, N, 3]
+    elements, b_factors, occupancies = build_loss_input_tensors_without_coords(
+        atom_array, coords.device
+    )
+    loss_function = request.getfixturevalue(bundle.loss_fixture)
+    return LossCase(
+        request.param,
+        loss_function,
+        coords,
+        elements,
+        b_factors,
+        occupancies,
+        bundle.recovery_threshold,
+    )
 
 
 class TestLossFunctionInterface:
@@ -146,7 +193,7 @@ class TestLossCorrelation:
     def test_perfect_structure_has_low_loss(self, loss_case):
         """The true structure clears the per-loss absolute bar (normalized scales)."""
         loss = loss_case.loss_function(**loss_case.batch(1)).item()
-        assert loss < _LOSS_THRESHOLDS[loss_case.name]
+        assert loss < loss_case.recovery_threshold
 
     def test_perturbed_structure_has_higher_loss(self, loss_case):
         """Perturbed coordinates give higher loss than the true structure."""
@@ -195,67 +242,58 @@ class TestLossGradientFlow:
     """Gradients must flow w.r.t. coordinates for guided sampling / optimization."""
 
     def test_gradients_wrt_coordinates(self, loss_case):
-        """Gradients flow through coordinates and are finite, non-zero, and bounded."""
-        coords_opt = loss_case.coords.clone().unsqueeze(0).requires_grad_(True)
-        loss = loss_case.loss_function(
-            coordinates=coords_opt,
-            elements=loss_case.elements.unsqueeze(0),
-            b_factors=loss_case.b_factors.unsqueeze(0),
-            occupancies=loss_case.occupancies.unsqueeze(0),
-        )
-        loss.backward()
+        """Every conformation receives a finite, non-zero, bounded gradient.
+
+        Checked per conformation because a collapsed ensemble axis (only the first
+        member receiving a gradient) still produces a plausible scalar loss.
+        """
+        torch.manual_seed(42)
+        displaced = loss_case.coords + 0.1 * torch.randn_like(loss_case.coords)
+        coords_opt = displaced.requires_grad_(True)
+        loss_case.loss_function(**loss_case.batch(coords=coords_opt)).backward()
 
         assert coords_opt.grad is not None
         assert torch.all(torch.isfinite(coords_opt.grad))
-        assert torch.any(coords_opt.grad != 0)
-        # Magnitude sanity: non-zero but not exploding (NaN/inf already ruled out above).
-        assert 0 < coords_opt.grad.norm().item() < 1e6
+        for i in range(coords_opt.shape[0]):
+            assert coords_opt.grad[i].abs().max() > 0, f"conformation {i} received no gradient"
+        assert coords_opt.grad.norm().item() < 1e6
 
     def test_gradients_wrt_occupancies(self, loss_case):
-        """Occupancy must be differentiable (batch=1).
+        """Occupancy must be differentiable.
 
-        At batch=1 every loss consumes the single conformer's occupancy. Per-conformer
-        (batch>1) occupancy is NOT part of the shared contract — a loss may lack a batch
-        occupancy axis — so that asymmetry lives in the loss-specific tests. Mirrors
-        test_gradients_wrt_coordinates: finiteness only, no nonzero assertion (the gradient
-        can vanish near the synthetic-data minimum).
+        Finiteness only, no nonzero assertion: the gradient can vanish near the
+        synthetic-data minimum.
         """
-        occupancies_opt = loss_case.occupancies.clone().unsqueeze(0).requires_grad_(True)
-        loss = loss_case.loss_function(
-            coordinates=loss_case.coords.unsqueeze(0),
-            elements=loss_case.elements.unsqueeze(0),
-            b_factors=loss_case.b_factors.unsqueeze(0),
-            occupancies=occupancies_opt,
-        )
+        inputs = loss_case.batch()
+        occupancies_opt = inputs["occupancies"].clone().requires_grad_(True)
+        loss = loss_case.loss_function(**{**inputs, "occupancies": occupancies_opt})
         loss.backward()
 
         assert occupancies_opt.grad is not None
         assert torch.all(torch.isfinite(occupancies_opt.grad))
 
-    def test_gradient_descent_improves_loss(self, loss_case):
-        """Gradient descent on coordinates reduces the loss."""
+    def test_gradient_points_downhill(self, loss_case):
+        """A small step along -grad lowers the loss.
+
+        A gradient whose sign disagrees with the loss would drive guidance away from the
+        data while every magnitude check passed.
+        """
         torch.manual_seed(42)
-        perturbation = torch.randn_like(loss_case.coords) * 0.5
-        coords_opt = (loss_case.coords + perturbation).unsqueeze(0).requires_grad_(True)
-        optimizer = torch.optim.Adam([coords_opt], lr=0.01)
+        displaced = loss_case.coords + 0.1 * torch.randn_like(loss_case.coords)
+        coords_opt = displaced.clone().requires_grad_(True)
+        loss = loss_case.loss_function(**loss_case.batch(coords=coords_opt))
+        loss.backward()
+        assert coords_opt.grad is not None
 
-        def loss_fn():
-            return loss_case.loss_function(
-                coordinates=coords_opt,
-                elements=loss_case.elements.unsqueeze(0),
-                b_factors=loss_case.b_factors.unsqueeze(0),
-                occupancies=loss_case.occupancies.unsqueeze(0),
-            )
+        # No coordinate moves more than 1e-3 A, keeping the step in the linear regime.
+        step = 1e-3 / coords_opt.grad.abs().max().item()
+        lowered = loss_case.loss_function(
+            **loss_case.batch(coords=displaced - step * coords_opt.grad)
+        )
 
-        loss_initial = loss_fn().item()
-        for _ in range(10):
-            optimizer.zero_grad()
-            loss = loss_fn()
-            loss.backward()
-            optimizer.step()
-        loss_final = loss_fn().item()
-
-        assert loss_final < loss_initial
+        assert lowered.item() < loss.item(), (
+            f"stepping along -grad raised the loss: {loss.item():.6e} -> {lowered.item():.6e}"
+        )
 
 
 # Batch sizes span a single conformer up to a 20-member ensemble. Even batch=20 is
@@ -281,21 +319,20 @@ class TestLossBatchHandling:
     def test_identical_conformers_at_split_occupancy_match_one_conformer(
         self, loss_case, batch_size
     ):
-        """``B`` copies of a conformer at occupancy/B score like that conformer alone.
+        """``B`` copies of the conformations at occupancy/B score like one copy alone.
 
         Fails if the batch is averaged instead of summed, or only one conformer is scored.
         """
+        if loss_case.coords.shape[0] > 1 and batch_size > 3:
+            pytest.skip("more repeats of a multi-conformation case only add runtime")
         torch.manual_seed(42)
-        coords = loss_case.coords + torch.randn_like(loss_case.coords) * 0.5  # [N, 3]
+        coords = loss_case.coords + torch.randn_like(loss_case.coords) * 0.5
 
         loss_single = loss_case.loss_function(**loss_case.batch(1, coords=coords))
-
-        ensemble = loss_case.batch(batch_size, coords=coords)
-        ensemble["occupancies"] = ensemble["occupancies"] / batch_size
-        loss_ensemble = loss_case.loss_function(**ensemble)
+        loss_ensemble = loss_case.loss_function(**loss_case.batch(batch_size, coords=coords))
 
         assert loss_ensemble.shape == torch.Size([])
-        assert loss_single.item() > _LOSS_THRESHOLDS[loss_case.name]
+        assert loss_single.item() > loss_case.recovery_threshold
         torch.testing.assert_close(loss_ensemble, loss_single, rtol=1e-4, atol=0.0)
 
     def test_moving_only_the_last_conformer_changes_the_loss(self, loss_case, batch_size):
@@ -304,18 +341,15 @@ class TestLossBatchHandling:
         Fails if any conformer is dropped from the sum (e.g. only ``[0]`` scored), since
         the last conformer would then never be seen.
         """
+        if loss_case.coords.shape[0] > 1 and batch_size > 3:
+            pytest.skip("more repeats of a multi-conformation case only add runtime")
         torch.manual_seed(42)
-        displaced = loss_case.coords + torch.randn_like(loss_case.coords) * 1.0  # [N, 3]
-
-        true_ensemble = loss_case.coords.unsqueeze(0).repeat(batch_size, 1, 1)  # [B, N, 3]
+        true_ensemble = loss_case.coords.repeat(batch_size, 1, 1)  # [B, N, 3]
         moved_ensemble = true_ensemble.clone()
-        moved_ensemble[-1] = displaced
+        moved_ensemble[-1] += torch.randn_like(moved_ensemble[-1]) * 1.0
 
         def score(ensemble_coords: torch.Tensor) -> torch.Tensor:
-            inputs = loss_case.batch(batch_size)
-            inputs["coordinates"] = ensemble_coords
-            inputs["occupancies"] = inputs["occupancies"] / batch_size
-            return loss_case.loss_function(**inputs)
+            return loss_case.loss_function(**loss_case.batch(coords=ensemble_coords))
 
         assert score(moved_ensemble).item() > score(true_ensemble).item()
 
