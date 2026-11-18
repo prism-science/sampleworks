@@ -16,6 +16,7 @@ from typing import Any, Self, TypeVar
 
 import numpy as np
 from atomworks.io.transforms.categories import category_to_dict
+from atomworks.io.utils.chain import create_chain_id_generator
 from biotite.structure import (
     AtomArray,
     AtomArrayStack,
@@ -54,6 +55,7 @@ _INAPPLICABLE = "."
 _HETERO = "hetero"
 _HETERO_YES = "y"
 _HETERO_NO = "n"
+_WATER = "HOH"
 
 # Atom pairs that link consecutive polymer residues: peptide C-N and nucleic acid O3'-P.
 _BACKBONE_LINKS = (("C", "N"), ("O3'", "P"))
@@ -833,8 +835,8 @@ def _match_deposited_ligands(
     return ligands
 
 
-def _new_entity_ids(reference_block: CIFBlock, residue_names: list[str]) -> dict[str, str]:
-    """Assign one new entity id per residue name, numbered after the highest deposited one.
+def _unmatched_ligand_entity_ids(deposit: Deposit, residue_names: list[str]) -> dict[str, str]:
+    """Choose the entity id of each ligand or water that matches no deposited residue.
 
     An entity is one chemically distinct molecule, so another copy of a deposited component
     (a second glycerol) takes that component's deposited entity. A component the deposit lacks
@@ -842,19 +844,28 @@ def _new_entity_ids(reference_block: CIFBlock, residue_names: list[str]) -> dict
 
     Parameters
     ----------
-    reference_block : CIFBlock
-        Block of the deposited mmCIF, with ``entity``.
+    deposit : Deposit
+        Deposited mmCIF.
     residue_names : list[str]
         Names of the ligands and waters that match no ``pdbx_nonpoly_scheme`` row.
 
     Returns
     -------
     dict[str, str]
-        Residue name -> new entity id.
+        Residue name -> entity id.
     """
-    deposited = [int(entity_id) for entity_id in reference_block[_ENTITY]["id"].as_array(str)]
-    first = max(deposited, default=0) + 1
-    return {name: str(first + i) for i, name in enumerate(sorted(set(residue_names)))}
+    deposited_entity = dict(
+        zip(deposit.nonpoly.get("mon_id", []), deposit.nonpoly.get("entity_id", []), strict=True)
+    )
+    entity_ids = [int(entity_id) for entity_id in deposit.block[_ENTITY]["id"].as_array(str)]
+    first_new = max(entity_ids, default=0) + 1
+    new_names = sorted(set(residue_names) - set(deposited_entity))
+    return {
+        **{
+            name: str(deposited_entity[name]) for name in set(residue_names) & set(deposited_entity)
+        },
+        **{name: str(first_new + i) for i, name in enumerate(new_names)},
+    }
 
 
 def place_in_deposit(
@@ -941,8 +952,10 @@ def annotate_deposit_ids(
     - A ligand or water listed in the deposited ``pdbx_nonpoly_scheme``
       (``_match_deposited_ligands``) takes the ids of that row the same way, and the row index
       as the ``deposit_nonpoly_row`` annotation.
-    - Any other residue keeps its ids and gets a new entity id per residue name
-      (``_new_entity_ids``), so it cannot claim a deposited entity.
+    - Any other ligand or water keeps its author ids and gets a label chain the deposit does
+      not use, one per ligand residue and one for the waters of each author chain. Its entity
+      is the deposited entity of its component, or a new one when the deposit lacks the
+      component (``_unmatched_ligand_entity_ids``).
 
     Residues outside the polymer have no sequence position (``.``).
 
@@ -973,14 +986,19 @@ def annotate_deposit_ids(
     residue_atoms = _residue_atoms(atom_array)
     nonpoly = deposit.nonpoly
     ligands = _match_deposited_ligands(residue_atoms, positions, nonpoly)
-    new_entity_ids = _new_entity_ids(
-        reference_block,
+    new_entity_ids = _unmatched_ligand_entity_ids(
+        deposit,
         [
             str(name)
             for residue, (position, name) in enumerate(zip(positions, residue_atoms.res_name))
             if position is None and residue not in ligands
         ],
     )
+    new_asym_ids = create_chain_id_generator(
+        reference_block[_STRUCT_ASYM]["id"].as_array(str).tolist()
+    )
+    # (author chain, residue index or -1 for all waters of the chain) -> new label chain
+    new_asym_of: dict[tuple[str, int], str] = {}
     # (author chain, number, insertion code), (label asym, seq, entity) per residue
     residue_ids: list[tuple[tuple[str, int, str], _Label]] = []
     for residue, (position, chain, number, code, name) in enumerate(
@@ -1006,10 +1024,14 @@ def annotate_deposit_ids(
             label = (str(nonpoly["asym_id"][row]), _INAPPLICABLE, str(nonpoly["entity_id"][row]))
             residue_ids.append((author, label))
         else:
+            # PDB entries give each ligand its own label chain and a chain's waters one.
+            key = (str(chain), -1 if name == _WATER else residue)
+            if key not in new_asym_of:
+                new_asym_of[key] = next(new_asym_ids)
             residue_ids.append(
                 (
                     (str(chain), int(number), str(code)),
-                    (str(chain), _INAPPLICABLE, new_entity_ids[str(name)]),
+                    (new_asym_of[key], _INAPPLICABLE, new_entity_ids[str(name)]),
                 )
             )
     annotated = atom_array.copy()
@@ -1032,6 +1054,7 @@ def _carried_categories(
     polymer_labels: set[_Label],
     nonpoly: dict[str, Any],
     ligand_rows: list[int],
+    ligand_entity_ids: set[str],
 ) -> dict[str, dict[str, list[str]]]:
     """Select the deposited rows that describe the chains, entities and ligands in an output.
 
@@ -1063,7 +1086,6 @@ def _carried_categories(
     asym_ids = {asym_id for asym_id, _, _ in polymer_labels}
     entity_ids = {entity_id for _, _, entity_id in polymer_labels}
     ligand_asym_ids = {str(nonpoly["asym_id"][row]) for row in ligand_rows}
-    ligand_entity_ids = {str(nonpoly["entity_id"][row]) for row in ligand_rows}
     categories = {
         name: _rows_where(reference_block[name], column, ids_to_keep)
         for name, column, ids_to_keep in (
@@ -1144,6 +1166,64 @@ def _add_modeled_monomers(
         else:
             new_values = column_values[source_rows]
         entity_poly_seq[column] = list(np.insert(column_values, source_rows + 1, new_values))
+
+
+def _add_new_ligand_rows(
+    categories: dict[str, dict[str, list[str]]], atom_array: AtomArray | AtomArrayStack
+) -> None:
+    """Add ``struct_asym`` and ``entity`` rows for ligands and waters the deposit doesn't have.
+
+    These residues carry the label chain and entity ids ``annotate_deposit_ids`` gave them.
+    Each gets a ``struct_asym`` row; an ``entity`` row is added only for an entity the deposit
+    lacks. Columns other than ``id``, ``type`` and ``entity_id`` are unknown (``?``).
+
+    Parameters
+    ----------
+    categories : dict[str, dict[str, list[str]]]
+        Categories to write (``_carried_categories``). Side effect: rows are appended to its
+        ``entity`` and ``struct_asym``.
+    atom_array : AtomArray | AtomArrayStack
+        Structure annotated by ``annotate_deposit_ids``.
+    """
+    residue_atoms = _residue_atoms(atom_array)
+    new = (residue_atoms.get_annotation(_DEPOSIT_NONPOLY_ROW) == -1) & (
+        residue_atoms.get_annotation("deposit_label_seq_id") == _INAPPLICABLE
+    )
+    entity_type: dict[str, str] = {}  # entity id -> type
+    entity_of_asym: dict[str, str] = {}  # label chain -> entity id
+    for asym_id, entity_id, name in zip(
+        residue_atoms.get_annotation("deposit_label_asym_id")[new],
+        residue_atoms.get_annotation("deposit_label_entity_id")[new],
+        residue_atoms.res_name[new],
+        strict=True,
+    ):
+        entity_type[str(entity_id)] = "water" if name == _WATER else "non-polymer"
+        entity_of_asym[str(asym_id)] = str(entity_id)
+    new_entities = [entity for entity in entity_type if entity not in categories[_ENTITY]["id"]]
+    _append_rows(
+        categories[_ENTITY],
+        {"id": new_entities, "type": [entity_type[entity] for entity in new_entities]},
+    )
+    _append_rows(
+        categories[_STRUCT_ASYM],
+        {"id": list(entity_of_asym), "entity_id": list(entity_of_asym.values())},
+    )
+
+
+def _append_rows(columns: dict[str, list[str]], rows: dict[str, list[str]]) -> None:
+    """Append rows to a category, writing ``?`` in the columns that aren't in ``rows``.
+
+    Parameters
+    ----------
+    columns : dict[str, list[str]]
+        Category columns. Side effect: extended in place, with any new column added.
+    rows : dict[str, list[str]]
+        Columns of the rows to append, all of one length.
+    """
+    n_existing = len(next(iter(columns.values()), []))
+    n_new = len(next(iter(rows.values()), []))
+    for name in [*columns, *(name for name in rows if name not in columns)]:
+        columns[name] = [*columns.get(name, ["?"] * n_existing), *rows.get(name, ["?"] * n_new)]
 
 
 def _carried_chem_comp(chem_comp: CIFCategory, components: set[str]) -> dict[str, list[str]]:
@@ -1237,7 +1317,8 @@ def set_deposited_structure(
     - ``label_asym_id``, ``label_seq_id`` and ``label_entity_id`` in ``atom_site`` are set to
       the deposited ids, and ``struct_conn`` bond partners are updated to match;
     - the deposited rows for the chains, entities and ligands present are copied
-      (``_carried_categories``);
+      (``_carried_categories``), and ligands the deposit lacks get new ``entity`` and
+      ``struct_asym`` rows (``_add_new_ligand_rows``);
     - a modeled monomer that differs from the deposited one at its position (MET for MSE) is
       added to ``entity_poly_seq`` (``_add_modeled_monomers``);
     - when the deposited mmCIF has ``chem_comp``, a row is copied for every component in the
@@ -1291,7 +1372,13 @@ def set_deposited_structure(
     ligand_rows = sorted(set(atom_array.get_annotation(_DEPOSIT_NONPOLY_ROW).tolist()) - {-1})
 
     # Copy the deposited rows for the chains and ligands present, plus monomers the model adds.
-    categories = _carried_categories(reference_block, polymer_labels, deposit.nonpoly, ligand_rows)
+    ligand_entity_ids = {
+        entity for seq, entity in zip(seq_ids, entity_ids, strict=True) if seq == _INAPPLICABLE
+    }
+    categories = _carried_categories(
+        reference_block, polymer_labels, deposit.nonpoly, ligand_rows, ligand_entity_ids
+    )
+    _add_new_ligand_rows(categories, atom_array)
     _add_modeled_monomers(categories[_ENTITY_POLY_SEQ], atom_site, labels)
     if _CHEM_COMP in reference_block:
         components = set(atom_site["label_comp_id"].as_array(str))
