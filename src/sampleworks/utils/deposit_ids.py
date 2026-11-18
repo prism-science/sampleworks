@@ -30,6 +30,7 @@ from biotite.structure.io.pdbx.cif import CIFBlock, CIFCategory, CIFFile
 from loguru import logger
 
 from sampleworks.utils.atom_array_utils import closest_canonical_amino_acid
+from sampleworks.utils.atom_reconciler import chain_residues
 from sampleworks.utils.cif_utils import add_category_to_cif
 from sampleworks.utils.sequence import align_to_sequence
 
@@ -440,23 +441,87 @@ def _positions_by_lookup(
         raise ValueError(f"Residue names disagree with the deposit, e.g. {sorted(renamed)[:3]}")
     positions = [lookup[key] if is_polymer else None for key, is_polymer in zip(keys, polymer)]
     if not any(positions):
-        raise ValueError("Output has no polymer residues")
+        raise ValueError("Structure has no polymer residues")
     return positions
+
+
+def _fit_deposited_chain(
+    chain: str,
+    observed: list[frozenset[str]],
+    chain_positions: dict[str, tuple[_PolySeqSchemePosition, ...]],
+) -> tuple[str, np.ndarray]:
+    """Find the one deposited chain that a chain is named after and whose sequence it fits.
+
+    Parameters
+    ----------
+    chain : str
+        Name of the chain in the structure.
+    observed : list[frozenset[str]]
+        Canonical monomer names of each of its residues, in order.
+    chain_positions : dict[str, tuple[_PolySeqSchemePosition, ...]]
+        Deposited positions of each chain (``Deposit.chain_positions``).
+
+    Returns
+    -------
+    tuple[str, np.ndarray]
+        ``asym_id`` of the deposited chain, and the index in that chain of each residue, shape
+        ``(n_residues,)``.
+
+    Raises
+    ------
+    ValueError
+        If the chain fits no deposited chain of its name, fits several, or fits one in several
+        equally good ways.
+    """
+    fits: dict[str, np.ndarray] = {}  # asym_id -> index in its chain of each residue
+    ambiguous: dict[str, str] = {}  # asym_id -> deposited position we're unsure about
+    for asym_id, deposited in chain_positions.items():
+        # A chain name can be the label id of one deposited chain and the author id of
+        # another, so both are tried.
+        if chain not in (asym_id, deposited[0].pdb_strand_id):
+            continue
+        # Residue numbers may not follow the deposited numbering; align by name only.
+        indices, ambiguous_at = align_to_sequence(
+            observed, [position.monomers for position in deposited], None, None
+        )
+        if np.any(indices < 0):  # -1: no embedding in this chain
+            continue
+        if ambiguous_at is None:
+            fits[asym_id] = indices
+        else:
+            ambiguous[asym_id] = deposited[ambiguous_at].seq_id
+    # A chain fit ambiguously still contains the sequence, so it competes with a unique fit.
+    candidates = sorted({*fits, *ambiguous})
+    if not candidates:
+        raise ValueError(
+            f"Structure chain {chain} fits no deposited chain with that label or author name"
+        )
+    if len(candidates) > 1:
+        raise ValueError(f"Structure chain {chain} fits several deposited chains: {candidates}")
+    (asym_id,) = candidates
+    if asym_id in ambiguous:
+        raise ValueError(
+            f"Structure chain {chain} fits the deposited sequence in several equally good ways "
+            f"(chain {asym_id} around position {ambiguous[asym_id]}): a gap inside a run of "
+            "repeated residues cannot be placed from the sequence alone"
+        )
+    return asym_id, fits[asym_id]
 
 
 def _positions_by_alignment(
     residue_atoms: AtomArray | AtomArrayStack,
     polymer: np.ndarray,
-    scheme: tuple[_PolySeqSchemePosition, ...],
+    chain_positions: dict[str, tuple[_PolySeqSchemePosition, ...]],
 ) -> list[_PolySeqSchemePosition | None]:
-    """Place residues by aligning the sequence of each output chain to a deposited chain.
+    """Place residues by aligning the sequence of each chain to a deposited chain.
 
     Used when residues follow neither the deposited author numbering nor the label numbering,
-    e.g. a model that numbers from 1. Each output chain is aligned to the deposited chains whose
+    e.g. a model that numbers from 1. Each chain is aligned to the deposited chains whose
     ``asym_id`` or ``pdb_strand_id`` in ``pdbx_poly_seq_scheme`` equals its name, and must fit
-    exactly one. Either id can appear, depending on whether the input was read by label or
-    author ids. Names are compared after canonicalizing (``MSE -> MET``), and any monomer of a
-    microheterogeneity site (several monomers at one position) matches.
+    exactly one (``_fit_deposited_chain``). Either id can appear, depending on whether the
+    input was read by label or author ids. Names are compared after canonicalizing
+    (``MSE -> MET``), and any monomer of a microheterogeneity site (several monomers at one
+    position) matches.
 
     Chains are aligned one at a time, not pooled per entity: a model numbers each chain from 1,
     so two copies of one entity observed over different ranges share numbers but not residues.
@@ -467,8 +532,8 @@ def _positions_by_alignment(
         One atom per residue to place (``_residue_atoms``).
     polymer : np.ndarray
         Whether each residue is polymer (``_polymer_residues``), shape ``(n_residues,)``.
-    scheme : tuple[_PolySeqSchemePosition, ...]
-        Deposited positions (``Deposit.scheme``).
+    chain_positions : dict[str, tuple[_PolySeqSchemePosition, ...]]
+        Deposited positions of each chain (``Deposit.chain_positions``).
 
     Returns
     -------
@@ -478,81 +543,41 @@ def _positions_by_alignment(
     Raises
     ------
     ValueError
-        If no chain has polymer residues, a chain gives two names to one residue number, a
-        chain fits a deposited chain in several equally good ways, fits no deposited chain of
-        its name or several, or two output chains fit the same deposited chain.
+        If no chain has polymer residues, a chain does not fit exactly one deposited chain in
+        one way (``_fit_deposited_chain``), a residue number carries a name its deposited
+        position does not list, or two chains fit the same deposited chain.
     """
-    chain_positions: dict[str, list[_PolySeqSchemePosition]] = {}  # asym_id -> scheme order
-    for position in scheme:
-        chain_positions.setdefault(position.asym_id, []).append(position)
     positions: list[_PolySeqSchemePosition | None] = [None] * residue_atoms.array_length()
-    output_chain_by_asym_id: dict[str, str] = {}
+    chain_of_asym_id: dict[str, str] = {}  # deposited asym_id -> chain of the structure
     for chain in dict.fromkeys(residue_atoms.chain_id):
         rows = np.flatnonzero((residue_atoms.chain_id == chain) & polymer)
         if rows.size == 0:
             continue  # ligands and waters
-        names: dict[tuple[int, str], str] = {}  # (number, insertion code) -> name
-        for row in rows:
-            key = (int(residue_atoms.res_id[row]), str(residue_atoms.ins_code[row]))
-            if key in names and names[key] != residue_atoms.res_name[row]:
-                raise ValueError(f"Output chain {chain} has conflicting names for residue {key}")
-            names[key] = str(residue_atoms.res_name[row])
-        # Sort by number only: insertion codes keep input order, which need not be alphabetical
-        # (thrombin runs 1H, 1G, ..., 1).
-        sequence_keys = sorted(names, key=lambda key: key[0])
-        observed = [_canonical_monomer(names[key]) for key in sequence_keys]
-        fits: dict[str, np.ndarray] = {}  # asym_id -> index in its chain of each residue
-        ambiguous: list[str] = []
-        for asym_id, deposited in chain_positions.items():
-            # A chain name can be the label id of one deposited chain and the author id of
-            # another, so both are tried.
-            if chain not in (asym_id, deposited[0].pdb_strand_id):
-                continue
-            # Output residue numbers may not follow the deposited numbering; align by name only.
-            indices, ambiguous_at = align_to_sequence(
-                observed, [position.monomers for position in deposited], None, None
-            )
-            if np.any(indices < 0):  # -1: no embedding in this chain
-                continue
-            if ambiguous_at is None:
-                fits[asym_id] = indices
-            else:
-                ambiguous.append(
-                    f"chain {asym_id} around position {deposited[ambiguous_at].seq_id}"
-                )
-        if not fits and ambiguous:
+        residues = chain_residues(residue_atoms[..., rows])
+        asym_id, indices = _fit_deposited_chain(str(chain), residues.names, chain_positions)
+        if asym_id in chain_of_asym_id:
             raise ValueError(
-                f"Output chain {chain} fits the deposited sequence in several equally good ways "
-                f"({'; '.join(ambiguous)}): a gap inside a run of repeated residues cannot be "
-                "placed from the sequence alone"
-            )
-        if len(fits) != 1:
-            raise ValueError(
-                f"Output chain {chain} names deposited chains {sorted(fits)} that contain its "
-                "sequence, not exactly one"
-            )
-        ((asym_id, indices),) = fits.items()
-        if asym_id in output_chain_by_asym_id:
-            raise ValueError(
-                f"Output chains {output_chain_by_asym_id[asym_id]} and {chain} both name "
+                f"Structure chains {chain_of_asym_id[asym_id]} and {chain} both fit deposited "
                 f"chain {asym_id}"
             )
-        output_chain_by_asym_id[asym_id] = str(chain)
-        position_of = dict(
-            zip(sequence_keys, (chain_positions[asym_id][index] for index in indices), strict=True)
-        )
-        for row in rows:
-            positions[row] = position_of[
-                (int(residue_atoms.res_id[row]), str(residue_atoms.ins_code[row]))
-            ]
-    if not output_chain_by_asym_id:
-        raise ValueError("Output has no polymer chains")
+        chain_of_asym_id[asym_id] = str(chain)
+        for row, residue in zip(rows, residues.residue_of_atom, strict=True):
+            position = chain_positions[asym_id][indices[residue]]
+            # Two names under one residue number were aligned as one residue matching either.
+            if _canonical_monomer(str(residue_atoms.res_name[row])) not in position.monomers:
+                raise ValueError(
+                    f"Structure chain {chain} has conflicting names for residue "
+                    f"{residues.labels[residue]}"
+                )
+            positions[row] = position
+    if not chain_of_asym_id:
+        raise ValueError("Structure has no polymer chains")
     return positions
 
 
 def _one_residue_per_position(
     positions: list[_PolySeqSchemePosition | None], atom_array: AtomArray | AtomArrayStack
-) -> list[_PolySeqSchemePosition | None]:
+) -> None:
     """Check that no two residues were given the same deposited position and monomer.
 
     A match can give one position to two residues it cannot tell apart, such as a residue the
@@ -659,7 +684,7 @@ def _resolve_deposit_positions(
     except ValueError as error:
         errors.append(f"label lookup: {error}")
     try:
-        positions = _positions_by_alignment(residue_atoms, polymer, scheme)
+        positions = _positions_by_alignment(residue_atoms, polymer, deposit.chain_positions)
         _one_residue_per_position(positions, atom_array)
         return positions
     except ValueError as error:
