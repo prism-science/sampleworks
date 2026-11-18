@@ -114,6 +114,16 @@ pixi run -e boltz sampleworks-guidance \
 
 Output files appear in `output/boltz2_pure_guidance/`: `refined.cif` (final ensemble), `losses.txt`, `trajectory/`, `run.log`.
 
+#### Residue numbering in output files
+
+Structure predictors may renumber residues or add residues that are not modeled in the input. To address the potential numbering/identifier mismatches that this might cause, *sampleworks* writes CIF outputs using matched chain, residue, and entity ids from the input. A saved residue should have the same author and label ids as the input CIF, and it also has the `entity`, `entity_poly`, `entity_poly_seq`, `struct_asym`, `pdbx_poly_seq_scheme` and `pdbx_nonpoly_scheme` rows for all the molecules in the written file.
+
+The ids are read from the PDB entry of the input structure:
+
+- By default, *sampleworks* downloads the entry named by `--protein` from RCSB and caches it in `~/.sampleworks/rcsb`. `--protein` is a PDB id, and it may be followed by occupancy tokens (e.g. `1VME_0.5occA_0.5occB`).
+- To use a local mmCIF instead, pass `--deposit-cif <file>`. This is useful if the structure is not in the PDB or the machine has no network access. The file must have the `entity`, `entity_poly`, `entity_poly_seq`, `struct_asym` and `pdbx_poly_seq_scheme` categories. If the file cannot be used, the run stops before sampling starts.
+- If the ids cannot be matched, the run still saves its coordinates. This happens if `--protein` is not a PDB id, the entry cannot be downloaded, or the structure does not fit the entry. The outputs then keep the model's own numbering, and a warning is written to `run.log`.
+
 ### CLI reference
 
 `sampleworks-guidance` is the unified command-line interface for running guidance on a single structure.
@@ -128,6 +138,12 @@ Output files appear in `output/boltz2_pure_guidance/`: `refined.cif` (final ense
 | `--structure`     | Path to input structure file (CIF)                                        |
 | `--density`       | Path to density map (CCP4/MRC/MAP) — required by the default loss         |
 | `--resolution`    | Map resolution in Angstroms — required by the default loss                |
+
+**Optional arguments:**
+
+| Argument        | Description                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------ |
+| `--deposit-cif` | mmCIF to read chain, residue and entity ids from. Defaults to the RCSB entry of `--protein`.                    |
 
 Model-specific arguments (e.g. `--method` for boltz2, `--msa-path` for rf3, `--bioemu2-mode` for bioemu2) and guidance-type-specific arguments (e.g. `--num-particles` for fk_steering) are included automatically. Run `sampleworks-guidance --model <model> --guidance-type <type> --help` to see all available options.
 
@@ -315,6 +331,8 @@ pixi run -e boltz python run_grid_search.py \
 
 Required columns are `name` and `structure`. The optional `sequence` column overrides the protein sequence, for example for cases where the structure is missing full sequence metadata and there are missing termini or gaps. Give either a one-letter
 amino-acid string or a path to a single-record FASTA file (relative paths resolve against the CSV's directory). Leave it empty to use the structure's own sequence.
+
+The optional `deposit_cif` column is the path to an mmCIF for that protein, as with `--deposit-cif`. Relative paths are resolved against the CSV's directory. If it is empty, the RCSB entry named by `name` is used.
 
 Every other column is named after a loss option and holds that protein's value for it. The
 default `real_space_density` loss needs `density` (`.ccp4`, `.mrc`, `.map`) and `resolution`:
