@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import sampleworks.utils.guidance_script_utils as guidance_script_utils
 import torch
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure import (
@@ -28,8 +29,10 @@ from sampleworks.utils.deposit_ids import (
 from sampleworks.utils.guidance_script_arguments import GuidanceConfig
 from sampleworks.utils.guidance_script_utils import (
     _write_structure_cif,
+    load_guidance_structure,
     relabel_model_residues,
     save_everything,
+    saving_template,
 )
 
 
@@ -349,7 +352,7 @@ def test_carry_rejects_aligned_chain_naming_no_deposited_chain():
 
 
 def test_author_ids_shared_by_two_deposited_positions_are_not_looked_up():
-    """A residue whose author ids two deposited positions share is not placed by them.
+    """If two deposited positions share author ids, those ids do not place a residue.
 
     Here positions 3 and 4 are both author P -1. Residues that avoid the shared ids are still
     placed by author ids.
@@ -374,7 +377,7 @@ def test_author_ids_shared_by_two_deposited_positions_are_not_looked_up():
 
 
 def test_deposit_rejects_author_numbers_that_are_not_integers():
-    """A deposit without author residue numbers fails when read, naming the column."""
+    """Reading a deposit without author residue numbers fails and names the column."""
     reference = _reference()
     scheme = reference.block["pdbx_poly_seq_scheme"]
     scheme["pdb_seq_num"] = ["?"] * scheme.row_count
@@ -510,7 +513,7 @@ def test_carry_gives_each_new_ligand_a_label_chain_and_waters_one_per_chain():
 
 
 def test_carry_gives_another_copy_of_a_deposited_ligand_the_deposited_entity():
-    """A glycerol the deposit does not list joins the glycerol entity, on its own label chain."""
+    """A glycerol that is not in the deposit reuses the glycerol entity on a new label chain."""
     extra = (("P", 201, "GOL"), ("P", 301, "GOL"))
     output, _ = _carry(_output([1, 2, 3], extra=extra), _with_deposited_glycerol(_reference()))
 
@@ -863,7 +866,7 @@ def test_saved_cif_places_residues_built_inside_gaps(
 
 
 def test_relabel_places_each_copy_of_a_homodimer_on_its_own_deposited_chain(resources_dir: Path):
-    """Both chains of 1VME, each numbered from 1 by the model, take their own deposited ids."""
+    """The model numbers both chains of 1VME from 1; each still gets its own deposited ids."""
     atoms = _read_by_author(resources_dir / "1vme" / "1vme_rcsb.cif")
     struct = atoms[np.isin(atoms.chain_id, ["A", "B"]) & filter_amino_acids(atoms)]
     model = _renumbered(struct)
@@ -965,7 +968,7 @@ def test_model_written_as_atom_records_keeps_its_ligand():
 
 
 def test_model_ligand_without_an_input_partner_stays_a_ligand():
-    """A ligand only the model has does not cost the polymer its deposited ids."""
+    """The polymer keeps its deposited ids if the model has a ligand that is not in the input."""
     model = _output([1, 2, 3], extra=(("P", 101, "GOL"),))[0]
     struct = model[model.res_name != "GOL"]
     matched = np.arange(struct.array_length())  # the glycerol atom comes last in the model
@@ -981,7 +984,7 @@ def test_model_ligand_without_an_input_partner_stays_a_ligand():
 
 
 def test_model_chain_without_an_input_partner_is_not_placed():
-    """Built residues are counted from a matched neighbor; a chain with none cannot be placed."""
+    """A chain with no residue matched to the input cannot be placed."""
     struct = _output([1, 2, 3])[0]
     no_atoms = np.array([], dtype=int)
 
@@ -990,7 +993,7 @@ def test_model_chain_without_an_input_partner_is_not_placed():
 
 
 def test_residue_built_past_the_end_of_the_deposited_chain_is_not_placed():
-    """A residue the model builds after the last deposited position has no ids to take."""
+    """A residue built past the last deposited position cannot be placed."""
     model = _output([8, 9, 9])[0]  # LYR 5, CYS 6 and a third residue
     model.res_id[-3:] = 7  # one past the deposited C-terminus
     struct = model[:-3]
@@ -1009,7 +1012,7 @@ def test_carry_rejects_two_residues_at_one_deposited_position():
 
 
 def test_carry_accepts_two_monomers_at_a_microheterogeneous_position():
-    """CYS and CSO, both deposited at position 10, are two residues sharing its ids."""
+    """CYS and CSO are both deposited at position 10, so two residues can share it."""
     atoms = _output([8, 9, 9])[0]  # LYR 5, then two residues at author 6
     atoms.res_name[-3:] = "CSO"
     atoms.hetero[-3:] = True
@@ -1077,17 +1080,19 @@ def test_save_everything_writes_cifs_when_entity_carry_fails(
         log_path="dummy",
         output_dir=str(tmp_path),
     )
+    deposit = Deposit.from_cif(reference)
     save_everything(
         args,
         losses=[],
-        refined_structure={"asym_unit": atom_array},
+        template_atom_array=saving_template({"asym_unit": atom_array}, {}, deposit),
         traj_denoised=[coords],
         traj_next_step=[coords],
         final_state=coords,
-        deposit=Deposit.from_cif(reference),
+        deposit=deposit,
     )
 
     assert "without polymer entity categories" in caplog.text
+    assert "this is a bug" not in caplog.text
     for output_path in (
         tmp_path / "refined.cif",
         tmp_path / "trajectory" / "denoised" / "trajectory_0.cif",
@@ -1097,3 +1102,104 @@ def test_save_everything_writes_cifs_when_entity_carry_fails(
         atom_ids = block["atom_site"]["id"].as_array(int)
         assert np.array_equal(atom_ids, np.arange(1, len(atom_ids) + 1))
         assert "entity_poly_seq" not in block
+
+
+def test_writer_logs_an_unexpected_error_as_a_bug_and_still_writes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """An unexpected error is logged as a bug, and the atoms are still saved."""
+    deposit = Deposit.from_cif(_reference())
+    atoms = annotate_deposit_ids(_output([1, 2, 3]), deposit)
+
+    def failing_writer(*args, **kwargs):
+        """Fail the way a programming error would."""
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(guidance_script_utils, "set_deposited_structure", failing_writer)
+    output_path = tmp_path / "refined.cif"
+
+    _write_structure_cif(output_path, atoms, deposit)
+
+    assert "this is a bug" in caplog.text
+    block = CIFFile.read(str(output_path)).block
+    assert block["atom_site"].row_count == 2 * atoms.array_length()
+    assert "entity_poly_seq" not in block
+
+
+def _swapped_homodimer() -> CIFFile:
+    """Build a deposit of two copies of one chain whose label and author names are swapped.
+
+    Label chain A is author chain B and label chain B is author chain A. Author numbers equal
+    the label sequence positions. So a residue's ids are valid as author ids and as label
+    ids, but the two readings name different chains.
+    """
+    rows = [
+        (asym, strand, position + 1, name)
+        for asym, strand in (("A", "B"), ("B", "A"))
+        for position, name in enumerate(_SEQUENCE)
+    ]
+    numbers = [str(number) for _, _, number, _ in rows]
+    names = [name for _, _, _, name in rows]
+    categories = {
+        "entity": {"id": ["1"], "type": ["polymer"]},
+        "entity_poly": {"entity_id": ["1"], "pdbx_strand_id": ["B,A"]},
+        "entity_poly_seq": {
+            "entity_id": ["1"] * len(_SEQUENCE),
+            "num": numbers[: len(_SEQUENCE)],
+            "mon_id": _SEQUENCE,
+        },
+        "struct_asym": {"id": ["A", "B"], "entity_id": ["1", "1"]},
+        "pdbx_poly_seq_scheme": {
+            "asym_id": [asym for asym, _, _, _ in rows],
+            "entity_id": ["1"] * len(rows),
+            "seq_id": numbers,
+            "mon_id": names,
+            "pdb_seq_num": numbers,
+            "auth_seq_num": numbers,
+            "auth_mon_id": names,
+            "pdb_strand_id": [strand for _, strand, _, _ in rows],
+            "pdb_ins_code": ["."] * len(rows),
+        },
+    }
+    reference = CIFFile()
+    reference["deposit"] = CIFBlock(
+        {name: CIFCategory(columns) for name, columns in categories.items()}
+    )
+    return reference
+
+
+def test_recorded_author_ids_settle_which_copy_of_a_homodimer_a_chain_is(
+    caplog: pytest.LogCaptureFixture,
+):
+    """With its recorded author ids, label chain A is placed on label chain A.
+
+    Without them, its ids are tried as author ids first, and those name the other copy. We
+    log a warning, because its label ids name label chain A.
+    """
+    deposit = Deposit.from_cif(_swapped_homodimer())
+    label_read = _output([1, 2, 3])[0]  # GLY HIS HIS
+    label_read.chain_id[:] = "A"
+    label_read.res_id = label_read.res_id - _AUTHOR_OFFSET  # sequence positions 2, 3, 4
+    recorded = label_read.copy()
+    recorded.set_annotation("auth_asym_id", np.full(recorded.array_length(), "B"))
+    recorded.set_annotation("auth_seq_id", recorded.res_id.copy())
+
+    assert set(annotate_deposit_ids(recorded, deposit).deposit_label_asym_id) == {"A"}
+    assert "read as author ids and as label ids" not in caplog.text
+    assert set(annotate_deposit_ids(label_read, deposit).deposit_label_asym_id) == {"B"}
+    assert "read as author ids and as label ids" in caplog.text
+
+
+def test_loaded_guidance_input_is_placed_by_the_author_ids_its_file_records(resources_dir: Path):
+    """An RCSB mmCIF, loaded by label ids, is written back with the entry's author ids."""
+    path = resources_dir / "1vme" / "1vme_rcsb.cif"
+    loaded = load_guidance_structure(path)["asym_unit"]
+    loaded = loaded[0] if isinstance(loaded, AtomArrayStack) else loaded
+    polymer = loaded[filter_amino_acids(loaded)]
+
+    placed = annotate_deposit_ids(polymer, Deposit.from_cif(CIFFile.read(str(path))))
+
+    np.testing.assert_array_equal(placed.chain_id, polymer.auth_asym_id)
+    np.testing.assert_array_equal(placed.res_id, np.asarray(polymer.auth_seq_id).astype(int))
+    np.testing.assert_array_equal(placed.deposit_label_asym_id, polymer.chain_id)
+    np.testing.assert_array_equal(placed.deposit_label_seq_id, polymer.res_id.astype(str))
