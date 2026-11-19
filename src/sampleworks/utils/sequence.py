@@ -531,6 +531,59 @@ def _align_chain_to_sequence(
     return np.repeat(residue_seq_idx, np.diff(starts))
 
 
+def _resolved_residue_count(atom_array: AtomArray | AtomArrayStack, chain_id: str) -> int:
+    """Number of residues with coordinates in one chain of ``atom_array``."""
+    return len(get_residue_starts(atom_array[..., np.asarray(atom_array.chain_id) == chain_id]))
+
+
+def infer_sequence_override(structure: dict[str, Any]) -> str | None:
+    """Return the file's own protein sequences when a protein chain has unresolved residues.
+
+    Every model wrapper generates the full ``processed_entity_canonical_sequence`` of each
+    chain, so when the structure file states a sequence longer than its resolved residues,
+    the input and model atom arrays only pair correctly after
+    :func:`apply_sequence_override` places each resolved residue in that sequence.
+
+    Parameters
+    ----------
+    structure : dict[str, Any]
+        Atomworks-parsed structure with ``"asym_unit"`` and ``"chain_info"``.
+
+    Returns
+    -------
+    str or None
+        The sequence of every protein chain, joined by ``":"``
+        (:data:`CHAIN_SEQUENCE_SEPARATOR`) in ``chain_info`` order, when any protein chain
+        has unresolved residues; ``None`` when no protein chain has unresolved residues or
+        the file states no sequence (atomworks then reads it off the coordinates).
+    """
+    protein_chain_info = {
+        chain_id: info
+        for chain_id, info in (structure.get("chain_info") or {}).items()
+        if info["chain_type"].is_protein()
+    }
+    atom_array = structure["asym_unit"]
+    # atomworks sets "unprocessed_entity_canonical_sequence" only for sequences it read from
+    # the entity_poly category rather than from the resolved residues.
+    gapped_chain_ids = [
+        chain_id
+        for chain_id, info in protein_chain_info.items()
+        if "unprocessed_entity_canonical_sequence" in info
+        and len(info["processed_entity_canonical_sequence"])
+        > _resolved_residue_count(atom_array, chain_id)
+    ]
+    if not gapped_chain_ids:
+        return None
+
+    logger.info(
+        f"Protein chains {gapped_chain_ids} have unresolved residues; using the sequences stated "
+        f"in the structure file as the sequence override. Pass --sequence to choose others."
+    )
+    return CHAIN_SEQUENCE_SEPARATOR.join(
+        info["processed_entity_canonical_sequence"] for info in protein_chain_info.values()
+    )
+
+
 def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> dict[str, Any]:
     """Return a structure with its protein-chain sequences overridden when provided.
 
