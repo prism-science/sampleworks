@@ -8,6 +8,7 @@ from biotite.structure.info import residue
 from sampleworks.utils.structure_parsing import (
     find_polymer_linked_hetero_residues,
     PolymerLinkedResidue,
+    regroup_hetero_chains,
     split_hetero_chain_molecules,
 )
 
@@ -155,3 +156,58 @@ def test_single_ligand_chain_is_unchanged():
 
     assert set(split.atoms.chain_id) == {"B"}
     assert split.split_chain_ids == []
+
+
+def _cif_style_misassigned(peptide_with_mse: AtomArray) -> AtomArray:
+    """Chain A without its MSE, then MSE and two NA under chain B, with no bonds."""
+    is_mse = peptide_with_mse.res_name == "MSE"
+    hetero_chain = peptide_with_mse[is_mse]
+    hetero_chain.chain_id[:] = "B"
+    atoms = concatenate(
+        [
+            peptide_with_mse[~is_mse],
+            hetero_chain,
+            _ligand("NA", "B", 101, 30.0),
+            _ligand("NA", "B", 102, 40.0),
+        ]
+    )
+    atoms.bonds = None
+    atoms.set_annotation("label_entity_id", np.where(atoms.chain_id == "A", "1", "2"))
+    return atoms
+
+
+def test_cif_style_hetero_chain_is_regrouped(peptide_with_mse):
+    """MSE rejoins chain A in residue order, and the two NA get a chain each."""
+    regrouped = regroup_hetero_chains(_cif_style_misassigned(peptide_with_mse))
+
+    atoms = regrouped.atoms
+    chain_a = atoms[atoms.chain_id == "A"]
+    assert chain_a.res_id[get_residue_starts(chain_a)].tolist() == list(range(140, 161))
+    assert not chain_a.hetero.any()
+    assert np.all(np.diff(np.flatnonzero(atoms.chain_id == "A")) == 1)
+    chains = _residue_chains(atoms)
+    assert len({chains[101], chains[102], "A"}) == 3
+    assert regrouped.moved_residues == [("B", "MSE", 146), ("B", "MSE", 156)]
+    assert regrouped.changed
+    assert "label_entity_id" not in atoms.get_annotation_categories()
+
+
+def test_hetero_amino_acid_already_in_its_chain_is_not_moved(peptide_with_mse):
+    """MSE flagged HETATM inside chain A, as in RCSB mmCIF files, needs no regrouping."""
+    regrouped = regroup_hetero_chains(peptide_with_mse)
+
+    assert regrouped.moved_residues == []
+    assert not regrouped.changed
+    assert np.array_equal(regrouped.atoms.chain_id, peptide_with_mse.chain_id)
+
+
+def test_well_formed_structure_is_not_changed(peptide_with_mse):
+    """A protein chain without HETATM residues and a one-ligand chain need no regrouping."""
+    protein = peptide_with_mse.copy()
+    protein.hetero[:] = False
+    atoms = concatenate([protein, _ligand("MRD", "B", 301, 30.0)])
+
+    regrouped = regroup_hetero_chains(atoms)
+
+    assert not regrouped.changed
+    assert np.array_equal(regrouped.atoms.chain_id, atoms.chain_id)

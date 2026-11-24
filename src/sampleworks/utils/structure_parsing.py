@@ -259,3 +259,108 @@ def split_hetero_chain_molecules(atoms: AtomArray | AtomArrayStack) -> HeteroCha
     split.set_annotation("chain_id", updated_chain_ids.astype(str))
     split_chain_ids = [chain_id for chain_id, found in molecules_by_chain.items() if len(found) > 1]
     return HeteroChainSplit(split, split_chain_ids)
+
+
+class RegroupedChains(NamedTuple):
+    """Atoms after :func:`regroup_hetero_chains`.
+
+    Attributes
+    ----------
+    atoms : AtomArray | AtomArrayStack
+        Regrouped copy of the input.
+    moved_residues : list[tuple[str, str, int]]
+        ``(chain_id, res_name, res_id)`` of each HETATM residue moved into a polymer
+        chain, as it was labelled in the input.
+    split_chain_ids : list[str]
+        Input chains whose HETATM residues were split into several chains.
+    """
+
+    atoms: AtomArray | AtomArrayStack
+    moved_residues: list[tuple[str, str, int]]
+    split_chain_ids: list[str]
+
+    @property
+    def changed(self) -> bool:
+        """Whether atomworks would have grouped any residue differently."""
+        return bool(self.moved_residues or self.split_chain_ids)
+
+
+def _order_with_sorted_chains(
+    chain_ids: np.ndarray, res_ids: np.ndarray, sorted_chain_ids: set[str]
+) -> np.ndarray:
+    """Atom order that makes every chain contiguous and sorts some by residue number.
+
+    Parameters
+    ----------
+    chain_ids : np.ndarray
+        Chain ID of each atom.
+    res_ids : np.ndarray
+        Residue number of each atom.
+    sorted_chain_ids : set[str]
+        Chains to sort by residue number; others keep their atom order.
+
+    Returns
+    -------
+    np.ndarray
+        Permutation keeping chains in order of first appearance. The sort is stable, so
+        insertion-code residues and the atoms within a residue keep their order.
+    """
+    chain_rank = {chain_id: rank for rank, chain_id in enumerate(dict.fromkeys(chain_ids.tolist()))}
+    atom_chain_rank = np.array([chain_rank[chain_id] for chain_id in chain_ids])
+    is_sorted_chain = np.isin(chain_ids, list(sorted_chain_ids))
+    within_chain = np.where(is_sorted_chain, res_ids, np.arange(len(chain_ids)))
+    return np.lexsort((within_chain, atom_chain_rank))
+
+
+def regroup_hetero_chains(atoms: AtomArray | AtomArrayStack) -> RegroupedChains:
+    """Put HETATM residues in the chains atomworks should see, before it parses them.
+
+    HETATM amino acids peptide-bonded into the polymer of another chain (see
+    :func:`find_polymer_linked_hetero_residues`) join that chain as ordinary residues,
+    placed by residue number, then each remaining all-HETATM chain is split into one
+    chain per molecule (see :func:`split_hetero_chain_molecules`). When anything
+    changed, ``label_entity_id`` is dropped so atomworks re-derives entities rather than
+    trusting the file's.
+
+    Parameters
+    ----------
+    atoms : AtomArray | AtomArrayStack
+        Atoms with a ``hetero`` annotation; links are read from the first model.
+
+    Returns
+    -------
+    RegroupedChains
+        The regrouped copy and what was changed.
+    """
+    first_model = atoms if isinstance(atoms, AtomArray) else cast(AtomArray, atoms[0])
+    residue_index = get_residue_positions(first_model, np.arange(first_model.array_length()))
+    regrouped = atoms.copy()
+    moved_residues = []
+    chains_gaining_residues: set[str] = set()
+    for linked in find_polymer_linked_hetero_residues(first_model):
+        start = linked.residue_start
+        if first_model.chain_id[start] == linked.polymer_chain_id:
+            continue  # already in its polymer chain
+        moved_residues.append(
+            (
+                str(first_model.chain_id[start]),
+                str(first_model.res_name[start]),
+                int(first_model.res_id[start]),
+            )
+        )
+        chains_gaining_residues.add(linked.polymer_chain_id)
+        in_residue = residue_index == residue_index[start]
+        regrouped.chain_id[in_residue] = linked.polymer_chain_id
+        regrouped.hetero[in_residue] = False
+
+    split = split_hetero_chain_molecules(regrouped)
+    regrouped = split.atoms
+    if chains_gaining_residues:
+        order = _order_with_sorted_chains(
+            np.asarray(regrouped.chain_id), np.asarray(regrouped.res_id), chains_gaining_residues
+        )
+        regrouped = regrouped[order] if isinstance(regrouped, AtomArray) else regrouped[:, order]
+    result = RegroupedChains(regrouped, moved_residues, split.split_chain_ids)
+    if result.changed and "label_entity_id" in regrouped.get_annotation_categories():
+        regrouped.del_annotation("label_entity_id")
+    return result
