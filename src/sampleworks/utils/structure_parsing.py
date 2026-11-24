@@ -1,5 +1,6 @@
 """Parse structure files with atomworks, with HETATM residues in the chains they belong to."""
 
+import io
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, cast, NamedTuple
@@ -7,8 +8,12 @@ from typing import Any, cast, NamedTuple
 import numpy as np
 from atomworks import parse
 from atomworks.constants import AA_LIKE_CHEM_TYPES, WATER_LIKE_CCDS
+from atomworks.io.parser import parse_atom_array
+from atomworks.io.transforms.atom_array import ensure_atom_array_stack
+from atomworks.io.transforms.categories import get_metadata_from_category
 from atomworks.io.utils.ccd import get_chem_comp_type
 from atomworks.io.utils.chain import create_chain_id_generator
+from atomworks.io.utils.io_utils import infer_pdb_file_type, load_any, read_any
 from biotite.structure import (
     AtomArray,
     AtomArrayStack,
@@ -19,7 +24,11 @@ from biotite.structure import (
     get_residue_positions,
     get_residue_starts,
 )
+from biotite.structure.io.pdbx import CIFFile
 from jaxtyping import Int
+from loguru import logger
+
+from sampleworks.utils.deposit_ids import annotate_deposit_ids, Deposit, set_deposited_structure
 
 
 # atomworks parser options used by parse_structure.
@@ -378,9 +387,116 @@ def regroup_hetero_chains(atoms: AtomArray | AtomArrayStack) -> RegroupedChains:
     return result
 
 
+def _load_for_regrouping(path: Path, extra_fields: list[str] | None) -> AtomArrayStack:
+    """Load a structure file with the annotations and bonds atomworks' parser reads.
+
+    Parameters
+    ----------
+    path : Path
+        PDB or mmCIF file.
+    extra_fields : list[str] | None
+        Additional mmCIF ``atom_site`` columns; PDB files have none to add.
+
+    Returns
+    -------
+    AtomArrayStack
+        All models, with chains as atomworks builds them: in a PDB file each chain's
+        HETATM residues move to one new chain, as atomworks' PDB parser does before it
+        types chains. mmCIF residues are numbered by ``auth_seq_id``, because a
+        non-polymer's ``label_seq_id`` is blank and cannot place it within a chain, and
+        carry an ``auth_asym_id`` annotation.
+    """
+    is_pdb = infer_pdb_file_type(path) == "pdb"
+    cif_fields = [*CIF_EXTRA_FIELDS, "auth_asym_id", *(extra_fields or [])]
+    fields = PDB_EXTRA_FIELDS if is_pdb else list(dict.fromkeys(cif_fields))
+    atoms = ensure_atom_array_stack(load_any(path, extra_fields=fields, altloc="first"))
+    if not is_pdb:
+        atoms.res_id = np.asarray(atoms.auth_seq_id).astype(np.asarray(atoms.res_id).dtype)
+        return atoms
+
+    # Mirrors atomworks' _parse_from_pdb; drop once atomworks keeps HETATM molecules apart.
+    chain_ids = np.asarray(atoms.chain_id).copy()
+    hetero = np.asarray(atoms.hetero)
+    new_chain_ids = create_chain_id_generator(unavailable_chain_ids=np.unique(chain_ids).tolist())
+    for chain_id in np.unique(chain_ids):
+        in_chain = chain_ids == chain_id
+        if hetero[in_chain].any() and not hetero[in_chain].all():
+            atoms.chain_id[in_chain & hetero] = next(new_chain_ids)
+    return atoms
+
+
+def _deposit_in(path: Path) -> Deposit | None:
+    """Read the deposited chain, entity and sequence categories of an mmCIF file.
+
+    Parameters
+    ----------
+    path : Path
+        PDB or mmCIF file.
+
+    Returns
+    -------
+    Deposit | None
+        The deposit, or None for a PDB file or an mmCIF without ``entity_poly_seq`` and
+        ``pdbx_poly_seq_scheme``, which has no deposited sequence to keep.
+    """
+    if infer_pdb_file_type(path) == "pdb":
+        return None
+    try:
+        return Deposit.from_cif(cast(CIFFile, read_any(path)))
+    except ValueError:  # raised when the polymer categories are missing
+        return None
+
+
+def _parse_with_deposit(
+    atoms: AtomArrayStack, deposit: Deposit, path: Path, extra_fields: list[str] | None
+) -> dict[str, Any]:
+    """Write regrouped atoms with their deposited ids and categories, then parse that.
+
+    Residues are placed in the deposit by their author ids, so atomworks reads label chains,
+    label numbering and the deposited sequences, as it does for a well-formed file.
+
+    Parameters
+    ----------
+    atoms : AtomArrayStack
+        Regrouped atoms from :func:`_load_for_regrouping`, numbered by author numbering.
+    deposit : Deposit
+        Deposited categories of the file the atoms came from.
+    path : Path
+        The file, for its metadata fallback ID.
+    extra_fields : list[str] | None
+        ``atom_site`` columns to load as annotations, as for :func:`parse_structure`.
+
+    Returns
+    -------
+    dict[str, Any]
+        Parsed atomworks structure, with the file's metadata.
+
+    Raises
+    ------
+    ValueError
+        If a residue cannot be placed in the deposit.
+    """
+    by_author = atoms.copy()
+    by_author.set_annotation("chain_id", np.asarray(atoms.auth_asym_id))
+    rebuilt = CIFFile()
+    set_deposited_structure(rebuilt, annotate_deposit_ids(by_author, deposit), deposit)
+    buffer = io.StringIO()
+    rebuilt.write(buffer)
+    buffer.seek(0)
+    structure = parse(buffer, file_type="cif", **PARSE_OPTIONS, extra_fields=extra_fields)
+    structure["metadata"].update(get_metadata_from_category(deposit.block, fallback_id=path.stem))
+    return structure
+
+
 def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> dict[str, Any]:
     """Parse a structure with the options used by Sampleworks production kwargs in
     guidance.
+
+    HETATM residues are first regrouped as :func:`regroup_hetero_chains` describes. If
+    that changes anything, an mmCIF with deposited sequence categories is rewritten with
+    its deposited ids and categories and parsed again, so its chains, label numbering and
+    sequences are those of the deposit; other files are parsed from the regrouped atoms
+    and keep author numbering.
 
     Parameters
     ----------
@@ -395,5 +511,27 @@ def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> 
     dict[str, Any]
         Parsed Atomworks structure and metadata, including ``"asym_unit"`` and
         ``"chain_info"``.
+
+    Raises
+    ------
+    ValueError
+        If regrouping changed an mmCIF whose residues cannot be placed in its deposit.
     """
-    return parse(Path(path), **PARSE_OPTIONS, extra_fields=extra_fields)
+    path = Path(path)
+    regrouped = regroup_hetero_chains(_load_for_regrouping(path, extra_fields))
+    if not regrouped.changed:
+        return parse(path, **PARSE_OPTIONS, extra_fields=extra_fields)
+
+    logger.warning(
+        f"{path.name}: atomworks would misgroup HETATM residues; moved "
+        f"{regrouped.moved_residues} (chain, residue name, residue number) into their "
+        f"polymer chains and split the HETATM molecules of chains {regrouped.split_chain_ids} "
+        f"into separate chains."
+    )
+    atoms = ensure_atom_array_stack(regrouped.atoms)
+    deposit = _deposit_in(path)
+    if deposit is not None:
+        return _parse_with_deposit(atoms, deposit, path, extra_fields)
+    structure = parse_atom_array(atoms, **PARSE_OPTIONS)
+    structure["metadata"]["id"] = path.stem.lower()
+    return structure
