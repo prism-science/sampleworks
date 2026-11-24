@@ -1,14 +1,19 @@
 """Put HETATM residues in the chains atomworks should see."""
 
-from typing import NamedTuple
+from collections import defaultdict
+from typing import cast, NamedTuple
 
 import numpy as np
-from atomworks.constants import AA_LIKE_CHEM_TYPES
+from atomworks.constants import AA_LIKE_CHEM_TYPES, WATER_LIKE_CCDS
 from atomworks.io.utils.ccd import get_chem_comp_type
+from atomworks.io.utils.chain import create_chain_id_generator
 from biotite.structure import (
     AtomArray,
+    AtomArrayStack,
+    BondList,
     CellList,
     connect_via_distances,
+    get_molecule_indices,
     get_residue_positions,
     get_residue_starts,
 )
@@ -163,3 +168,94 @@ def find_polymer_linked_hetero_residues(atom_array: AtomArray) -> list[PolymerLi
         PolymerLinkedResidue(int(residue_starts[residue]), chain_id)
         for residue, chain_id in sorted(polymer_chain_of.items())
     ]
+
+
+class HeteroChainSplit(NamedTuple):
+    """Atoms after :func:`split_hetero_chain_molecules`.
+
+    Attributes
+    ----------
+    atoms : AtomArray | AtomArrayStack
+        Copy of the input with HETATM molecules on their own chains.
+    split_chain_ids : list[str]
+        Input all-HETATM chains that held more than one molecule.
+    """
+
+    atoms: AtomArray | AtomArrayStack
+    split_chain_ids: list[str]
+
+
+def _hetero_molecules(
+    atom_array: AtomArray, residue_index: Int[np.ndarray, " atoms"]
+) -> list[Int[np.ndarray, " residues"]]:
+    """Group a structure's non-water HETATM residues into covalently linked molecules.
+
+    Parameters
+    ----------
+    atom_array : AtomArray
+        Atoms with a ``hetero`` annotation.
+    residue_index : np.ndarray
+        Residue ordinal of each atom.
+
+    Returns
+    -------
+    list[np.ndarray]
+        Residue ordinals of each molecule; a molecule never spans two chains.
+    """
+    residue_starts = get_residue_starts(atom_array)
+    is_ligand_residue = np.asarray(atom_array.hetero)[residue_starts] & ~np.isin(
+        np.asarray(atom_array.res_name)[residue_starts], WATER_LIKE_CCDS
+    )
+    residue_chain_ids = np.asarray(atom_array.chain_id)[residue_starts]
+    residue_pairs = residue_index[_linked_atom_pairs(atom_array)]
+    residue_pairs = residue_pairs[
+        is_ligand_residue[residue_pairs].all(axis=1)
+        & (residue_chain_ids[residue_pairs[:, 0]] == residue_chain_ids[residue_pairs[:, 1]])
+    ]
+    residue_graph = BondList(len(residue_starts), residue_pairs)
+    return [
+        molecule
+        for molecule in get_molecule_indices(residue_graph)
+        if is_ligand_residue[molecule[0]]
+    ]
+
+
+def split_hetero_chain_molecules(atoms: AtomArray | AtomArrayStack) -> HeteroChainSplit:
+    """Give each covalently linked HETATM molecule its own chain.
+
+    Atomworks reads an all-HETATM chain as one ligand, so ions and ligands a file puts
+    under a shared chain ID become a single multi-residue ligand. Molecules are found
+    from the ``BondList``, with the distance fallback of :func:`_linked_atom_pairs`. The
+    first molecule keeps the chain ID, and waters stay with it; chains that hold polymer
+    residues are left alone.
+
+    Parameters
+    ----------
+    atoms : AtomArray | AtomArrayStack
+        Atoms with a ``hetero`` annotation; links are read from the first model.
+
+    Returns
+    -------
+    HeteroChainSplit
+        The relabelled copy and the chains that were split.
+    """
+    first_model = atoms if isinstance(atoms, AtomArray) else cast(AtomArray, atoms[0])
+    chain_ids = np.asarray(first_model.chain_id)
+    hetero_chain_ids = set(chain_ids.tolist()) - set(chain_ids[~np.asarray(first_model.hetero)])
+    residue_index = get_residue_positions(first_model, np.arange(first_model.array_length()))
+    new_chain_ids = create_chain_id_generator(unavailable_chain_ids=np.unique(chain_ids).tolist())
+    updated_chain_ids = chain_ids.astype(object)
+
+    molecules_by_chain: dict[str, list[np.ndarray]] = defaultdict(list)
+    for molecule in _hetero_molecules(first_model, residue_index):
+        chain_id = str(chain_ids[residue_index == molecule[0]][0])
+        if chain_id in hetero_chain_ids:
+            molecules_by_chain[chain_id].append(molecule)
+    for molecules in molecules_by_chain.values():
+        for molecule in molecules[1:]:
+            updated_chain_ids[np.isin(residue_index, molecule)] = next(new_chain_ids)
+
+    split = atoms.copy()
+    split.set_annotation("chain_id", updated_chain_ids.astype(str))
+    split_chain_ids = [chain_id for chain_id, found in molecules_by_chain.items() if len(found) > 1]
+    return HeteroChainSplit(split, split_chain_ids)

@@ -3,10 +3,12 @@
 import numpy as np
 import pytest
 from atomworks.io.utils.io_utils import load_any
-from biotite.structure import AtomArray
+from biotite.structure import AtomArray, AtomArrayStack, concatenate, get_residue_starts
+from biotite.structure.info import residue
 from sampleworks.utils.structure_parsing import (
     find_polymer_linked_hetero_residues,
     PolymerLinkedResidue,
+    split_hetero_chain_molecules,
 )
 
 
@@ -82,3 +84,74 @@ def test_distant_mse_is_not_moved(peptide_with_mse):
     linked = find_polymer_linked_hetero_residues(atoms)
 
     assert atoms.res_id[[residue.residue_start for residue in linked]].tolist() == [156]
+
+
+def _ligand(res_name: str, chain_id: str, res_id: int, offset: float) -> AtomArray:
+    """CCD ideal coordinates of ``res_name`` as a HETATM residue, shifted by ``offset`` Angstrom."""
+    atoms = residue(res_name)
+    atoms.chain_id[:] = chain_id
+    atoms.res_id[:] = res_id
+    atoms.hetero[:] = True
+    atoms.coord += offset
+    return atoms
+
+
+def _residue_chains(atoms: AtomArray | AtomArrayStack) -> dict[int, str]:
+    """Chain ID of every residue, keyed by ``res_id``."""
+    starts = get_residue_starts(atoms)
+    return dict(zip(atoms.res_id[starts].tolist(), atoms.chain_id[starts].tolist()))
+
+
+def test_ions_and_ligand_sharing_a_chain_are_split():
+    """Two NA and an MRD under one chain ID become three chains."""
+    atoms = concatenate(
+        [
+            _ligand("NA", "B", 101, 0.0),
+            _ligand("NA", "B", 102, 10.0),
+            _ligand("MRD", "B", 103, 20.0),
+        ]
+    )
+
+    split = split_hetero_chain_molecules(atoms)
+
+    chains = _residue_chains(split.atoms)
+    assert chains[101] == "B"
+    assert len(set(chains.values())) == 3
+    assert split.split_chain_ids == ["B"]
+
+
+@pytest.mark.parametrize("keep_bonds", [True, False])
+def test_ligand_split_across_residue_records_stays_one_molecule(keep_bonds):
+    """Residues joined by a covalent bond, or failing that by bond distance, stay together."""
+    ligand = _ligand("MRD", "B", 103, 0.0)
+    ligand.res_id[len(ligand) // 2 :] = 104
+    if not keep_bonds:
+        ligand.bonds = None
+    atoms = concatenate([ligand, _ligand("NA", "B", 101, 10.0)])
+
+    split = split_hetero_chain_molecules(atoms)
+
+    chains = _residue_chains(split.atoms)
+    assert chains[103] == chains[104] != chains[101]
+
+
+def test_polymer_chain_with_hetero_residues_is_left_alone(peptide_with_mse):
+    """Ions under a protein chain ID stay put; atomworks types that chain by its residues."""
+    atoms = concatenate(
+        [peptide_with_mse, _ligand("NA", "A", 201, 30.0), _ligand("NA", "A", 202, 40.0)]
+    )
+
+    split = split_hetero_chain_molecules(atoms)
+
+    assert set(split.atoms.chain_id) == {"A"}
+    assert split.split_chain_ids == []
+
+
+def test_single_ligand_chain_is_unchanged():
+    """An all-HETATM chain holding one molecule keeps its chain ID."""
+    atoms = _ligand("MRD", "B", 103, 0.0)
+
+    split = split_hetero_chain_molecules(atoms)
+
+    assert set(split.atoms.chain_id) == {"B"}
+    assert split.split_chain_ids == []
