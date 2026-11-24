@@ -7,7 +7,6 @@ from typing import Any, cast, Literal, overload
 
 import einx
 import numpy as np
-from atomworks import parse
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.ccd import ChainType, UNKNOWN_AA
 from atomworks.io.utils.io_utils import infer_pdb_file_type, load_any
@@ -147,34 +146,6 @@ def get_mask_from_old_selection_string(
     if mask.sum() == 0:
         raise ValueError(f"Selection '{selection}' matched no atoms")
     return mask
-
-
-def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> dict[str, Any]:
-    """Parse a structure with the options used by Sampleworks production kwargs in
-    guidance.
-
-    Parameters
-    ----------
-    path : str | Path
-        Path to a PDB or mmCIF structure file.
-    extra_fields : list[str] | None
-        ``atom_site`` columns to load as annotations on top of atomworks' defaults
-        (which already include ``auth_seq_id``), e.g. ``["auth_asym_id"]``.
-
-    Returns
-    -------
-    dict[str, Any]
-        Parsed Atomworks structure and metadata, including ``"asym_unit"`` and
-        ``"chain_info"``.
-    """
-    return parse(
-        Path(path),
-        hydrogen_policy="remove",
-        add_missing_atoms=False,
-        add_bond_types_from_struct_conn=["covale", "disulf"],
-        ccd_mirror_path=None,
-        extra_fields=extra_fields,
-    )
 
 
 def use_author_numbering(atom_array: AtomArray | AtomArrayStack) -> AtomArray | AtomArrayStack:

@@ -29,9 +29,9 @@ from sampleworks.utils.atom_array_utils import (
     keep_amino_acids,
     keep_polymer,
     load_structure_with_altlocs,
-    parse_structure,
     remove_hydrogens,
 )
+from sampleworks.utils.structure_parsing import parse_structure
 from sampleworks.utils.structure_utils import get_asym_unit_from_structure
 from SFC_Torch import SFcalculator
 from SFC_Torch.io import PDBParser

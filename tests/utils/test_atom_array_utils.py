@@ -14,13 +14,13 @@ from sampleworks.utils.atom_array_utils import (
     keep_amino_acids,
     keep_polymer,
     make_normalized_atom_id,
-    parse_structure,
     remove_atoms_with_any_nan_coords,
     remove_hydrogens,
     residue_index,
     select_altloc,
     use_author_numbering,
 )
+from sampleworks.utils.structure_parsing import parse_structure
 
 from tests.conftest import STRUCTURES
 from tests.utils.atom_array_builders import build_test_atom_array

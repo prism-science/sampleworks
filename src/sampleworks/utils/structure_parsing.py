@@ -1,9 +1,11 @@
-"""Put HETATM residues in the chains atomworks should see."""
+"""Parse structure files with atomworks, with HETATM residues in the chains they belong to."""
 
 from collections import defaultdict
-from typing import cast, NamedTuple
+from pathlib import Path
+from typing import Any, cast, NamedTuple
 
 import numpy as np
+from atomworks import parse
 from atomworks.constants import AA_LIKE_CHEM_TYPES, WATER_LIKE_CCDS
 from atomworks.io.utils.ccd import get_chem_comp_type
 from atomworks.io.utils.chain import create_chain_id_generator
@@ -20,6 +22,16 @@ from biotite.structure import (
 from jaxtyping import Int
 
 
+# atomworks parser options used by parse_structure.
+PARSE_OPTIONS: dict[str, Any] = {
+    "hydrogen_policy": "remove",
+    "add_missing_atoms": False,
+    "add_bond_types_from_struct_conn": ["covale", "disulf"],
+    "ccd_mirror_path": None,
+}
+# atom_site columns atomworks' own parser loads from each file type.
+CIF_EXTRA_FIELDS = ["label_entity_id", "auth_seq_id", "atom_id", "b_factor", "occupancy", "charge"]
+PDB_EXTRA_FIELDS = ["b_factor", "occupancy", "charge", "atom_id"]
 # Angstrom; above every bond length in biotite's covalent distance table.
 COVALENT_SEARCH_RADIUS = 2.5
 
@@ -364,3 +376,24 @@ def regroup_hetero_chains(atoms: AtomArray | AtomArrayStack) -> RegroupedChains:
     if result.changed and "label_entity_id" in regrouped.get_annotation_categories():
         regrouped.del_annotation("label_entity_id")
     return result
+
+
+def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> dict[str, Any]:
+    """Parse a structure with the options used by Sampleworks production kwargs in
+    guidance.
+
+    Parameters
+    ----------
+    path : str | Path
+        Path to a PDB or mmCIF structure file.
+    extra_fields : list[str] | None
+        ``atom_site`` columns to load as annotations on top of atomworks' defaults
+        (which already include ``auth_seq_id``), e.g. ``["auth_asym_id"]``.
+
+    Returns
+    -------
+    dict[str, Any]
+        Parsed Atomworks structure and metadata, including ``"asym_unit"`` and
+        ``"chain_info"``.
+    """
+    return parse(Path(path), **PARSE_OPTIONS, extra_fields=extra_fields)

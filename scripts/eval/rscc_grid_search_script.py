@@ -42,7 +42,6 @@ from sampleworks.utils.atom_array_utils import (
     apply_selection,
     filter_to_common_atoms,
     has_author_columns,
-    parse_structure,
     remove_atoms_with_any_nan_coords,
     use_author_numbering,
 )
@@ -55,6 +54,7 @@ from sampleworks.utils.frame_transforms import (
     weighted_rigid_align_differentiable,
 )
 from sampleworks.utils.framework_utils import match_batch
+from sampleworks.utils.structure_parsing import parse_structure
 from sampleworks.utils.structure_utils import (
     get_asym_unit_from_structure,
     get_reference_structure_coords,

@@ -45,7 +45,6 @@ from sampleworks.eval.occupancy_utils import (
     extract_protein_and_occupancy,
     rcsb_id_from_protein_name,
 )
-from sampleworks.utils.atom_array_utils import parse_structure
 from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.cif_utils import (
     add_category_to_cif,
@@ -72,6 +71,7 @@ from sampleworks.utils.guidance_script_arguments import (
 )
 from sampleworks.utils.msa import MSAManager
 from sampleworks.utils.sequence import apply_sequence_override, infer_sequence_override
+from sampleworks.utils.structure_parsing import parse_structure
 
 
 # The following imports aren't compatible with each other and are supported in separate
