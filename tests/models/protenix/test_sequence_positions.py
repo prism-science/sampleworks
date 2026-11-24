@@ -13,6 +13,12 @@ from biotite.structure import AtomArray, BondList, BondType
 pytest.importorskip("protenix", reason="Protenix not installed")
 
 from sampleworks.models.protenix.structure_processing import structure_to_protenix_json
+from sampleworks.utils.structure_parsing import parse_structure
+
+from tests.utils.atom_array_builders import (
+    load_peptide_with_hetero_mse,
+    write_pdb_with_misgrouped_hetatms,
+)
 
 
 LIGAND_INFO = {"chain_type": ChainType.NON_POLYMER}
@@ -289,3 +295,24 @@ def test_multi_residue_ligand_positions_are_residue_ordinals():
         {"entity1": 1, "position1": 1, "atom1": "ND2", "entity2": 2, "position2": 1, "atom2": "C1"},
         {"entity1": 2, "position1": 1, "atom1": "O4", "entity2": 2, "position2": 2, "atom2": "C1"},
     ]
+
+
+def test_hetatm_modified_residues_stay_in_the_protein_entity(resources_dir, tmp_path):
+    """HETATM MSE filed with ions under one PDB chain become protein PTMs, not a ligand."""
+    path = write_pdb_with_misgrouped_hetatms(
+        load_peptide_with_hetero_mse(resources_dir), tmp_path / "misgrouped.pdb"
+    )
+
+    result = structure_to_protenix_json(parse_structure(path))
+
+    protein = result["sequences"][0]["proteinChain"]
+    assert len(protein["sequence"]) == 21
+    assert protein["modifications"] == [
+        {"ptmPosition": 7, "ptmType": "CCD_MSE"},
+        {"ptmPosition": 17, "ptmType": "CCD_MSE"},
+    ]
+    assert result["sequences"][1:] == [{"ligand": {"ligand": "CCD_NA", "count": 2}}]
+    for bond in result.get("covalent_bonds", []):
+        for endpoint in (1, 2):
+            if bond[f"entity{endpoint}"] == 1:
+                assert 1 <= bond[f"position{endpoint}"] <= len(protein["sequence"])
