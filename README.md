@@ -9,7 +9,7 @@
 > - new ModelWrappers for additional structure prediction models (especially smaller models which may be more steerable)
 > - fast, differentiable modules to allow guidance from other experimental data modalities besides X-ray electron density.
 
-**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://diffuse.science/posts/sampleworks/) for an introduction.
+**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://prismscience.org/research/sampleworks-new-capabilities-for-structure-predictors) or [initial paper](https://thestacks.org/publications/sampleworks-release) for an introduction.
 
 ## Why sampleworks?
 
