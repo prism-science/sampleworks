@@ -29,6 +29,8 @@ class TestRegistryEntries:
 
     def test_builder_is_importable(self, loss: Losses):
         """A registry entry that cannot resolve its builder is a broken entry."""
+        if loss is Losses.TORCHREF:
+            pytest.importorskip("torchref", reason="TorchRef is only in the boltz environments")
         assert callable(LOSS_SPECS[loss].builder())
 
     def test_spec_is_keyed_by_its_own_name(self, loss: Losses):

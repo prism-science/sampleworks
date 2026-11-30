@@ -14,6 +14,10 @@ from biotite.structure import AtomArray
 from sampleworks.core.losses.options import TorchRefOptions
 from sampleworks.core.losses.protocol import LossInputs
 from sampleworks.core.losses.registry import LossBuildContext
+
+
+pytest.importorskip("torchref", reason="TorchRef is only in the boltz environments")
+
 from sampleworks.core.losses.torchref_loss import build_torchref_loss, TorchRefLoss
 
 
