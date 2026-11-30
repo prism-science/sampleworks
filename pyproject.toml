@@ -174,6 +174,9 @@ lunus = {extras = ["sf"], git = "https://github.com/lanl/lunus.git", tag = "v0.2
 platforms = ["linux-64-cuda-12", "osx-arm64"]
 pypi-dependencies = {"esm" = "==3.4.2"}
 
+[tool.pixi.feature.esmfold2.dependencies]
+python = "3.12.*"
+
 [tool.pixi.feature.esmfold2.pypi-options]
 # Prefer CUDA 12.8 to match Sampleworks' CUDA 12 infrastructure (PyPI defaults to CUDA 13). ESM's
 # prebuilt FlashAttention wheel requires CUDA 13, so we use its PyTorch attention fallback. Bundled
