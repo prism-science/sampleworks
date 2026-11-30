@@ -74,19 +74,16 @@ from lunus.sf import (
     adjust_grid_for_symmetry,
     build_atom_kernels_torch,
     build_grid_ops,
-    compute_density,
     grid_shape_for_resolution,
     orth_matrix,
     SolventModel,
     structure_factors_batch,
-    symmetrize_sum,
 )
 from lunus.sf.cell_utils import recommended_blur
 
 from sampleworks.core.forward_models.xray.real_space_density_deps.qfit.unitcell import (
     UnitCell,
 )
-from sampleworks.synthetic.synthetic_utils import atomarray_to_gemmi
 from sampleworks.utils.elements import normalize_element
 
 
@@ -404,7 +401,7 @@ def structure_factors(
     occupancies: Float[torch.Tensor, " n_atoms"] | Float[torch.Tensor, "n_configs n_atoms"],
     hkl: Int[torch.Tensor, "n_refl 3"],
     *,
-    solvent: object | None = None,
+    solvent: SolventModel | None = None,
     use_checkpoint: bool = False,
     compile_core: bool = True,
 ) -> Complex[torch.Tensor, "n_configs n_refl"]:
@@ -428,9 +425,9 @@ def structure_factors(
     hkl
         Miller indices ``[n_refl, 3]`` to extract.
     solvent
-        A ``lunus.sf.SolventModel``, or None for no bulk solvent. Applied per
-        configuration: each member gets a mask from its own density, which is
-        what a diffuse observable requires.
+        A ``lunus.sf.SolventModel`` from :func:`build_solvent`, or None for no
+        bulk solvent. Applied per configuration: each member gets a mask from its
+        own atoms, which is what a diffuse observable requires.
     use_checkpoint
         Recompute each configuration's grid density during backward instead of
         retaining it. Peak memory becomes flat in ``n_configs`` for ~2.4x the
@@ -490,115 +487,42 @@ def structure_factors(
     )
 
 
-def geometric_solvent_fraction(
-    atom_array: AtomArray,
-    coords: np.ndarray,
-    unit_cell: gemmi.UnitCell,
-    space_group: str | gemmi.SpaceGroup,
-    grid_shape: tuple[int, int, int],
-    radii_set: str = "Refmac",
-) -> float:
-    """Fraction of the cell that gemmi's geometric solvent mask calls solvent.
+def build_solvent(atom_array: AtomArray) -> SolventModel:
+    """Build a ``SolventModel`` whose bulk-solvent mask comes from the atoms.
 
-    The calibration target for :func:`calibrate_solvent`: the conventional
-    (van der Waals radius plus probe, then shrink) mask on the same atoms and
-    grid, so the threshold mask is tuned to call the same volume solvent.
+    Each atom is a soft sphere, and a voxel is solvent where the summed spheres
+    fall below a fixed level. Both are lunus's defaults, so nothing is calibrated
+    per structure:
+
+    - Radii are united-atom: an sp3 carbon's sphere is enlarged to cover its
+      bonded hydrogens, unless its residue has explicit hydrogen atoms, which
+      then get spheres of their own. Atoms outside lunus's residue table
+      (ligands, ions, non-standard residues) take a radius from their element's
+      van der Waals radius.
+    - The level is 1.0, the height of a single sphere, for a structure without
+      hydrogens, and rises with the fraction of atoms that are hydrogen.
+
+    The ``set_atoms`` call follows lunus ``docs/solvent-design.md`` for biotite
+    ``AtomArray`` (lunus tag sf-for-stacks-2026-11-22).
 
     Parameters
     ----------
     atom_array
-        Topology, converted with ``atomarray_to_gemmi`` as the structure-factor
-        loss does; its own coordinates are replaced by ``coords``.
-    coords
-        ``(n_atoms, 3)`` Cartesian coordinates in Å for one configuration.
-    unit_cell, space_group
-        Crystal metadata.
-    grid_shape
-        ``(Nu, Nv, Nw)`` grid the mask is evaluated on, normally the setup's.
-    radii_set
-        A ``gemmi.AtomicRadiiSet`` name.
-
-    Returns
-    -------
-    float
-        Solvent fraction in ``[0, 1]``.
-    """
-    with_coords = atom_array.copy()
-    with_coords.coord = np.asarray(coords, dtype=np.float32)
-    hm = space_group if isinstance(space_group, str) else space_group.hm
-    model = atomarray_to_gemmi(with_coords, unit_cell, hm)[0]
-
-    grid = gemmi.FloatGrid()
-    grid.set_size(*grid_shape)
-    grid.set_unit_cell(unit_cell)
-    grid.spacegroup = gemmi.SpaceGroup(space_group) if isinstance(space_group, str) else space_group
-    gemmi.SolventMasker(getattr(gemmi.AtomicRadiiSet, radii_set)).put_mask_on_float_grid(
-        grid, model
-    )
-    return float(np.asarray(grid, dtype=np.float64).mean())
-
-
-def calibrate_solvent(
-    setup: LunusSetup,
-    coords: Float[torch.Tensor, "n_atoms 3"],
-    occupancies: Float[torch.Tensor, " n_atoms"],
-    target_fraction: float,
-    *,
-    taper_width_frac: float = 0.5,
-) -> SolventModel:
-    """A ``SolventModel`` whose cutoff calls ``target_fraction`` of the cell solvent.
-
-    Evaluates the configuration's density on the setup's grid, symmetry-expands
-    it, and runs ``SolventModel.calibrate`` with the setup's blur, so the cutoff
-    is set on the density the mask will see. The matched cutoff depends on the
-    system, its B-factors and the grid, so it is calibrated rather than fixed.
-
-    Parameters
-    ----------
-    setup
-        Built by :func:`build_setup`.
-    coords
-        ``(n_atoms, 3)`` Cartesian coordinates in Å of a representative
-        configuration.
-    occupancies
-        ``(n_atoms,)`` occupancies for that configuration.
-    target_fraction
-        Solvent fraction to match, from :func:`geometric_solvent_fraction`.
-    taper_width_frac
-        Taper width as a fraction of the cutoff, lunus's convention.
+        Structure defining the topology, in the atom order of the coordinates
+        later passed to :func:`structure_factors`. Coordinates are not read.
 
     Returns
     -------
     SolventModel
-        With ``cutoff`` and ``taper_width`` set; other parameters at lunus defaults.
+        With the atoms set and every other parameter at lunus's defaults. The
+        sphere kernels are built and cached on its first use.
     """
-    frac = coords.to(setup.frac_matrix) @ setup.frac_matrix.T
-    with torch.no_grad():
-        density = compute_density(
-            frac,
-            setup.element_idx,
-            occupancies.to(frac),
-            setup.atom_A,
-            setup.atom_lam,
-            setup.elem_offsets,
-            setup.atom_radius_ang,
-            setup.grid_shape,
-            setup.orth_matrix,
-            setup.taper_width,
-        )
-        if setup.grid_ops:
-            density = symmetrize_sum(density, setup.grid_ops)
-        # Placeholders; calibrate() sets both.
-        solvent = SolventModel(cutoff=1.0, taper_width=0.5)
-        solvent.calibrate(
-            density,
-            setup.orth_matrix,
-            target_fraction,
-            taper_width_frac=taper_width_frac,
-            pipeline_blur=setup.blur,
-        )
-    logger.info(
-        f"Solvent cutoff calibrated to {solvent.cutoff:.4g} e/A^3 (taper "
-        f"{solvent.taper_width:.4g}) for a solvent fraction of {target_fraction:.3f}"
+    solvent = SolventModel()
+    solvent.set_atoms(
+        [normalize_element(e) for e in atom_array.element],
+        atom_names=list(atom_array.atom_name),
+        residue_names=list(atom_array.res_name),
+        # Without residue ids, one hydrogen anywhere makes every residue explicit-hydrogen.
+        residue_ids=list(zip(atom_array.chain_id, atom_array.res_id, atom_array.ins_code)),
     )
     return solvent

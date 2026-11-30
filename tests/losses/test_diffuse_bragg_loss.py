@@ -66,9 +66,9 @@ def score(loss_function, atom_array, coords, requires_grad=False):
     x = torch.as_tensor(coords, dtype=torch.float32)
     if requires_grad:
         x = x.detach().clone().requires_grad_(True)
+    loss_inputs = LossInputs.from_atom_array(atom_array, ensemble_size=n)
     occ = torch.as_tensor(np.tile(np.asarray(atom_array.occupancy, dtype=np.float32) / n, (n, 1)))
-    dummy = torch.zeros_like(occ)
-    return loss_function(x, dummy.long(), dummy, occ), x
+    return loss_function(x, loss_inputs.elements, loss_inputs.b_factors, occ), x
 
 
 N_OUTLIERS_IN_WORK = 50
@@ -444,7 +444,7 @@ class TestSeparateReflectionLists:
 
 
 class TestBulkSolvent:
-    """The per-conformer solvent mask and how its cutoff is set."""
+    """The per-conformer solvent mask, built from the model's atoms."""
 
     def test_unknown_mode_is_rejected(self, diffuse_bragg_targets):
         """lunus has no single-mask mode, so ``"combined"`` is refused at construction."""
@@ -455,62 +455,27 @@ class TestBulkSolvent:
                 bragg_target=diffuse_bragg_targets.bragg, bragg_weight=0.5, bulk_solvent="combined"
             )
 
-    def test_default_cutoff_is_calibrated_in_prepare(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, caplog
-    ):
-        """With no explicit cutoff, prepare() calibrates one and sets the taper to half of it."""
-        from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
-
-        atom_array, _ = diffuse_bragg_ensemble
-        loss_function = DiffuseBraggLossFunction(
-            bragg_target=diffuse_bragg_targets.bragg, bragg_weight=1.0, bulk_solvent="per_conformer"
-        )
-        assert loss_function._solvent is None  # nothing to calibrate against until prepare()
-
-        loss_function.prepare(LossInputs.from_atom_array(atom_array, ensemble_size=1), device="cpu")
-
-        assert loss_function._solvent is not None and loss_function._solvent.cutoff > 0
-        assert loss_function._solvent.taper_width == pytest.approx(
-            0.5 * loss_function._solvent.cutoff
-        )
-        assert "Solvent cutoff calibrated" in caplog.text
-
     @pytest.mark.parametrize("chain", ["A", "B"])
-    def test_recalibration_matches_a_fresh_prepare(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, chain
-    ):
-        """Re-preparing on a new topology gives the cutoff a fresh loss would, not a stale one."""
-        atom_array, _ = diffuse_bragg_ensemble
-        subset = atom_array[np.asarray(atom_array.chain_id) == chain]
+    def test_repreparing_on_a_new_topology_matches_a_fresh_prepare(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        chain: str,
+    ) -> None:
+        """Re-preparing rebuilds the mask for the new atoms instead of keeping a stale one."""
+        atom_array, coords = diffuse_bragg_ensemble
+        in_chain = np.asarray(atom_array.chain_id) == chain
+        subset, subset_coords = atom_array[in_chain], coords[:, in_chain]
 
         loss_function = prepared_loss(
             diffuse_bragg_targets, atom_array, 1.0, bulk_solvent="per_conformer"
         )
-        full_cutoff = loss_function._solvent.cutoff
         loss_function.prepare(LossInputs.from_atom_array(subset, ensemble_size=1), device="cpu")
         fresh = prepared_loss(diffuse_bragg_targets, subset, 1.0, bulk_solvent="per_conformer")
 
-        assert loss_function._solvent.cutoff == pytest.approx(fresh._solvent.cutoff, rel=1e-6)
-        assert loss_function._solvent.cutoff != pytest.approx(full_cutoff, rel=1e-3)
-
-    @pytest.mark.parametrize("cutoff", [0.2, 0.35])
-    def test_explicit_cutoff_is_used_as_given(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, cutoff
-    ):
-        """An explicit cutoff bypasses calibration and takes ``solvent_taper_width``."""
-        from sampleworks.core.losses.diffuse_bragg import DEFAULT_SOLVENT_TAPER_WIDTH
-
-        atom_array, _ = diffuse_bragg_ensemble
-        loss_function = prepared_loss(
-            diffuse_bragg_targets,
-            atom_array,
-            1.0,
-            bulk_solvent="per_conformer",
-            solvent_cutoff=cutoff,
-        )
-
-        assert loss_function._solvent.cutoff == cutoff
-        assert loss_function._solvent.taper_width == DEFAULT_SOLVENT_TAPER_WIDTH
+        reprepared_loss, _ = score(loss_function, subset, subset_coords)
+        fresh_loss, _ = score(fresh, subset, subset_coords)
+        assert reprepared_loss.item() == pytest.approx(fresh_loss.item(), rel=1e-6)
 
     def test_per_conformer_solvent_changes_the_bragg_term(
         self, diffuse_bragg_ensemble, diffuse_bragg_targets, diffuse_bragg_losses
@@ -530,15 +495,13 @@ class TestBulkSolvent:
         assert x.grad is not None and torch.isfinite(x.grad).all()
 
     @pytest.mark.parametrize("weight", [1.0, 0.0, 0.5])
-    def test_recovers_solvent_targets_with_the_calibrated_cutoff(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, weight
-    ):
-        """Targets generated with bulk solvent are recovered by the loss's own calibration.
+    def test_recovers_solvent_targets(self, diffuse_bragg_ensemble, diffuse_bragg_targets, weight):
+        """Targets generated with bulk solvent are recovered by the loss's own mask.
 
-        The generator and the loss calibrate the cutoff independently, each from
-        gemmi's geometric solvent fraction on the first configuration, so a ~0 loss
-        here shows the two agree, and the ``bulk_solvent="off"`` loss fits the
-        same targets far worse. The analogue of the SF loss's Ftotal round trip.
+        The generator and the loss each build the mask from the atoms they are
+        given, so a ~0 loss here shows the two agree, and the
+        ``bulk_solvent="off"`` loss fits the same targets far worse. The analogue
+        of ``test_combined_fits_ftotal_column`` for the SFC loss.
         """
         from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
@@ -600,13 +563,11 @@ class TestBuilder:
             diffuse_bragg_targets,
             bragg_target=str(bragg_with_outliers),
             bulk_solvent="per_conformer",
-            solvent_cutoff=0.3,
             exclude_free_reflections=True,
             exclude_outliers=False,
         )
 
         assert loss_function.bulk_solvent == "per_conformer"
-        assert loss_function._solvent.cutoff == 0.3
         n = diffuse_bragg_targets.n_reflections - diffuse_bragg_targets.n_free
         assert int(loss_function._bragg_mask.sum()) == n
 
