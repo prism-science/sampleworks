@@ -35,7 +35,7 @@ import torch
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure import AtomArrayStack, stack
 from loguru import logger
-from lunus.sf import mean_and_diffuse, SolventModel
+from lunus.sf import mean_and_diffuse
 
 from sampleworks.core.forward_models.xray import lunus_sf
 from sampleworks.synthetic.synthetic_utils import (
@@ -53,11 +53,6 @@ from sampleworks.utils.atom_array_utils import (
     map_altlocs_to_stack,
 )
 from sampleworks.utils.torch_utils import try_gpu
-
-
-# Width in density, e/A^3, of the solvent mask's transition for an explicit cutoff:
-# the mask falls from 1 to 0 as the density rises over this interval below the cutoff.
-DEFAULT_SOLVENT_TAPER_WIDTH = 0.10
 
 
 def generate_asu_hkl(
@@ -263,8 +258,6 @@ def compute_ensemble_amplitudes(
     device: torch.device,
     *,
     bulk_solvent: bool = False,
-    solvent_cutoff: float | None = None,
-    solvent_taper_width: float = DEFAULT_SOLVENT_TAPER_WIDTH,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute ``<F>`` and the diffuse term for a set of configurations.
 
@@ -282,13 +275,6 @@ def compute_ensemble_amplitudes(
         Torch device.
     bulk_solvent
         If True, add a per-configuration bulk-solvent contribution.
-    solvent_cutoff
-        Density below which a voxel is solvent, e/Å³. ``None`` calibrates the
-        cutoff so the mask calls the same fraction of the cell solvent as gemmi's
-        geometric mask on the first configuration.
-    solvent_taper_width
-        Width of the mask's smooth transition, e/Å³, for an explicit cutoff; a
-        calibrated cutoff sets its own taper.
 
     Returns
     -------
@@ -307,14 +293,7 @@ def compute_ensemble_amplitudes(
     coords_t = torch.as_tensor(configurations.coord, dtype=torch.float32, device=device)
     occupancies = torch.as_tensor(np.asarray(atom_array.occupancy, dtype=np.float32), device=device)
 
-    solvent = None
-    if bulk_solvent and solvent_cutoff is not None:
-        solvent = SolventModel(cutoff=solvent_cutoff, taper_width=solvent_taper_width)
-    elif bulk_solvent:
-        target = lunus_sf.geometric_solvent_fraction(
-            atom_array, atom_array.coord, unit_cell, space_group, setup.grid_shape
-        )
-        solvent = lunus_sf.calibrate_solvent(setup, coords_t[0], occupancies, target)
+    solvent = lunus_sf.build_solvent(atom_array) if bulk_solvent else None
 
     with torch.no_grad():  # generation only; nothing here needs gradients
         f_configs = lunus_sf.structure_factors(setup, coords_t, occupancies, hkl, solvent=solvent)
@@ -322,19 +301,10 @@ def compute_ensemble_amplitudes(
 
     if solvent is not None:
         # SolventModel warns only for a degenerate mask (all solvent or none), so
-        # the measured solvent occupancy and taper shell (a voxel count, reported
-        # as a fraction of the grid) are logged. Reference values on 1VME at 2.0 A
-        # (occupancy / shell of grid): the full ASU gives 0.534 / 13.4% at the
-        # defaults, chain A alone 0.770 / 7.0%. Off-range values from the same run:
-        #
-        #   cutoff 0.02, taper 0.10   0.026 / 33.8%   cutoff too low
-        #   cutoff 1.00, taper 0.10   1.000 /  0.0%   cutoff too high
-        #   cutoff 0.20, taper 0.001  0.603 /  0.1%   taper unresolved on the grid
-        #   cutoff 0.20, taper 0.50   0.144 / 60.3%   taper too wide
-        #
-        # Occupancy near 0 or 1, or a shell fraction near zero, means the mask is
-        # not working as intended. last_occupancy is set only when check_occupancy
-        # is on, SolventModel's default.
+        # the solvent occupancy and taper shell it measured on the first
+        # configuration are logged. Occupancy near 0 or 1, or a shell of almost no
+        # voxels, means the mask is not working as intended. last_occupancy is set
+        # only when check_occupancy is on, SolventModel's default.
         if solvent.last_occupancy is None:
             logger.info("Solvent mask applied; occupancy not measured (check_occupancy off)")
         else:
@@ -343,10 +313,7 @@ def compute_ensemble_amplitudes(
             logger.info(
                 f"Solvent mask: occupancy {solvent.last_occupancy:.3f}, "
                 f"taper shell {solvent.last_shell_voxels} voxels = "
-                f"{shell_fraction:.1%} of the {n_voxels} in the grid "
-                f"(cutoff {solvent.cutoff}, taper {solvent.taper_width} e/A^3). "
-                "1VME at 2.0 A with cutoff 0.20 measures occupancy 0.534 and a "
-                "13.4% shell for its full asymmetric unit."
+                f"{shell_fraction:.1%} of the {n_voxels} in the grid"
             )
 
     return hkl_np, mean_f.cpu().numpy(), diffuse.cpu().numpy()
@@ -495,8 +462,6 @@ def _process_single_row(
     device: torch.device,
     structure_options: SyntheticStructureOptions = SyntheticStructureOptions(),
     bulk_solvent: bool = False,
-    solvent_cutoff: float | None = None,
-    solvent_taper_width: float = DEFAULT_SOLVENT_TAPER_WIDTH,
     write_diffuse: bool = False,
     altlocs_as_models: bool = False,
 ) -> dict[str, Any]:
@@ -545,8 +510,6 @@ def _process_single_row(
             resolution,
             device,
             bulk_solvent=bulk_solvent,
-            solvent_cutoff=solvent_cutoff,
-            solvent_taper_width=solvent_taper_width,
         )
     except Exception as e:
         logger.error(
@@ -622,8 +585,6 @@ def process_batch(
     n_jobs: int = -1,
     structure_options: SyntheticStructureOptions = SyntheticStructureOptions(),
     bulk_solvent: bool = False,
-    solvent_cutoff: float | None = None,
-    solvent_taper_width: float = DEFAULT_SOLVENT_TAPER_WIDTH,
     write_diffuse: bool = False,
     altlocs_as_models: bool = False,
 ) -> dict[str, Any]:
@@ -657,11 +618,6 @@ def process_batch(
         Atom filters, applied after any per-row selection, and B-factor override.
     bulk_solvent
         Add a per-configuration bulk-solvent contribution and write the total set.
-    solvent_cutoff
-        Density below which a voxel is solvent, e/Å³; ``None`` calibrates it to
-        gemmi's geometric mask.
-    solvent_taper_width
-        Width of the solvent mask's smooth transition, e/Å³, for an explicit cutoff.
     write_diffuse
         Also write the diffuse intensities.
     altlocs_as_models
@@ -690,8 +646,6 @@ def process_batch(
             device=device,
             structure_options=structure_options,
             bulk_solvent=bulk_solvent,
-            solvent_cutoff=solvent_cutoff,
-            solvent_taper_width=solvent_taper_width,
             write_diffuse=write_diffuse,
             altlocs_as_models=altlocs_as_models,
         )
@@ -752,19 +706,6 @@ def parse_args() -> argparse.Namespace:
             "(Ftotal/SIGFtotal/PHIFtotal) instead of the protein set. Masks are built "
             "per configuration."
         ),
-    )
-    solvent_group.add_argument(
-        "--solvent-cutoff",
-        type=float,
-        default=None,
-        help="Density below which a voxel is solvent, e/A^3 (default: calibrated so the "
-        "mask matches the solvent fraction of gemmi's geometric mask)",
-    )
-    solvent_group.add_argument(
-        "--solvent-taper-width",
-        type=float,
-        default=DEFAULT_SOLVENT_TAPER_WIDTH,
-        help="Width of the mask's smooth transition, e/A^3, for an explicit --solvent-cutoff",
     )
 
     diffuse_group = parser.add_argument_group("Diffuse Options")
@@ -832,8 +773,6 @@ def main() -> None:
             n_jobs=args.n_jobs,
             structure_options=structure_options,
             bulk_solvent=args.simulate_solvent,
-            solvent_cutoff=args.solvent_cutoff,
-            solvent_taper_width=args.solvent_taper_width,
             write_diffuse=args.write_diffuse,
             altlocs_as_models=args.altlocs_as_models,
         )
@@ -860,8 +799,6 @@ def main() -> None:
             device=device,
             structure_options=structure_options,
             bulk_solvent=args.simulate_solvent,
-            solvent_cutoff=args.solvent_cutoff,
-            solvent_taper_width=args.solvent_taper_width,
             write_diffuse=args.write_diffuse,
             altlocs_as_models=args.altlocs_as_models,
         )

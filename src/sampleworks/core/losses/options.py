@@ -187,16 +187,8 @@ class DiffuseBraggOptions:
     bulk_solvent: str = opt(
         "off",
         help="Bulk-solvent treatment: off (score |Fprotein|) or per_conformer (a mask from "
-        "each configuration's own density)",
+        "each configuration's own atoms)",
         choices=("off", "per_conformer"),
-    )
-    solvent_cutoff: float | None = opt(
-        None,
-        help="Density below which a voxel is solvent, e/A^3 (default: calibrated to the "
-        "solvent fraction of gemmi's geometric mask)",
-    )
-    solvent_taper_width: float = opt(
-        0.10, help="Width of the solvent mask's transition, e/A^3, for an explicit cutoff"
     )
     exclude_free_reflections: bool = opt(
         False, help="Exclude the R-free test set from the Bragg residual during guidance"
