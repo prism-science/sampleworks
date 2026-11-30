@@ -233,6 +233,12 @@ STEP_SCALER_REGISTRY: dict[StepScalers, ComponentInfo] = {
         requires_loss=True,
         default_kwargs=(("step_size", 0.1),),
     ),
+    StepScalers.PROXIMAL_REFINEMENT: ComponentInfo(
+        name="proximal_refinement",
+        module_path="sampleworks.core.scalers.step_scalers.ProximalRefinementScaler",
+        requires_loss=True,
+        default_kwargs=(("step_size", 0.1),),
+    ),
 }
 
 

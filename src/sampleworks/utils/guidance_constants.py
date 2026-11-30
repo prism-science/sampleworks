@@ -43,6 +43,7 @@ class StepScalers(StrEnum):
     NO_SCALING = "no_scaling"
     DATA_SPACE_DPS = "data_space_dps"
     NOISE_SPACE_DPS = "noise_space_dps"
+    PROXIMAL_REFINEMENT = "proximal_refinement"
 
 
 class TrajectoryScalers(StrEnum):

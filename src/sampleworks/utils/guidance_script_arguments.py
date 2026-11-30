@@ -240,6 +240,9 @@ _DYNAMIC_ATTRS = [
     # pure guidance
     "step_size",
     "step_scaler_type",
+    "proximal_weight",
+    "refine_steps",
+    "proximal_noise_space",
     # fk steering
     "num_particles",
     "fk_resampling_interval",
@@ -604,6 +607,10 @@ class GuidanceConfig:
         else:
             self.step_size = job.gradient_weight
             self.step_scaler_type = args.step_scaler_type
+            if self.step_scaler_type == "proximal_refinement":
+                self.proximal_weight = args.proximal_weight
+                self.refine_steps = args.refine_steps
+                self.proximal_noise_space = args.proximal_noise_space
             self.ensemble_size = job.ensemble_size
 
     def as_dict(self) -> dict[str, Any]:
@@ -891,9 +898,33 @@ def add_pure_guidance_args(parser: argparse.ArgumentParser | GuidanceConfig):
         "--step-scaler-type",
         type=str,
         default="noisespace",
-        choices=["dataspace", "noisespace", "none"],
+        choices=["dataspace", "noisespace", "proximal_refinement", "none"],
         help="Type of step scaler to use: dataspace (DataSpaceDPSScaler), noisespace "
-        "(NoiseSpaceDPSScaler), or none (NoScalingScaler)",
+        "(NoiseSpaceDPSScaler), proximal_refinement (ProximalRefinementScaler), or none "
+        "(NoScalingScaler)",
+    )
+    add_proximal_refinement_args(parser)
+
+
+def add_proximal_refinement_args(parser: argparse.ArgumentParser | GuidanceConfig):
+    """Add the ProximalRefinementScaler's options (used with ``proximal_refinement``)."""
+    parser.add_argument(
+        "--proximal-weight",
+        type=float,
+        default=1.0,
+        help="proximal_refinement: weight λ tying LBFGS refinement to the denoised structure",
+    )
+    parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=20,
+        help="proximal_refinement: maximum LBFGS iterations per diffusion step",
+    )
+    parser.add_argument(
+        "--proximal-noise-space",
+        action="store_true",
+        default=False,
+        help="proximal_refinement: backpropagate the guidance through the model to x_t",
     )
 
 

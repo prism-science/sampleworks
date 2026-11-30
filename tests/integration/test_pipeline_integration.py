@@ -25,6 +25,7 @@ from sampleworks.core.scalers.step_scalers import (
     DataSpaceDPSScaler,
     NoiseSpaceDPSScaler,
     NoScalingScaler,
+    ProximalRefinementScaler,
 )
 from sampleworks.utils.guidance_constants import (
     StepScalers,
@@ -377,6 +378,82 @@ class TestStepScalerMatrix:
         #             = state * 0.9
         expected = _expected_direction(state.detach() * 0.9, gradient_normalization)
         assert torch.allclose(direction, expected, rtol=1e-5, atol=1e-6)
+
+    @pytest.mark.parametrize("gradient_normalization", [False, True])
+    @pytest.mark.parametrize("proximal_weight", [0.5, 5.0])
+    def test_proximal_refinement_direction_is_moreau_envelope_gradient(
+        self, proximal_weight: float, gradient_normalization: bool, device: torch.device
+    ):
+        """The direction is the gradient of the Moreau envelope of the loss at the state.
+
+        For loss = 0.5 * ||x||^2 the proximal minimizer is x* = λ x̂ / (1 + λ), so the envelope
+        gradient λ (x̂ − x*) is λ / (1 + λ) * x̂ and its value is λ / (2 (1 + λ)) * ||x̂||^2.
+        """
+        scaler = ProximalRefinementScaler(
+            proximal_weight=proximal_weight, gradient_normalization=gradient_normalization
+        )
+        torch.manual_seed(321)
+        unit_scale_state = torch.randn(10, 3, device=device)
+        state = torch.stack([unit_scale_state, 100.0 * unit_scale_state])
+        context = create_step_context_with_loss(0, state, device)
+
+        direction, loss = scaler.scale(state, context, model=None)
+
+        shrink = proximal_weight / (1 + proximal_weight)
+        expected = _expected_direction(shrink * state, gradient_normalization)
+        assert torch.allclose(direction, expected, rtol=1e-4, atol=1e-4)
+        assert torch.allclose(loss, 0.5 * shrink * state.square().sum(), rtol=1e-4)
+
+    def test_proximal_refinement_approaches_data_space_dps_for_a_stiff_tie(
+        self, device: torch.device
+    ):
+        """With a large proximal weight, refinement barely moves and the DPS gradient remains."""
+        torch.manual_seed(654)
+        state = torch.randn(2, 10, 3, device=device)
+        context = create_step_context_with_loss(0, state, device)
+
+        proximal_direction, _ = ProximalRefinementScaler(proximal_weight=1e4).scale(state, context)
+        dps_direction, _ = DataSpaceDPSScaler().scale(state, context)
+
+        assert torch.allclose(proximal_direction, dps_direction, rtol=1e-3, atol=1e-3)
+
+    def test_proximal_refinement_noise_space_differentiates_wrt_x_t(self, device: torch.device):
+        """In noise space the envelope gradient is pulled back through state = 0.9 x_t + 0.1."""
+        proximal_weight = 2.0
+        torch.manual_seed(987)
+        x_t = torch.randn(2, 10, 3, device=device, requires_grad=True)
+        state = x_t * 0.9 + 0.1
+        context = create_step_context_with_loss(0, state.detach(), device).with_metadata(
+            {"x_t": x_t}
+        )
+
+        scaler = ProximalRefinementScaler(proximal_weight=proximal_weight, noise_space=True)
+        direction, _ = scaler.scale(state, context, model=None)
+
+        envelope_gradient = proximal_weight / (1 + proximal_weight) * state.detach()
+        assert scaler.requires_gradients
+        assert torch.allclose(direction, 0.9 * envelope_gradient, rtol=1e-4, atol=1e-4)
+
+    def test_proximal_refinement_noise_space_requires_x_t_in_metadata(self, device: torch.device):
+        """Noise-space proximal refinement raises without x_t in metadata."""
+        state = torch.randn(2, 10, 3, device=device)
+        context = create_step_context_with_loss(0, state, device, include_x_t=False)
+
+        with pytest.raises(ValueError, match="x_t"):
+            ProximalRefinementScaler(noise_space=True).scale(state, context, model=None)
+
+    def test_proximal_refinement_requires_loss_context(self, device: torch.device):
+        """ProximalRefinementScaler raises error without loss context."""
+        state = torch.randn(2, 10, 3, device=device)
+        context = StepParams(
+            step_index=0,
+            total_steps=10,
+            t=torch.tensor([0.5, 0.5], device=device),
+            dt=torch.tensor([-0.1, -0.1], device=device),
+        )
+
+        with pytest.raises(ValueError, match="missing loss"):
+            ProximalRefinementScaler().scale(state, context, model=None)
 
     @pytest.mark.parametrize("scaler_type", get_all_step_scalers(), ids=lambda s: s.value)
     def test_scaler_scale_returns_correct_shapes(
@@ -854,6 +931,42 @@ class TestGuidanceEffectivenessMock:
         assert torch.isfinite(torch.as_tensor(result.final_state)).all()
         assert result.trajectory is not None
         assert len(result.trajectory) == 5
+
+    @pytest.mark.parametrize("noise_space", [False, True], ids=["dataspace", "noisespace"])
+    def test_pure_guidance_with_proximal_refinement_guides_every_step(
+        self, noise_space: bool, device: torch.device
+    ):
+        """The EDM sampler runs the proximal scaler in both spaces on a differentiable model."""
+        atom_array = build_test_atom_array(
+            chain_ids=["A"] * 4, res_ids=[1, 2, 3, 4], atom_names=["N", "CA", "C", "O"]
+        )
+        case = MismatchCase(
+            id="identical_topology",
+            description="Model and structure share all four atoms.",
+            model_atom_array=atom_array.copy(),
+            struct_atom_array=atom_array,
+            expected_n_common=4,
+            expected_has_mismatch=False,
+        )
+        sampler = AF3EDMSampler(
+            EDMSamplerConfig(device=device, augmentation=False, align_to_input=False)
+        )
+        trajectory_scaler = create_trajectory_scaler_from_type(
+            TrajectoryScalers.PURE_GUIDANCE, ensemble_size=2, num_steps=4
+        )
+
+        result = trajectory_scaler.sample(
+            structure={"asym_unit": atom_array, "metadata": {"id": "proximal"}},
+            model=MismatchCaseWrapper(case, device=device),
+            sampler=sampler,
+            step_scaler=ProximalRefinementScaler(refine_steps=5, noise_space=noise_space),
+            loss_function=MockGradientLossFunction(),
+            num_particles=1,
+        )
+
+        assert torch.isfinite(torch.as_tensor(result.final_state)).all()
+        assert result.losses is not None
+        assert all(loss is not None and loss >= 0 for loss in result.losses)
 
 
 class TestNumericalStabilityMock:

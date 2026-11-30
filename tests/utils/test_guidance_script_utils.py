@@ -16,6 +16,7 @@ from sampleworks.core.scalers.step_scalers import (
     DataSpaceDPSScaler,
     NoiseSpaceDPSScaler,
     NoScalingScaler,
+    ProximalRefinementScaler,
 )
 from sampleworks.utils.guidance_constants import GuidanceType
 from sampleworks.utils.guidance_script_arguments import GuidanceConfig, JobResult
@@ -608,6 +609,26 @@ def test_build_step_scaler_takes_pure_guidance_step_size_and_type(
     assert isinstance(scaler, expected_type)
     assert scaler.step_size == 0.25
     assert scaler.gradient_normalization is True
+
+
+def test_build_step_scaler_builds_proximal_refinement_from_its_flags():
+    """``--step-scaler-type proximal_refinement`` carries its own options into the scaler."""
+    args = _guidance_config("boltz2", "pure_guidance")
+    args.step_size = 0.25
+    args.step_scaler_type = "proximal_refinement"
+    args.gradient_normalization = True
+    args.proximal_weight = 2.0
+    args.refine_steps = 5
+    args.proximal_noise_space = True
+
+    scaler = _build_step_scaler(args)
+
+    assert isinstance(scaler, ProximalRefinementScaler)
+    assert scaler.step_size == 0.25
+    assert scaler.gradient_normalization is True
+    assert scaler.proximal_weight == 2.0
+    assert scaler.refine_steps == 5
+    assert scaler.requires_gradients is True
 
 
 def test_build_step_scaler_none_type_applies_no_guidance():

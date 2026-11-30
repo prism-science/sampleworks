@@ -174,6 +174,26 @@ class TestFromCliUnified:
         assert config.step_size == 0.5
         assert config.step_scaler_type == "dataspace"
 
+    def test_guidance_specific_args_proximal_refinement(self):
+        argv = [
+            "--model",
+            "boltz1",
+            "--guidance-type",
+            "pure_guidance",
+            "--step-scaler-type",
+            "proximal_refinement",
+            "--proximal-weight",
+            "2.0",
+            "--refine-steps",
+            "5",
+            "--proximal-noise-space",
+        ] + COMMON_ARGS
+        config = GuidanceConfig.from_cli(argv)
+        assert config.step_scaler_type == "proximal_refinement"
+        assert config.proximal_weight == 2.0
+        assert config.refine_steps == 5
+        assert config.proximal_noise_space is True
+
 
 class TestFromCliLegacyScripts:
     """Test from_cli() when model/guidance_type are pre-set (legacy script pattern)."""

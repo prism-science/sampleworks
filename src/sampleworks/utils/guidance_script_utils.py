@@ -35,6 +35,7 @@ from sampleworks.core.scalers.step_scalers import (
     DataSpaceDPSScaler,
     NoiseSpaceDPSScaler,
     NoScalingScaler,
+    ProximalRefinementScaler,
 )
 from sampleworks.eval.occupancy_utils import (
     extract_protein_and_occupancy,
@@ -684,7 +685,7 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
     ------
     ValueError
         If ``args.guidance_type`` is unknown, or ``step_scaler_type`` is not one of
-        ``"dataspace"``, ``"noisespace"`` or ``"none"``.
+        ``"dataspace"``, ``"noisespace"``, ``"proximal_refinement"`` or ``"none"``.
     """
     guidance_type = args.guidance_type
     # TODO: unify step_size and guidance_weight, no need for both of them now
@@ -706,6 +707,14 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
         return NoiseSpaceDPSScaler(
             step_size=step_size,
             gradient_normalization=args.gradient_normalization,
+        )
+    if step_scaler_type == "proximal_refinement":
+        return ProximalRefinementScaler(
+            step_size=step_size,
+            proximal_weight=args.proximal_weight,
+            refine_steps=args.refine_steps,
+            gradient_normalization=args.gradient_normalization,
+            noise_space=args.proximal_noise_space,
         )
     if step_scaler_type == "none":
         return NoScalingScaler()

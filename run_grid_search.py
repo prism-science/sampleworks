@@ -24,6 +24,7 @@ from sampleworks.utils.guidance_script_arguments import (
     add_latent_opt_args,
     add_loss_args,
     add_loss_selection_args,
+    add_proximal_refinement_args,
     DEFAULT_LOSS_TYPE,
     GuidanceConfig,
     JobConfig,
@@ -907,9 +908,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--step-scaler-type",
         type=str,
         default="noisespace",
-        choices=["dataspace", "noisespace", "none"],
+        choices=["dataspace", "noisespace", "proximal_refinement", "none"],
         help="Type of step scaler to use (pure guidance only)",
     )
+    add_proximal_refinement_args(parser)
     parser.add_argument(
         "--gradient-normalization",
         action="store_true",
