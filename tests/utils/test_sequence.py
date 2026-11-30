@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from biotite.structure import get_residue_count
 from sampleworks.utils.atom_array_utils import make_normalized_atom_id, parse_structure
 from sampleworks.utils.sequence import (
     align_sequences,
@@ -468,16 +469,22 @@ def _assert_backbone_pairs_same_residues(structure: dict, model_sequence: str) -
 
 
 def test_inferred_override_pairs_model_with_unresolved_residues(resources_dir: Path):
-    """Without --sequence, a CIF's entity_poly sequence still pairs atoms across its gaps.
+    """Without --sequence, a CIF's entity_poly_seq sequence still pairs atoms across its gaps.
 
     Loaded as guidance loads it, without atomworks adding the unresolved residues back.
     """
     structure = parse_structure(resources_dir / "5I09" / "5I09_prediction.cif")
-    stated_sequence = structure["chain_info"]["A"]["processed_entity_canonical_sequence"]
+    atom_array = structure["asym_unit"]
+    resolved_residue_count = get_residue_count(atom_array[..., atom_array.chain_id == "A"])
 
-    overridden = apply_sequence_override(structure, infer_sequence_override(structure))
+    inferred = infer_sequence_override(structure)
 
-    _assert_backbone_pairs_same_residues(overridden, stated_sequence)
+    assert inferred is not None
+    # atomworks copies entity_poly.pdbx_seq_one_letter_code_can into this key verbatim.
+    assert inferred == structure["chain_info"]["A"]["unprocessed_entity_canonical_sequence"]
+    assert len(inferred) > resolved_residue_count
+    overridden = apply_sequence_override(structure, inferred)
+    _assert_backbone_pairs_same_residues(overridden, inferred)
 
 
 def test_no_inferred_override_without_entity_poly(structure_5i09_density: dict):

@@ -818,7 +818,7 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
         "chain, in the structure's chain order: SEQ:SEQ, or one FASTA record per chain. Ligands "
         "keep their definitions from the structure. The structure predictor receives this "
         "sequence, so unmodeled regions are generated. Defaults to the sequences stated in the "
-        "structure file's entity_poly category when it has unresolved residues.",
+        "structure file's entity_poly_seq category when it has unresolved residues.",
     )
     parser.add_argument(
         "--deposit-cif",

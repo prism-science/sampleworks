@@ -540,8 +540,8 @@ def infer_sequence_override(structure: dict[str, Any]) -> str | None:
     """Return the file's own protein sequences when a protein chain has unresolved residues.
 
     Every model wrapper generates the full ``processed_entity_canonical_sequence`` of each
-    chain, so when the structure file states a sequence longer than its resolved residues,
-    the input and model atom arrays only pair correctly after
+    chain, so when the structure file states a sequence (its entity_poly_seq category) longer
+    than its resolved residues, the input and model atom arrays only pair correctly after
     :func:`apply_sequence_override` places each resolved residue in that sequence.
 
     Parameters
@@ -559,12 +559,14 @@ def infer_sequence_override(structure: dict[str, Any]) -> str | None:
     """
     protein_chain_info = {
         chain_id: info
-        for chain_id, info in (structure.get("chain_info") or {}).items()
+        for chain_id, info in structure["chain_info"].items()
         if info["chain_type"].is_protein()
     }
     atom_array = structure["asym_unit"]
-    # atomworks sets "unprocessed_entity_canonical_sequence" only for sequences it read from
-    # the entity_poly category rather than from the resolved residues.
+    # The unprocessed key only marks that atomworks read the file's entity_poly
+    # (it is "" if the file does not have an entity_poly).
+    # It then takes the processed sequence from entity_poly_seq, which also lists unresolved
+    # residues.
     gapped_chain_ids = [
         chain_id
         for chain_id, info in protein_chain_info.items()
