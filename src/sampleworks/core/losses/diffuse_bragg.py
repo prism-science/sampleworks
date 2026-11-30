@@ -63,13 +63,9 @@ from sampleworks.synthetic.synthetic_utils import resolve_mtz_column
 
 
 if TYPE_CHECKING:
-    from lunus.sf import IsotropicBackground
+    from lunus.sf import IsotropicBackground, SolventModel
 
 
-# Taper width for an explicit solvent cutoff, in the cutoff's own units (e/A^3; the
-# mask thresholds blurred density), as in generate_synthetic_sf_lunus. The cutoff
-# itself is calibrated by default; see prepare().
-DEFAULT_SOLVENT_TAPER_WIDTH = 0.10
 # Retained-reflection thresholds, as in StructureFactorLossFunction: the fraction
 # catches an R-free convention mismatch, the count a reflection set too small to guide.
 _MIN_RETAINED_REFLECTION_FRACTION = 0.75
@@ -328,17 +324,9 @@ class DiffuseBraggLossFunction:
     bulk_solvent
         ``"off"`` (default) scores ``|Fprotein|``; ``"per_conformer"`` adds a
         bulk-solvent contribution from a mask built on each configuration's own
-        density, giving ``|Ftotal|``. Named as in ``StructureFactorLossFunction``;
-        lunus has no single-mask ``"combined"`` mode.
-    solvent_cutoff, solvent_taper_width
-        Density below which a voxel is solvent, and the width of the mask's smooth
-        transition. Both are in e/Å³ because the mask thresholds the blurred
-        density itself, not a distance from atoms. ``None`` (default) calibrates
-        the cutoff in :meth:`prepare` so the mask calls the same fraction of the
-        cell solvent as gemmi's geometric mask on the reference configuration, with
-        the taper set to half the cutoff, lunus's convention; the matched cutoff is
-        not a constant across systems or B-factor conventions. An explicit cutoff
-        uses ``solvent_taper_width``.
+        atoms (:func:`lunus_sf.build_solvent`), giving ``|Ftotal|``. Named as in
+        ``StructureFactorLossFunction``; lunus has no single-mask ``"combined"``
+        mode.
     exclude_free_reflections
         If True, leave the R-free test set out of the Bragg residual, so the Bragg
         term scores the working set only. The test set is still evaluated, and
@@ -389,8 +377,6 @@ class DiffuseBraggLossFunction:
         normalize: bool = True,
         fit_scale: bool = True,
         bulk_solvent: str = "off",
-        solvent_cutoff: float | None = None,
-        solvent_taper_width: float = DEFAULT_SOLVENT_TAPER_WIDTH,
         exclude_free_reflections: bool = False,
         free_flag_column: str | None = None,
         test_set_value: int = 1,
@@ -413,16 +399,8 @@ class DiffuseBraggLossFunction:
                 f"bulk_solvent must be one of {valid_bulk_solvent_modes}, got {bulk_solvent!r}."
             )
         self.bulk_solvent = LunusBulkSolventMode(bulk_solvent)
-        self.solvent_cutoff = solvent_cutoff
-        # A given cutoff is used as is; None is calibrated in prepare(), which has
-        # the grid and the reference configuration the calibration needs.
-        self._solvent = None
-        if self.bulk_solvent == LunusBulkSolventMode.PER_CONFORMER and solvent_cutoff is not None:
-            # Inline: lunus.sf loads submodules on first access (PEP 562), so this
-            # loads solvent_torch only when a mask is requested.
-            from lunus.sf import SolventModel
-
-            self._solvent = SolventModel(cutoff=solvent_cutoff, taper_width=solvent_taper_width)
+        # Built in prepare(): the solvent mask needs the atoms.
+        self._solvent: SolventModel | None = None
         self.current_time: float | None = None
 
         # Validate the weight against the targets now, not on first evaluation.
@@ -683,8 +661,9 @@ class DiffuseBraggLossFunction:
                 "gradient. Raise the ensemble size, or set bragg_weight=1.0 to score "
                 "Bragg alone."
             )
+        reference_atom_array = loss_inputs.to_atom_array()
         self.setup = lunus_sf.build_setup(
-            loss_inputs.to_atom_array(),
+            reference_atom_array,
             self.unit_cell,
             self.space_group.hm,
             self.resolution or self._highest_resolution(),
@@ -700,19 +679,13 @@ class DiffuseBraggLossFunction:
             else torch.as_tensor(self._diffuse_index, device=device)
         )
 
-        # Recalibrated on every prepare(): the matched cutoff belongs to the topology
-        # and grid prepared here, and prepare() may be re-run for different inputs.
-        if self.bulk_solvent == LunusBulkSolventMode.PER_CONFORMER and self.solvent_cutoff is None:
-            reference = loss_inputs.to_atom_array()
-            target = lunus_sf.geometric_solvent_fraction(
-                reference, reference.coord, self.unit_cell, self.space_group, self.setup.grid_shape
-            )
-            self._solvent = lunus_sf.calibrate_solvent(
-                self.setup,
-                torch.as_tensor(reference.coord, dtype=torch.float32, device=device),
-                torch.ones(reference.array_length(), device=device),
-                target,
-            )
+        # Rebuilt on every prepare(): the mask belongs to the topology prepared
+        # here, and prepare() may be re-run for different inputs.
+        self._solvent = (
+            lunus_sf.build_solvent(reference_atom_array)
+            if self.bulk_solvent == LunusBulkSolventMode.PER_CONFORMER
+            else None
+        )
 
         if self._bragg is not None and self._bragg_mask is not None:
             self._bragg_fobs_t = torch.as_tensor(
@@ -721,8 +694,8 @@ class DiffuseBraggLossFunction:
             self._bragg_mask_t = torch.as_tensor(self._bragg_mask, device=device)
 
         if self._diffuse is not None:
-            # Inline for the same reason as SolventModel above: loads aniso_torch
-            # only when the diffuse term is scored.
+            # Inline: lunus.sf loads submodules on first access (PEP 562), so this
+            # loads aniso_torch only when the diffuse term is scored.
             from lunus.sf import IsotropicBackground
 
             # Shell thickness is d* of (1,1,1), the convention to_aniso uses.
@@ -938,8 +911,6 @@ def build_diffuse_bragg_loss(
         normalize=options.normalize,
         fit_scale=options.fit_scale,
         bulk_solvent=options.bulk_solvent,
-        solvent_cutoff=options.solvent_cutoff,
-        solvent_taper_width=options.solvent_taper_width,
         exclude_free_reflections=options.exclude_free_reflections,
         free_flag_column=options.free_flag_column,
         test_set_value=options.test_set_value,

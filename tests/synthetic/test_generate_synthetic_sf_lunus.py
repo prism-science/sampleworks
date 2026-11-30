@@ -10,6 +10,7 @@ Thresholds come from values measured on 6B8X (P 31 2 1, 3011 polymer atoms) at
 SFcalculator's memory scales with the reflection count.
 """
 
+import re
 from pathlib import Path
 
 import gemmi
@@ -17,7 +18,7 @@ import numpy as np
 import pytest
 import torch
 from atomworks.io.transforms.atom_array import remove_waters
-from biotite.structure import AtomArrayStack, stack
+from biotite.structure import AtomArray, AtomArrayStack, stack
 from sampleworks.synthetic.synthetic_utils import atomarray_to_gemmi, rfree_flags
 from sampleworks.utils.atom_array_utils import keep_amino_acids, keep_polymer
 
@@ -25,7 +26,6 @@ from sampleworks.utils.atom_array_utils import keep_amino_acids, keep_polymer
 pytest.importorskip("lunus.sf", reason="lunus[sf] not installed")
 
 # Below the guard: the generator imports lunus.sf at module scope.
-from sampleworks.core.forward_models.xray import lunus_sf
 from sampleworks.synthetic.generate_synthetic_sf_lunus import (
     compute_ensemble_amplitudes,
     dataset_from_bragg_amplitudes,
@@ -400,58 +400,28 @@ class TestMTZWriters:
 
 
 class TestSolvent:
-    """The bulk-solvent mask, calibrated against gemmi's geometric mask by default."""
+    """The bulk-solvent mask, built from the structure's atoms."""
 
-    def test_calibrated_cutoff_reproduces_the_geometric_fraction(
-        self, polymer_6b8x, crystal_6b8x, cpu_device
-    ):
-        from lunus.sf import compute_density, mask_occupancy, symmetrize_sum
+    def test_bulk_solvent_changes_the_low_resolution_amplitudes(
+        self,
+        polymer_6b8x: AtomArray,
+        crystal_6b8x: tuple[gemmi.UnitCell, gemmi.SpaceGroup],
+        cpu_device: torch.device,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Bulk solvent moves the low-resolution amplitudes far more than the rest.
 
-        atom_array = polymer_6b8x
-        cell, spacegroup = crystal_6b8x
-        setup = lunus_sf.build_setup(atom_array, cell, spacegroup.hm, 2.2, device=cpu_device)
-        target = lunus_sf.geometric_solvent_fraction(
-            atom_array, atom_array.coord, cell, spacegroup, setup.grid_shape
-        )
-        coords = torch.as_tensor(atom_array.coord, dtype=torch.float32)
-        occupancies = torch.as_tensor(np.asarray(atom_array.occupancy, dtype=np.float32))
-
-        solvent = lunus_sf.calibrate_solvent(setup, coords, occupancies, target)
-
-        density = symmetrize_sum(
-            compute_density(
-                coords @ setup.frac_matrix.T,
-                setup.element_idx,
-                occupancies,
-                setup.atom_A,
-                setup.atom_lam,
-                setup.elem_offsets,
-                setup.atom_radius_ang,
-                setup.grid_shape,
-                setup.orth_matrix,
-                setup.taper_width,
-            ),
-            setup.grid_ops,
-        )
-        occupancy = float(
-            mask_occupancy(solvent.build_mask(density, setup.orth_matrix, pipeline_blur=setup.blur))
-        )
-        # Measured on 6B8X: gemmi's mask calls 0.625 of the cell solvent.
-        assert target == pytest.approx(0.625, abs=0.005)
-        assert occupancy == pytest.approx(target, abs=0.002)
-        assert solvent.taper_width == pytest.approx(0.5 * solvent.cutoff)
-
-    def test_generator_calibrates_by_default_and_changes_the_amplitudes(
-        self, polymer_6b8x, crystal_6b8x, cpu_device, caplog
-    ):
+        The solvent term is the transform of a smooth mask, damped by its own
+        B-factor, so it fades with resolution.
+        """
         atom_array = polymer_6b8x
         cell, spacegroup = crystal_6b8x
         coords = atom_array.coord[None]
 
-        _, without, _ = _amplitudes(
+        hkl, without, _ = _amplitudes(
             atom_array, coords, cell, spacegroup, cpu_device, resolution=CROSS_ENGINE_RESOLUTION
         )
-        _, calibrated, _ = _amplitudes(
+        _, with_solvent, _ = _amplitudes(
             atom_array,
             coords,
             cell,
@@ -459,18 +429,14 @@ class TestSolvent:
             cpu_device,
             resolution=CROSS_ENGINE_RESOLUTION,
             bulk_solvent=True,
-        )
-        _, explicit, _ = _amplitudes(
-            atom_array,
-            coords,
-            cell,
-            spacegroup,
-            cpu_device,
-            resolution=CROSS_ENGINE_RESOLUTION,
-            bulk_solvent=True,
-            solvent_cutoff=0.20,
         )
 
-        assert "Solvent cutoff calibrated" in caplog.text
-        assert not np.allclose(np.abs(calibrated), np.abs(without))
-        assert not np.allclose(np.abs(calibrated), np.abs(explicit))
+        logged_occupancy = re.search(r"Solvent mask: occupancy ([0-9.]+),", caplog.text)
+        assert logged_occupancy is not None, "the generator did not log the solvent occupancy"
+        # gemmi's geometric solvent mask gives 0.634 for the same atoms.
+        assert float(logged_occupancy.group(1)) == pytest.approx(0.640, abs=0.01)
+
+        spacing = cell.calculate_d_array(hkl)
+        change = np.abs(np.abs(with_solvent) - np.abs(without)) / np.abs(without).mean()
+        # A loose bound: the measured ratio is above 100.
+        assert np.median(change[spacing > 8.0]) > 10.0 * np.median(change[spacing < 3.0])
