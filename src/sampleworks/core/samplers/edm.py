@@ -240,12 +240,12 @@ class AF3EDMSampler:
 
         self.check_schedule(schedule)
 
-        t_hat = schedule.t_hat[step_index]  # ty: ignore[unresolved-attribute] (accessible after check_schedule)
-        dt = schedule.dt[step_index]  # ty: ignore[unresolved-attribute]
-        sigma_tm = schedule.sigma_tm[step_index]  # ty: ignore[unresolved-attribute]
+        t_hat = schedule.t_hat[step_index]  # ty: ignore[missing-attribute] (accessible after check_schedule)
+        dt = schedule.dt[step_index]  # ty: ignore[missing-attribute]
+        sigma_tm = schedule.sigma_tm[step_index]  # ty: ignore[missing-attribute]
         eps_scale = self.config.noise_scale * torch.sqrt(t_hat**2 - sigma_tm**2)
 
-        total_steps = len(schedule.sigma_t)  # ty: ignore[unresolved-attribute] (this will be accessible due to the check above)
+        total_steps = len(schedule.sigma_t)  # ty: ignore[missing-attribute] (this will be accessible due to the check above)
 
         return StepParams(
             step_index=step_index,
