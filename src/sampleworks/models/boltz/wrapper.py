@@ -774,14 +774,14 @@ class Boltz2Wrapper:
 
             if self.model.use_templates:
                 if self.model.is_template_compiled:
-                    template_module = self.model.template_module._orig_mod
+                    template_module = cast(Any, self.model.template_module)._orig_mod
                 else:
                     template_module = self.model.template_module
 
                 z = z + template_module(z, features, pair_mask, use_kernels=self.model.use_kernels)
 
             if self.model.is_msa_compiled:
-                msa_module = self.model.msa_module._orig_mod
+                msa_module = cast(Any, self.model.msa_module)._orig_mod
             else:
                 msa_module = self.model.msa_module
 
