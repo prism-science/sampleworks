@@ -25,7 +25,8 @@ def _run_steps(wrapper, features, num_steps: int, seed: int = 42):
 
     for i in range(num_steps):
         context = sampler.get_context_for_step(i, schedule)
-        t = context.t.to(device)  # ty: ignore[unresolved-attribute]
+        assert isinstance(context.t, torch.Tensor)
+        t = context.t.to(device)
         state = wrapper.step(state, t, features=features)
 
     return state

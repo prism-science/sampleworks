@@ -105,7 +105,7 @@ class BondGeometryLoss:
         self._bond_atom_a, self._bond_atom_b, self._bond_lengths = self._build_bonds(
             atom_array, device
         )
-        self._collision_distances = self._build_collision_distances()
+        self._collision_distances = self._build_collision_distances(self._radii)
         self._scored_pairs = self._build_scored_pairs(len(atom_array), device)
 
     # ================================ topology (built once) ================================
@@ -149,15 +149,20 @@ class BondGeometryLoss:
         bond_lengths = self._radii[atom_a] + self._radii[atom_b]
         return atom_a, atom_b, bond_lengths
 
-    def _build_collision_distances(self) -> Tensor:
+    def _build_collision_distances(self, radii: Tensor) -> Tensor:
         """The [n_atoms, n_atoms] matrix of minimum non-clashing distances (covalent-radii sums).
 
         Entry (i, j) is the sum of atom i's and atom j's covalent radii; two non-bonded atoms closer
         than this (plus ``clash_padding``) are overlapping.
+
+        Parameters
+        ----------
+        radii
+            Covalent radius of each atom, shape [n_atoms].
         """
         # radius_i + radius_j for every pair: a column plus a row vector broadcasts to [n, n].
-        radius_column = self._radii.unsqueeze(1)  # [n, 1]
-        radius_row = self._radii.unsqueeze(0)  # [1, n]
+        radius_column = radii.unsqueeze(1)  # [n, 1]
+        radius_row = radii.unsqueeze(0)  # [1, n]
         return radius_column + radius_row
 
     def _build_scored_pairs(self, n_atoms: int, device) -> Tensor:
