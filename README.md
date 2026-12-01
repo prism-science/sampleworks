@@ -1,13 +1,15 @@
 # Sampleworks
 
+> [!WARNING]
 > This repository is under active development. Please always use the latest version. If you encounter any problems, please [create an issue on GitHub](https://github.com/prism-science/sampleworks/issues) and include: the PDB ID, the CIF file you used, your density map(s), and log information.
 
+> [!NOTE]
 > We would welcome contributions from the community. We are most interested in:
+>
+> - new ModelWrappers for additional structure prediction models (especially smaller models which may be more steerable)
+> - fast, differentiable modules to allow guidance from other experimental data modalities besides X-ray electron density.
 
-- new ModelWrappers for additional structure prediction models (especially smaller models which may be more steerable)
-- fast, differentiable modules to allow guidance from other experimental data modalities besides X-ray electron density.
-
-**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://diffuse.science/posts/sampleworks/) for an introduction.
+**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://prismscience.org/research/sampleworks-new-capabilities-for-structure-predictors) or [initial paper](https://thestacks.org/publications/sampleworks-release) for an introduction.
 
 ## Why sampleworks?
 
@@ -254,6 +256,17 @@ real_space_density:
     resolution: 1.8
 bond_geometry:
   weight: 5.0e-5
+```
+
+A `weight_schedule` phases a loss in over the guided steps: its weight is off before `start`,
+rises linearly to full at `end`, and stays full after (fractions of the guided steps, 0 at the
+first and 1 at the last; `start == end` switches it on in one step). Adding this to the
+`bond_geometry` entry above turns it on for the last 40% of guided steps only:
+
+```yaml
+  weight_schedule:
+    start: 0.6
+    end: 1.0
 ```
 
 `ccd_bounds` and `molprobity` are the two structure-quality terms of DEER-guided Boltz-2
