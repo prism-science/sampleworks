@@ -5,10 +5,12 @@ import numpy as np
 import pytest
 import torch
 from biotite.structure import AtomArray, AtomArrayStack
-from sampleworks.core.losses.ccd_bounds import CCDBoundsLossFunction
+from sampleworks.core.losses.ccd_bounds import CCDBoundsLossFunction, component_bounds
 from sampleworks.core.losses.protocol import LossInputs, PreparableLossFunctionProtocol
 from sampleworks.core.losses.registry import build_single_loss, LossBuildContext
 from sampleworks.utils.guidance_constants import Losses
+
+from tests.losses.loss_input_helpers import renumber_with_insertion_codes
 
 
 @pytest.fixture(scope="module")
@@ -89,3 +91,30 @@ def test_a_broken_peptide_bond_is_penalized_by_its_excess_length(protein_1vme):
     pulled[first.array_length() :] += 2.0 * direction
 
     assert score(loss, pulled) - score(loss, dipeptide.coord) > 1.5
+
+
+def test_insertion_codes_do_not_break_peptide_junctions(protein_1vme):
+    renumbered = renumber_with_insertion_codes(protein_1vme, residue=40, count=2)
+    rng = np.random.default_rng(2)
+    noisy = protein_1vme.coord + rng.normal(scale=0.3, size=protein_1vme.coord.shape)
+
+    expected = score(prepared_loss(protein_1vme), noisy)
+
+    assert score(prepared_loss(renumbered), noisy) == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("res_name", ["PHE", "TYR"])
+def test_ring_flip_merging_keeps_every_aromatic_ring_bond_tight(res_name):
+    ring = {"CG", "CD1", "CD2", "CE1", "CE2", "CZ"}
+    template = component_bounds(res_name)
+    assert template is not None
+    names, bounds = template
+
+    ring_bond_upper = [
+        upper
+        for (i, j), upper, is_bond in zip(bounds.pairs, bounds.upper, bounds.is_bond, strict=True)
+        if is_bond and {names[i], names[j]} <= ring
+    ]
+
+    assert len(ring_bond_upper) == 6
+    assert max(ring_bond_upper) < 1.5  # aromatic C-C is 1.39 A; a 1-4 ring pair is 2.8 A

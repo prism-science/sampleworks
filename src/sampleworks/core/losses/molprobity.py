@@ -36,9 +36,11 @@ import biotite.structure as struc
 import biotite.structure.info as info
 import numpy as np
 import torch
-from jaxtyping import Float, Int
+from jaxtyping import Bool, Float, Int
 from loguru import logger
 from torch import Tensor
+
+from sampleworks.utils.atom_array_utils import follows_in_chain
 
 
 if TYPE_CHECKING:
@@ -224,14 +226,6 @@ def _residue_atoms(atom_array: AtomArray, start: int, stop: int) -> dict[str, in
     return {str(name): start + k for k, name in enumerate(atom_array.atom_name[start:stop])}
 
 
-def _is_bonded_successor(atom_array: AtomArray, previous: int, current: int) -> bool:
-    """Whether the residue starting at ``current`` follows the one at ``previous`` in its chain."""
-    return bool(
-        atom_array.chain_id[previous] == atom_array.chain_id[current]
-        and atom_array.res_id[current] - atom_array.res_id[previous] == 1
-    )
-
-
 @dataclass(frozen=True)
 class RamachandranSites:
     """Atoms and table of every residue with a defined phi and psi.
@@ -290,9 +284,9 @@ def ramachandran_sites(atom_array: AtomArray) -> RamachandranSites:
     atoms, previous_ca, table = [], [], []
     for k in range(1, len(residues) - 1):
         before, here, after = residues[k - 1], residues[k], residues[k + 1]
-        bonded = _is_bonded_successor(
+        bonded = follows_in_chain(
             atom_array, residue_starts[k - 1], residue_starts[k]
-        ) and _is_bonded_successor(atom_array, residue_starts[k], residue_starts[k + 1])
+        ) and follows_in_chain(atom_array, residue_starts[k], residue_starts[k + 1])
         needed = {"C", "CA"} <= before.keys() and {"N", "CA", "C"} <= here.keys() and "N" in after
         if not (bonded and needed and res_names[k] in _amino_acids()):
             continue
@@ -344,20 +338,24 @@ class ClashTopology:
         Atom-array indices of the counted heavy atoms (no solvent), shape [n_heavy].
     radii
         Van der Waals radius of each, in Angstrom, shape [n_heavy].
-    chain, residue
-        Chain index and residue number of each, shape [n_heavy]; residue numbers rather than
-        positions so that a gap in the model does not count as adjacency.
-    disulfide_sulfur
-        Whether each is a cysteine SG, shape [n_heavy].
+    residue
+        Position of each atom's residue in the atom array, shape [n_heavy].
+    follows_previous
+        Whether each residue directly follows the one before it in its chain, so that a chain
+        break or a numbering gap does not count as adjacency, shape [n_residues].
+    explicit_bonds
+        Counted-atom index pairs, first below second, bonded in the atom array's own ``bonds``
+        (disulfides, covalent ligand links), which residue adjacency does not cover,
+        shape [n_bonds, 2].
     polar
         Whether each is a nitrogen or oxygen, shape [n_heavy].
     """
 
     atoms: Int[Tensor, " n_heavy"]
     radii: Float[Tensor, " n_heavy"]
-    chain: Int[Tensor, " n_heavy"]
     residue: Int[Tensor, " n_heavy"]
-    disulfide_sulfur: Tensor
+    follows_previous: Bool[Tensor, " n_residues"]
+    explicit_bonds: Int[Tensor, "n_bonds 2"]
     polar: Tensor
 
 
@@ -378,17 +376,45 @@ def clash_topology(atom_array: AtomArray, device: torch.device | str) -> ClashTo
     """
     heavy = (atom_array.element != "H") & ~struc.filter_solvent(atom_array)
     radii = np.array([info.vdw_radius_single(element) or 1.7 for element in atom_array.element])
-    chain_index = np.unique(atom_array.chain_id, return_inverse=True)[1]
-    disulfide_sulfur = (atom_array.res_name == "CYS") & (atom_array.atom_name == "SG")
+    residue = struc.get_residue_positions(atom_array, np.arange(len(atom_array)))
+    residue_starts = struc.get_residue_starts(atom_array)
+    follows_previous = [False] + [
+        follows_in_chain(atom_array, previous, current)
+        for previous, current in itertools.pairwise(residue_starts)
+    ]
     polar = np.isin(atom_array.element, ("N", "O"))
     return ClashTopology(
         atoms=torch.as_tensor(np.flatnonzero(heavy), device=device),
         radii=torch.as_tensor(radii[heavy], dtype=torch.float32, device=device),
-        chain=torch.as_tensor(chain_index[heavy], device=device),
-        residue=torch.as_tensor(atom_array.res_id[heavy], device=device),
-        disulfide_sulfur=torch.as_tensor(disulfide_sulfur[heavy], device=device),
+        residue=torch.as_tensor(residue[heavy], device=device),
+        follows_previous=torch.as_tensor(follows_previous, dtype=torch.bool, device=device),
+        explicit_bonds=torch.as_tensor(explicit_heavy_bonds(atom_array, heavy), device=device),
         polar=torch.as_tensor(polar[heavy], device=device),
     )
+
+
+def explicit_heavy_bonds(atom_array: AtomArray, heavy: np.ndarray) -> np.ndarray:
+    """Pairs of counted atoms bonded in the atom array's own ``bonds``.
+
+    Parameters
+    ----------
+    atom_array
+        Topology whose ``bonds``, if set, are read.
+    heavy
+        Boolean mask of the counted atoms, shape [n_atoms].
+
+    Returns
+    -------
+    np.ndarray
+        Indices into the counted atoms, each row in ascending order, shape [n_bonds, 2]; empty
+        when ``bonds`` is not set.
+    """
+    if atom_array.bonds is None:
+        return np.empty((0, 2), dtype=np.int64)
+    pairs = atom_array.bonds.as_array()[:, :2].astype(np.int64)  # [n_bonds, 2]: atom indices
+    pairs = pairs[heavy[pairs].all(axis=1)]
+    counted_index = np.cumsum(heavy) - 1  # position among counted atoms; valid where heavy
+    return np.sort(counted_index[pairs], axis=1)
 
 
 def close_pairs(
@@ -511,11 +537,15 @@ class MolProbityLossFunction:
         # Pairs past this overlap contribute < sigmoid(-5) and are not worth tracking.
         reach = 2 * topology.radii.max() - CLASH_OVERLAP + 5 * CLASH_WIDTH
         i, j = close_pairs(positions, reach, self.clash_chunk_size)
-        near_in_sequence = (topology.chain[i] == topology.chain[j]) & (
-            (topology.residue[i] - topology.residue[j]).abs() <= 1
-        )
-        disulfide = topology.disulfide_sulfur[i] & topology.disulfide_sulfur[j]
-        keep = ~near_in_sequence & ~disulfide
+        residue_i, residue_j = topology.residue[i], topology.residue[j]
+        neighbors = ((residue_i - residue_j).abs() == 1) & topology.follows_previous[
+            torch.maximum(residue_i, residue_j)
+        ]
+        near_in_sequence = (residue_i == residue_j) | neighbors
+        n_heavy = len(topology.atoms)
+        bonds = topology.explicit_bonds
+        bonded = torch.isin(i * n_heavy + j, bonds[:, 0] * n_heavy + bonds[:, 1])
+        keep = ~near_in_sequence & ~bonded
         if self.skip_polar_pairs:
             keep &= ~(topology.polar[i] & topology.polar[j])
         i, j = i[keep], j[keep]

@@ -37,6 +37,8 @@ from rdkit import Chem
 from rdkit.Chem.rdDistGeom import GetMoleculeBoundsMatrix
 from torch import Tensor
 
+from sampleworks.utils.atom_array_utils import follows_in_chain
+
 
 if TYPE_CHECKING:
     from biotite.structure import AtomArray
@@ -143,13 +145,14 @@ def component_bounds(res_name: str) -> tuple[tuple[str, ...], DistanceBounds] | 
     -------
     tuple[tuple[str, ...], DistanceBounds] | None
         Heavy-atom names, and bounds whose pair indices refer to that name tuple; ``None`` if the
-        CCD lacks the component, RDKit cannot sanitize it, or it has fewer than two heavy atoms.
+        CCD lacks the component or its coordinates, RDKit cannot sanitize it, or it has fewer
+        than two heavy atoms.
     """
     try:
         component = info.residue(res_name)
         mol = to_mol(component, explicit_hydrogen=True)
         Chem.SanitizeMol(mol)
-    except (KeyError, Chem.rdchem.MolSanitizeException) as error:
+    except (KeyError, ValueError, Chem.rdchem.MolSanitizeException) as error:
         logger.warning(f"No CCD distance bounds for residue {res_name!r}: {error}")
         return None
 
@@ -197,21 +200,26 @@ def _merge_equivalent_bounds(
 ) -> None:
     """Widen each pair's window to cover its image under swapping equivalent atoms.
 
-    Modifies ``lower`` and ``upper`` in place.
+    A residue's equivalent pairs are swapped together, as one ring flip swaps both CD and CE
+    pairs; swapping one alone would map ring bonds onto 1-4 pairs. Modifies ``lower`` and
+    ``upper`` in place.
     """
     position = {name: index for index, name in enumerate(names)}
+    swap = {
+        position[name]: position[partner]
+        for pair in _EQUIVALENT_ATOMS.get(res_name, ())
+        for name, partner in (pair, pair[::-1])
+        if pair[0] in position and pair[1] in position
+    }
+    if not swap:
+        return
     pair_index = {
         frozenset((a, b)): k for k, (a, b) in enumerate(zip(first.tolist(), second.tolist()))
     }
-    for name_a, name_b in _EQUIVALENT_ATOMS.get(res_name, ()):
-        if name_a not in position or name_b not in position:
-            continue
-        a, b = position[name_a], position[name_b]
-        swap = {a: b, b: a}
-        for key, k in pair_index.items():
-            image = pair_index[frozenset(swap.get(atom, atom) for atom in key)]
-            lower[k] = lower[image] = min(lower[k], lower[image])
-            upper[k] = upper[image] = max(upper[k], upper[image])
+    for key, k in pair_index.items():
+        image = pair_index[frozenset(swap.get(atom, atom) for atom in key)]
+        lower[k] = lower[image] = min(lower[k], lower[image])
+        upper[k] = upper[image] = max(upper[k], upper[image])
 
 
 def _residue_bounds(atom_array: AtomArray, start: int, stop: int) -> DistanceBounds | None:
@@ -246,9 +254,7 @@ def _peptide_junction_bounds(
     for previous, current, stop in zip(
         residue_starts[:-2], residue_starts[1:-1], residue_starts[2:], strict=True
     ):
-        same_chain = atom_array.chain_id[previous] == atom_array.chain_id[current]
-        adjacent = atom_array.res_id[current] - atom_array.res_id[previous] == 1
-        if not (same_chain and adjacent):
+        if not follows_in_chain(atom_array, previous, current):
             continue
         before = {
             str(name): previous + k for k, name in enumerate(atom_array.atom_name[previous:current])
