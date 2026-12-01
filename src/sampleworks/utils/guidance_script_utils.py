@@ -79,22 +79,22 @@ from sampleworks.utils.sequence import apply_sequence_override
 try:
     from sampleworks.models.boltz.wrapper import Boltz1Wrapper, Boltz2Wrapper
 except ImportError:
-    Boltz1Wrapper = None  # ty:ignore[invalid-assignment]
+    Boltz1Wrapper = None
     logger.warning("Failed to import Boltz, hopefully you're running a different model")
 try:
     from sampleworks.models.protenix.wrapper import ProtenixWrapper
 except ImportError:
-    ProtenixWrapper = None  # ty:ignore[invalid-assignment]
+    ProtenixWrapper = None
     logger.warning("Failed to import Protenix, hopefully you're running a different model")
 try:
     from sampleworks.models.rf3.wrapper import RF3Wrapper
 except ImportError:
-    RF3Wrapper = None  # ty:ignore[invalid-assignment]
+    RF3Wrapper = None
     logger.warning("Failed to import RF3, hopefully you're running a different model")
 try:
     from sampleworks.models.protpardelle.wrapper import ProtpardelleWrapper
 except (ImportError, OSError):  # OSError can arise from a missing model_params directory
-    ProtpardelleWrapper = None  # ty:ignore[invalid-assignment]
+    ProtpardelleWrapper = None
     logger.warning(
         "Failed to import Protpardelle, hopefully you're running a different model. "
         "If you intended to use Protpardelle, please additionally check that the "
@@ -104,7 +104,7 @@ except (ImportError, OSError):  # OSError can arise from a missing model_params 
 try:
     from sampleworks.models.bioemu2.wrapper import BioEmu2Wrapper
 except ImportError:
-    BioEmu2Wrapper = None  # ty:ignore[invalid-assignment]
+    BioEmu2Wrapper = None
     logger.warning("Failed to import BioEmu2, hopefully you're running a different model")
 
 from sampleworks.utils.torch_utils import try_gpu
