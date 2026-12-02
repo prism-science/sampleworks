@@ -1,7 +1,43 @@
 """Shared input builders for loss tests."""
 
+import biotite.structure as struc
+import numpy as np
 import torch
+from biotite.structure import AtomArray
 from sampleworks.utils.elements import elements_to_scattering_indices
+
+
+def renumber_with_insertion_codes(atom_array: AtomArray, residue: int, count: int) -> AtomArray:
+    """Copy of ``atom_array`` numbered as if ``count`` residues were inserted after ``residue``.
+
+    The ``count`` residues after the one at position ``residue`` take its ``res_id`` with
+    insertion codes A, B, ...; later residues of its chain shift down by ``count``. The
+    sequence and coordinates are unchanged, so any loss should score the copy identically.
+
+    Parameters
+    ----------
+    atom_array
+        Structure to renumber.
+    residue
+        Position (0-based, in array order) of the residue the insertions follow.
+    count
+        Number of residues to give insertion codes.
+
+    Returns
+    -------
+    AtomArray
+        Renumbered copy.
+    """
+    renumbered = atom_array.copy()
+    position = struc.get_residue_positions(renumbered, np.arange(len(renumbered)))  # [n_atoms]
+    anchor = np.flatnonzero(position == residue)[0]
+    same_chain = renumbered.chain_id == renumbered.chain_id[anchor]
+    offset = position - residue  # residues after the anchor, counted from 1
+    inserted = same_chain & (offset >= 1) & (offset <= count)
+    renumbered.res_id[inserted] = renumbered.res_id[anchor]
+    renumbered.ins_code[inserted] = np.array([chr(ord("A") + k - 1) for k in offset[inserted]])
+    renumbered.res_id[same_chain & (offset > count)] -= count
+    return renumbered
 
 
 def build_scattering_indices(atom_array, device: torch.device) -> torch.Tensor:

@@ -916,6 +916,32 @@ def make_normalized_atom_id(
     return np.array([f"{chain_to_idx[c]}_{s}_{a}" for c, s, a in zip(chain_id, seq_pos, atom_name)])
 
 
+def follows_in_chain(atom_array: AtomArray, previous: int, current: int) -> bool:
+    """Whether the residue starting at ``current`` directly follows the one at ``previous``.
+
+    Insertion codes (the letters in 52, 52A, 52B, 53) number residues inserted after a
+    ``res_id``, so a direct successor in the same chain has either the next ``res_id`` or the
+    same ``res_id`` with a different insertion code. Any larger step is a chain break.
+
+    Parameters
+    ----------
+    atom_array
+        Structure the two residues belong to.
+    previous, current
+        Indices of the first atom of each residue, ``previous`` first in array order.
+
+    Returns
+    -------
+    bool
+        True if the two residues are consecutive in their chain.
+    """
+    if atom_array.chain_id[previous] != atom_array.chain_id[current]:
+        return False
+    step = atom_array.res_id[current] - atom_array.res_id[previous]
+    inserted = step == 0 and atom_array.ins_code[current] != atom_array.ins_code[previous]
+    return bool(step == 1 or inserted)
+
+
 @overload
 def filter_to_common_atoms(
     *arrays: AtomArray | AtomArrayStack,

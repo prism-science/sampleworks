@@ -1,13 +1,15 @@
 # Sampleworks
 
+> [!WARNING]
 > This repository is under active development. Please always use the latest version. If you encounter any problems, please [create an issue on GitHub](https://github.com/prism-science/sampleworks/issues) and include: the PDB ID, the CIF file you used, your density map(s), and log information.
 
+> [!NOTE]
 > We would welcome contributions from the community. We are most interested in:
+>
+> - new ModelWrappers for additional structure prediction models (especially smaller models which may be more steerable)
+> - fast, differentiable modules to allow guidance from other experimental data modalities besides X-ray electron density.
 
-- new ModelWrappers for additional structure prediction models (especially smaller models which may be more steerable)
-- fast, differentiable modules to allow guidance from other experimental data modalities besides X-ray electron density.
-
-**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://diffuse.science/posts/sampleworks/) for an introduction.
+**Sampleworks** is a Python framework for integrating generative biomolecular structure models with experimental data. Read our [blog post](https://prismscience.org/research/sampleworks-new-capabilities-for-structure-predictors) or [initial paper](https://thestacks.org/publications/sampleworks-release) for an introduction.
 
 ## Why sampleworks?
 
@@ -209,6 +211,8 @@ readiness table, and [docs/IT_OPT_TESTING.md](docs/IT_OPT_TESTING.md) for how to
 | `structure_factor`             | Fit to structure-factor amplitudes from an MTZ                         | `--mtzfile`, `--expcolumns`, `--resolution`, `--bulk-solvent`, `--scattering-factor-mode`, ... |
 | `diffuse_bragg`                | Fit to Bragg amplitudes and anisotropic diffuse intensities (lunus.sf) | `--bragg-target`, `--diffuse-target`, `--bragg-weight`, `--resolution`, ...                    |
 | `bond_geometry`                | Bond-length and steric-clash penalty; combine with a data loss         | `--bond-tolerance`, `--clash-padding`, `--bond-power`                                          |
+| `ccd_bounds`                   | Distances outside CCD (RDKit) bounds; combine with a data loss         | `--bond-buffer`, `--angle-buffer`, `--clash-buffer`                                            |
+| `molprobity`                   | Soft MolProbity score; combine with a data loss                        | `--outlier-softness`, `--skip-polar-pairs`, `--clash-chunk-size`                               |
 
 ```bash
 sampleworks-guidance --model boltz2 --guidance-type pure_guidance \
@@ -252,6 +256,41 @@ real_space_density:
     resolution: 1.8
 bond_geometry:
   weight: 5.0e-5
+```
+
+A `weight_schedule` phases a loss in over the guided steps: its weight is off before `start`,
+rises linearly to full at `end`, and stays full after (fractions of the guided steps, 0 at the
+first and 1 at the last; `start == end` switches it on in one step). Adding this to the
+`bond_geometry` entry above turns it on for the last 40% of guided steps only:
+
+```yaml
+  weight_schedule:
+    start: 0.6
+    end: 1.0
+```
+
+`ccd_bounds` and `molprobity` are the two structure-quality terms of DEER-guided Boltz-2
+(Kao, Meiler & Mchaourab, bioRxiv 2026.10.29.762916), and like `bond_geometry` they score no
+data. `ccd_bounds` is a linear flat-bottom penalty on every intra-residue distance (bonds, 1-3
+pairs, and a floor on other pairs) and the peptide junction, outside RDKit's bounds for the CCD
+component widened by the buffers. `molprobity` keeps the form and weights of the MolProbity score
+with soft heavy-atom versions of its clashscore, rotamer outliers, and Ramachandran outliers; it
+has no bond-length or angle term, so pair it with `ccd_bounds` or `bond_geometry` when bonds can
+stretch. With `real_space_density` at weight 1.0 in noise-space `pure_guidance`, `ccd_bounds` at
+`8e-3` (default buffers) or `3e-3` (buffers `0.05`) and `molprobity` at `0.1` give coordinate
+gradients about the size of `bond_geometry` at `1e-2`:
+
+```yaml
+real_space_density:
+  weight: 1.0
+  loss_options:
+    density: 1vme.ccp4
+    resolution: 1.8
+ccd_bounds:
+  weight: 3.0e-3
+  loss_options:
+    bond_buffer: 0.05
+    angle_buffer: 0.05
 ```
 
 ## Grid Search
