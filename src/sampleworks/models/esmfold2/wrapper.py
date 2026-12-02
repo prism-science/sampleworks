@@ -183,6 +183,8 @@ def compute_esmfold2_trunk(
             tok_mask=token_mask,
             total_steps=max(1, loops + 1),
         )
+        del z_init, lm_z, msa_inputs, a, b
+
         z = model.parcae_readout(z)
         z = model.parcae_coda(z, pair_attention_mask=pair_mask)
 
