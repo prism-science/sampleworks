@@ -1,8 +1,6 @@
 """Standard ESMFold2 conditioning supports native denoising."""
 
 import copy
-import os
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -12,15 +10,15 @@ pytest.importorskip("esm.models.esmfold2.model", reason="ESMFold2 not installed"
 
 import numpy as np
 import torch
+from esm.models.esmc.config import EsmcConfig
+from esm.models.esmfold2.config import EsmFold2Config
+from esm.models.esmfold2.model import EsmFold2Model
 from esm.models.esmfold2.processor import _seed_context
-from huggingface_hub import constants, hf_hub_download, snapshot_download
-from huggingface_hub.errors import LocalEntryNotFoundError
-from huggingface_hub.utils import reset_sessions
 from sampleworks.models.esmfold2.structure_processing import (
     ESMFold2InputBuilderBlockLogs,
     structure_to_esmfold2_input,
 )
-from sampleworks.models.esmfold2.wrapper import ESMFold2Wrapper, ESMFold2WrapperConfig
+from sampleworks.models.esmfold2.wrapper import ESMFold2Wrapper
 from sampleworks.utils.atom_reconciler import AtomReconciler
 
 
@@ -29,58 +27,35 @@ pytest_plugins = ["tests.models.esmfold2.structure_fixtures"]
 
 
 @pytest.fixture(scope="module")
-def esmfold2_cpu_wrapper() -> Iterator[ESMFold2Wrapper]:
-    """Load an ESMFold2 wrapper from cached files for explicitly enabled tests.
+def esmfold2_cpu_wrapper() -> ESMFold2Wrapper:
+    """A small ESMFold2 model with seeded, random weights on CPU.
 
-    Set ``SAMPLEWORKS_TEST_ESMFOLD2_WEIGHTS=1`` to enable these tests. They require
-    approximately **26.3 GB** of model weights and the 0.42 GB CCD. Both must already be
-    in the Hugging Face cache.
-
-    Download the required files from the repository root with offline mode disabled::
-
-        pixi run -e esmfold2-dev hf download biohub/ESMFold2 --include '*.json' '*.safetensors'
-        pixi run -e esmfold2-dev hf download biohub/ESMFold2 ccd.pkl
-
-    This fixture uses ``local_files_only=True`` and enables Hugging Face offline
-    mode throughout the tests to prevent downloads. Missing files cause a test
-    failure. The original offline setting is restored during fixture cleanup.
-
-    Yields
-    ------
-    ESMFold2Wrapper
-        Standard checkpoint on CPU with its language model in FP32.
+    The model has 29 million parameters (116MB of weights).
     """
-    if os.environ.get("SAMPLEWORKS_TEST_ESMFOLD2_WEIGHTS") != "1":
-        pytest.skip(
-            "Set SAMPLEWORKS_TEST_ESMFOLD2_WEIGHTS=1 to run with predownloaded "
-            "ESMFold2 weights (tens of GB) and CCD. These tests never download them."
-        )
+    esmc_config = EsmcConfig(hidden_size=64, num_attention_heads=4, num_hidden_layers=2)
+    config = EsmFold2Config(
+        esmc_config=esmc_config,
+        lm_d_model=esmc_config.hidden_size,
+        lm_num_layers=esmc_config.num_hidden_layers,
+        lm_mask_pct=0.1,
+        folding_trunk_num_hidden_layers=1,
+        parcae_num_coda_layers=1,
+        lm_encoder={"num_hidden_layers": 1},
+        atom_encoder={"num_hidden_layers": 1},
+        structure_head={
+            "diffusion_module": {"token_num_blocks": 1, "atom_encoder": {"num_hidden_layers": 1}}
+        },
+        confidence_head={"num_hidden_layers": 1},
+        num_diffusion_samples=1,
+    )
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("HF_HUB_OFFLINE", "1")
-        patch.setattr(constants, "HF_HUB_OFFLINE", True)
-        reset_sessions()
-        try:
-            try:
-                checkpoint = snapshot_download("biohub/ESMFold2", local_files_only=True)
-                hf_hub_download("biohub/ESMFold2", "ccd.pkl", local_files_only=True)
-                wrapper = ESMFold2Wrapper.from_config(
-                    ESMFold2WrapperConfig(
-                        checkpoint_path=checkpoint, device="cpu", esmc_precision="fp32"
-                    )
-                )
-            except (LocalEntryNotFoundError, FileNotFoundError) as exc:
-                pytest.fail(
-                    "ESMFold2 weight tests were enabled, but required cached files are missing. "
-                    f"Predownload the complete biohub/ESMFold2 checkpoint and CCD. {exc}",
-                    pytrace=False,
-                )
-            yield wrapper
-        finally:
-            reset_sessions()
+    # Restore the caller's random states after initializing both model components.
+    with _seed_context(0):
+        model = EsmFold2Model(config).eval().requires_grad_(False)
+
+    return ESMFold2Wrapper(model)
 
 
-@pytest.mark.slow
 def test_featurize_matches_native_conditioning(
     esmfold2_cpu_wrapper: ESMFold2Wrapper, short_structure: dict[str, Any]
 ):
@@ -179,7 +154,6 @@ def test_featurize_matches_native_conditioning(
     )
 
 
-@pytest.mark.slow
 def test_featurize_calls_are_independent(
     esmfold2_cpu_wrapper: ESMFold2Wrapper,
     short_structure: dict[str, Any],
@@ -215,7 +189,6 @@ def test_featurize_calls_are_independent(
         torch.testing.assert_close(first.features[name], saved.features[name], rtol=0, atol=0)
 
 
-@pytest.mark.slow
 def test_featurize_is_reproducible_with_fixed_seed(
     esmfold2_cpu_wrapper: ESMFold2Wrapper, short_structure: dict[str, Any]
 ):
