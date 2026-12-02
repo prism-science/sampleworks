@@ -35,24 +35,41 @@ from tests.losses.conftest import DiffuseBraggTargets
 
 pytest.importorskip("lunus.sf", reason="lunus[sf] not installed")
 
-# Deliberately unmarked: these need neither a GPU nor model weights, and the module
-# runs in well under a minute on CPU. Marking it would hide the only coverage of the
-# ensemble terms from `pixi run -e <env> tests`.
+# Deliberately unmarked: these need neither a GPU nor model weights, and marking the
+# module would hide the only coverage of the ensemble terms from `pixi run -e <env> tests`.
 
 
-def prepared_loss(targets: DiffuseBraggTargets, atom_array, weight, **kwargs):
+def prepared_loss(
+    targets: DiffuseBraggTargets, atom_array, weight, fit_scale: bool = False, **kwargs
+):
     """A loss on both ensemble targets at ``bragg_weight=weight``, prepared on ``atom_array``.
 
     Prepared the way the sampling loop does it, through single-conformer
-    ``LossInputs``. Keyword arguments go to ``DiffuseBraggLossFunction``.
+    ``LossInputs``. ``fit_scale`` is off unless asked for: the targets are on the
+    model's absolute scale, so only ``TestScaleFit`` needs the fit. Other keyword
+    arguments go to ``DiffuseBraggLossFunction``.
     """
     from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
     loss_function = DiffuseBraggLossFunction(
-        bragg_target=targets.bragg, diffuse_target=targets.diffuse, bragg_weight=weight, **kwargs
+        bragg_target=targets.bragg,
+        diffuse_target=targets.diffuse,
+        bragg_weight=weight,
+        fit_scale=fit_scale,
+        **kwargs,
     )
     loss_function.prepare(LossInputs.from_atom_array(atom_array, ensemble_size=1), device="cpu")
     return loss_function
+
+
+@pytest.fixture(scope="module")
+def solvent_targets(diffuse_bragg_targets: DiffuseBraggTargets) -> DiffuseBraggTargets:
+    """The targets generated with bulk solvent, in the fields ``prepared_loss`` reads."""
+    return replace(
+        diffuse_bragg_targets,
+        bragg=diffuse_bragg_targets.bragg_solvent,
+        diffuse=diffuse_bragg_targets.diffuse_solvent,
+    )
 
 
 def score(loss_function, atom_array, coords, requires_grad=False):
@@ -477,50 +494,117 @@ class TestBulkSolvent:
         fresh_loss, _ = score(fresh, subset, subset_coords)
         assert reprepared_loss.item() == pytest.approx(fresh_loss.item(), rel=1e-6)
 
-    def test_per_conformer_solvent_changes_the_bragg_term(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, diffuse_bragg_losses
-    ):
-        """A solvent contribution changes |Ftotal| relative to |Fprotein| under gradient."""
-        atom_array, coords = diffuse_bragg_ensemble
-        with_solvent = prepared_loss(
-            diffuse_bragg_targets, atom_array, 1.0, bulk_solvent="per_conformer"
-        )
-
-        loss_off, _ = score(diffuse_bragg_losses[1.0], atom_array, coords)
-        loss_on, x = score(with_solvent, atom_array, coords, requires_grad=True)
-        loss_on.backward()
-
-        assert torch.isfinite(loss_on)
-        assert not torch.isclose(loss_on, loss_off)
-        assert x.grad is not None and torch.isfinite(x.grad).all()
-
     @pytest.mark.parametrize("weight", [1.0, 0.0, 0.5])
-    def test_recovers_solvent_targets(self, diffuse_bragg_ensemble, diffuse_bragg_targets, weight):
+    def test_recovers_solvent_targets(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        solvent_targets: DiffuseBraggTargets,
+        weight: float,
+    ) -> None:
         """Targets generated with bulk solvent are recovered by the loss's own mask.
 
         The generator and the loss each build the mask from the atoms they are
         given, so a ~0 loss here shows the two agree, and the
         ``bulk_solvent="off"`` loss fits the same targets far worse. The analogue
-        of ``test_combined_fits_ftotal_column`` for the SFC loss.
+        of ``test_combined_fits_ftotal_column`` for the SFC loss. The gradient
+        through the mask stays finite.
         """
-        from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
-
         atom_array, coords = diffuse_bragg_ensemble
-        inputs = LossInputs.from_atom_array(atom_array, ensemble_size=1)
+        losses = {
+            mode: prepared_loss(solvent_targets, atom_array, weight, bulk_solvent=mode)
+            for mode in ("per_conformer", "off")
+        }
 
-        def loss(bulk_solvent: str) -> float:
-            loss_function = DiffuseBraggLossFunction(
-                bragg_target=diffuse_bragg_targets.bragg_solvent,
-                diffuse_target=diffuse_bragg_targets.diffuse_solvent,
-                bragg_weight=weight,
-                bulk_solvent=bulk_solvent,
+        with_solvent, x = score(losses["per_conformer"], atom_array, coords, requires_grad=True)
+        with_solvent.backward()
+        without, _ = score(losses["off"], atom_array, coords)
+
+        assert with_solvent.item() < 1e-6
+        assert without.item() > 1e3 * max(with_solvent.item(), 1e-12)
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# Scale fitting
+# ---------------------------------------------------------------------------
+
+
+class TestScaleFit:
+    """``fit_scale`` puts each term's calc on its target's scale before the residual."""
+
+    TARGET_SCALE = 2.0  # overall factor applied to the target amplitudes and intensities
+
+    @pytest.mark.parametrize(
+        ("weight", "bulk_solvent"), [(1.0, "off"), (1.0, "per_conformer"), (0.0, "off")]
+    )
+    def test_fit_scale_absorbs_rescaled_targets(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        solvent_targets: DiffuseBraggTargets,
+        tmp_path: Path,
+        weight: float,
+        bulk_solvent: str,
+    ) -> None:
+        """The true ensemble scored against its own targets times ``TARGET_SCALE``.
+
+        Without the fit the whole scale mismatch stays in the loss; with it nearly
+        all of it is absorbed, for either term and with or without bulk solvent.
+        """
+        atom_array, coords = diffuse_bragg_ensemble
+        targets = solvent_targets if bulk_solvent == "per_conformer" else diffuse_bragg_targets
+        rescaled_paths = {}
+        for term in ("bragg", "diffuse"):
+            dataset = rs.read_mtz(str(getattr(targets, term)))
+            column = (
+                resolve_mtz_column(dataset, rs.StructureFactorAmplitudeDtype())
+                if term == "bragg"
+                else "ID"
             )
-            loss_function.prepare(inputs, device="cpu")
-            return score(loss_function, atom_array, coords)[0].item()
+            dataset[column] = dataset[column] * self.TARGET_SCALE
+            rescaled_paths[term] = tmp_path / f"{term}_rescaled.mtz"
+            dataset.write_mtz(str(rescaled_paths[term]))
+        rescaled_targets = replace(targets, **rescaled_paths)
 
-        with_solvent, without = loss("per_conformer"), loss("off")
-        assert with_solvent < 1e-6
-        assert without > 1e3 * max(with_solvent, 1e-12)
+        loss_by_fit_scale = {}
+        for fit_scale in (False, True):
+            loss_function = prepared_loss(
+                rescaled_targets, atom_array, weight, fit_scale=fit_scale, bulk_solvent=bulk_solvent
+            )
+            loss_by_fit_scale[fit_scale] = score(loss_function, atom_array, coords)[0].item()
+
+        assert loss_by_fit_scale[True] < 0.01 * loss_by_fit_scale[False], (
+            f"fitted scales should absorb the x{self.TARGET_SCALE} target scale, but the loss "
+            f"is {loss_by_fit_scale[True]:.3e} against {loss_by_fit_scale[False]:.3e} without"
+        )
+
+    def test_scale_fit_runs_when_first_call_is_under_no_grad(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+    ) -> None:
+        """The Bragg scale fit works when the first loss call is under ``torch.no_grad()``.
+
+        The first call fits the scaling model with an optimizer that backpropagates
+        through its own residual, so it needs autograd even when the caller has
+        turned gradients off. Guidance does make such a call: latent optimization
+        scores each denoised sample under ``no_grad``. If the fit stopped enabling
+        gradients for itself, that call would raise or leave the scales unfitted.
+
+        A later call with gradients on must still reach the coordinates, since the
+        fitted scales are held as constants and only the structure factors carry
+        the gradient.
+        """
+        atom_array, coords = diffuse_bragg_ensemble
+        loss_function = prepared_loss(diffuse_bragg_targets, atom_array, 1.0, fit_scale=True)
+
+        with torch.no_grad():
+            assert torch.isfinite(score(loss_function, atom_array, coords)[0])
+        loss, x = score(loss_function, atom_array, coords, requires_grad=True)
+        loss.backward()
+
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert x.grad.abs().max() > 0
 
 
 # ---------------------------------------------------------------------------

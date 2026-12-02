@@ -213,7 +213,11 @@ class DiffuseBraggOptions:
         None, help="High-resolution limit (dmin) in Angstroms (default: the targets' own)"
     )
     normalize: bool = opt(True, help="Normalize each term by its target's squared norm")
-    fit_scale: bool = opt(True, help="Fit and detach an overall scale before the residual")
+    fit_scale: bool = opt(
+        True,
+        help="Fit and detach each term's scale before the residual: resolution-binned "
+        "scales for Bragg, and/or one scalar for diffuse",
+    )
     bulk_solvent: str = opt(
         "off",
         help="Bulk-solvent treatment: off (score |Fprotein|) or per_conformer (a mask from "

@@ -77,6 +77,7 @@ from lunus.sf import (
     grid_shape_for_resolution,
     orth_matrix,
     SolventModel,
+    SolventParts,
     structure_factors_batch,
 )
 from lunus.sf.cell_utils import recommended_blur
@@ -402,9 +403,10 @@ def structure_factors(
     hkl: Int[torch.Tensor, "n_refl 3"],
     *,
     solvent: SolventModel | None = None,
+    return_parts: bool = False,
     use_checkpoint: bool = False,
     compile_core: bool = True,
-) -> Complex[torch.Tensor, "n_configs n_refl"]:
+) -> Complex[torch.Tensor, "n_configs n_refl"] | SolventParts:
     """Compute ``F(hkl)`` for a batch of configurations.
 
     Thin wrapper over ``lunus.sf.structure_factors_batch``: converts Cartesian
@@ -428,6 +430,9 @@ def structure_factors(
         A ``lunus.sf.SolventModel`` from :func:`build_solvent`, or None for no
         bulk solvent. Applied per configuration: each member gets a mask from its
         own atoms, which is what a diffuse observable requires.
+    return_parts
+        Also return the components of ``F_total`` for ``BraggScaler`` to fit the
+        solvent scaling. Requires ``solvent``.
     use_checkpoint
         Recompute each configuration's grid density during backward instead of
         retaining it. Peak memory becomes flat in ``n_configs`` for ~2.4x the
@@ -437,15 +442,18 @@ def structure_factors(
 
     Returns
     -------
-    torch.Tensor
+    torch.Tensor or SolventParts
         Complex ``F(hkl)``, shape ``[n_configs, n_refl]``. Pass to
-        ``lunus.sf.mean_and_diffuse`` for the ensemble observables.
+        ``lunus.sf.mean_and_diffuse`` for the ensemble observables. If
+        ``return_parts``, ``SolventParts`` consists of three such tensors:
+        ``F_total``, ``F_protein`` and ``F_mask``.
 
     Raises
     ------
     ValueError
         If ``coords`` is not 3-dimensional, its atom count disagrees with the
-        setup's, or it is on a different device from the setup.
+        setup's, it is on a different device from the setup, or ``return_parts``
+        is set without ``solvent``.
     """
     if coords.ndim != 3:
         raise ValueError(
@@ -484,6 +492,7 @@ def structure_factors(
         compile_core=compile_core,
         use_checkpoint=use_checkpoint,
         solvent=solvent,
+        return_parts=return_parts,
     )
 
 
@@ -503,7 +512,7 @@ def build_solvent(atom_array: AtomArray) -> SolventModel:
       hydrogens, and rises with the fraction of atoms that are hydrogen.
 
     The ``set_atoms`` call follows lunus ``docs/solvent-design.md`` for biotite
-    ``AtomArray`` (lunus tag sf-for-stacks-2026-11-22).
+    ``AtomArray`` (lunus tag sf-for-stacks-2026-12-01).
 
     Parameters
     ----------
