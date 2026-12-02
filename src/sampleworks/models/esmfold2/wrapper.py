@@ -69,15 +69,12 @@ class ESMFold2WrapperConfig:
         Precision for the ESMC language-model backbone, configured separately
         from the folding model. Defaults to the native FP8 setting; use
         ``"fp32"`` for CPU execution.
-    revision
-        Optional Hugging Face revision for the folding checkpoint.
     """
 
     checkpoint_path: str | Path = "biohub/ESMFold2"
     device: str | torch.device = "cuda"
     dtype: torch.dtype | None = None
     esmc_precision: Literal["fp8", "bf16", "fp32"] = "fp8"
-    revision: str | None = None
 
 
 def compute_esmfold2_trunk(
@@ -226,7 +223,6 @@ class ESMFold2Wrapper:
             device=torch.device(config.device),
             dtype=config.dtype,
             esmc_precision=config.esmc_precision,
-            revision=config.revision,
         )
         model.eval()
         model.requires_grad_(False)
