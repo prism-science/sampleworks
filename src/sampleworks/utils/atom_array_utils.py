@@ -171,6 +171,7 @@ def parse_structure(path: str | Path, extra_fields: list[str] | None = None) -> 
         Path(path),
         hydrogen_policy="remove",
         add_missing_atoms=False,
+        add_bond_types_from_struct_conn=["covale", "disulf"],
         ccd_mirror_path=None,
         extra_fields=extra_fields,
     )

@@ -1,17 +1,20 @@
 """Tests for atom_array_utils module."""
 
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, AtomArrayStack, stack
+from biotite.structure import AtomArray, AtomArrayStack, BondType, stack
 from biotite.structure.filter import filter_polymer
 from biotite.structure.info.groups import amino_acid_names
+from biotite.structure.io.pdbx import CIFFile
 from sampleworks.utils.atom_array_utils import (
     filter_to_common_atoms,
     keep_amino_acids,
     keep_polymer,
     make_normalized_atom_id,
+    parse_structure,
     remove_atoms_with_any_nan_coords,
     remove_hydrogens,
     select_altloc,
@@ -23,6 +26,30 @@ from tests.utils.atom_array_builders import build_test_atom_array
 
 
 STANDARD_AA_NAMES = frozenset(amino_acid_names())
+
+
+@pytest.mark.parametrize("connection_type", ["disulf", "covale"])
+def test_parse_structure_preserves_declared_disulfide_bonds(
+    resources_dir: Path, tmp_path: Path, connection_type: str
+):
+    """Preserve all three crambin disulfides under either CIF connection label."""
+    structure_path = resources_dir / "1CRN" / "1CRN.cif"
+    if connection_type == "covale":
+        cif = CIFFile.read(structure_path)
+        cif.block["struct_conn"]["conn_type_id"] = ["covale"] * 3
+        structure_path = tmp_path / "1CRN_covale.cif"
+        cif.write(structure_path)
+
+    atoms = parse_structure(structure_path)["asym_unit"]
+    sulfur_atoms = atoms[:, (atoms.res_name == "CYS") & (atoms.atom_name == "SG")]
+    assert np.all(sulfur_atoms.chain_id == "A")
+    bonds = sulfur_atoms.bonds.as_array()
+    residue_pairs = {
+        tuple(sorted((sulfur_atoms.res_id[first], sulfur_atoms.res_id[second])))
+        for first, second, _ in bonds
+    }
+    assert residue_pairs == {(3, 40), (4, 32), (16, 26)}
+    assert np.all(bonds[:, 2] == BondType.SINGLE)
 
 
 class TestSelectAltlocBasic:
