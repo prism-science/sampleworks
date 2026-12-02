@@ -398,6 +398,22 @@ class TestFilterToCommonAtoms:
         with pytest.raises(TypeError, match="must be AtomArray or AtomArrayStack"):
             filter_to_common_atoms(array, cast(Any, None))
 
+    def test_inserted_residue_not_paired_with_its_predecessor(self):
+        """Residue 52A pairs only with 52A, not with residue 52 in the other array."""
+        with_insertion = build_test_atom_array(
+            chain_ids=["A", "A"], res_ids=[52, 52], atom_names=["CA", "CA"]
+        )
+        with_insertion.ins_code = np.array(["", "A"])
+        without_insertion = build_test_atom_array(chain_ids=["A"], res_ids=[52], atom_names=["CA"])
+
+        (filtered_with, filtered_without), (idx_with, idx_without) = filter_to_common_atoms(
+            with_insertion, without_insertion, return_indices=True
+        )
+
+        assert filtered_with.array_length() == filtered_without.array_length() == 1
+        assert idx_with.tolist() == [0]
+        assert idx_without.tolist() == [0]
+
     def test_preserves_coordinates(self, atom_array_partial_overlap):
         """Test that coordinates are preserved for common atoms."""
         # TODO filter_to_common_atoms now returns a tuple of AtomArrayStack
