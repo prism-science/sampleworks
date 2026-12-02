@@ -1,6 +1,7 @@
 """Standard ESMFold2 conditioning supports native denoising."""
 
 import copy
+import random
 from typing import Any
 
 import pytest
@@ -54,6 +55,25 @@ def esmfold2_cpu_wrapper() -> ESMFold2Wrapper:
         model = EsmFold2Model(config).eval().requires_grad_(False)
 
     return ESMFold2Wrapper(model)
+
+
+@pytest.mark.parametrize("seed", [-1, 2**32])
+def test_featurize_rejects_invalid_seed_without_changing_random_states(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper, short_structure: dict[str, Any], seed: int
+):
+    """An out-of-range seed raises without changing Python, NumPy, or PyTorch randomness."""
+    # Keep the test isolated even if the invalid call changes a random state.
+    with _seed_context(123):
+        python_state = random.getstate()
+        numpy_state = np.random.get_state(legacy=False)
+        torch_state = torch.random.get_rng_state().clone()
+
+        with pytest.raises(ValueError):
+            esmfold2_cpu_wrapper.featurize(short_structure, seed=seed)
+
+        assert random.getstate() == python_state
+        np.testing.assert_equal(np.random.get_state(legacy=False), numpy_state)
+        assert torch.equal(torch.random.get_rng_state(), torch_state)
 
 
 def test_featurize_matches_native_conditioning(
