@@ -678,6 +678,11 @@ class StructureFactorLossFunction:
         from Phenix-style analytic initialization; later calls warm-start from the scales
         the previous call left and run ``_SCALE_UPDATE_STEPS`` steps.
 
+        Note that under FK steering each particle's warm-start fit starts from the previous
+        particle's scaling factors, so its loss technically depends on the scoring order.
+        Fitting from scratch on every call removes that dependence at roughly 4x run time,
+        with no significant change in R-work or R-free across 12 single-chain PDB entries.
+
         SFC adam details to be aware of:
         - Always fitted on the working set, ignores our `exclude_free_reflections` here.
         - It randomly (NumPy's global random state) subsamples reflections of each bin at
