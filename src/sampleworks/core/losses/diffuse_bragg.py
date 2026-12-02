@@ -17,17 +17,29 @@ grid without folding, a second setup for the diffuse term (#493). A supercell
 *model* is a different matter and already handled by lunus, which folds its
 density into the crystal cell before extracting F(hkl), exact at integer hkl.
 
-The two terms are combined convexly, ``bragg_weight`` running from 1.0 (pure
-Bragg) to 0.0 (pure diffuse). Each term is ``||s·calc − obs||² / ||obs||²`` with
-``s`` the least-squares scale (``fit_scale``) and the denominator the
-normalization (``normalize``); with both on, a term is ``1 − cos²(calc, obs)``
-and lies in [0, 1]. This is the structure-factor loss's MSE divided by the
-mean squared target. The division is what lets ``bragg_weight`` mix the terms:
-a Bragg residual is an L2 on amplitudes and a diffuse residual an L2 on
-intensities, so their raw magnitudes differ by orders of magnitude and an
-unnormalized ``0.5`` would not be a half-and-half mixture. It also keeps the
-total O(1) across a weight sweep, so the sweep does not double as a step-size
-sweep.
+The two terms are combined convexly, with ``w = bragg_weight`` running from 1.0
+(pure Bragg) to 0.0 (pure diffuse)::
+
+    loss      = w · R_bragg + (1 − w) · R_diffuse
+    R_bragg   = Σ (|F_model| − F_obs)²                / Σ F_obs²
+    R_diffuse = Σ (k_diffuse · D_aniso − I_obs_aniso)² / Σ I_obs_aniso²
+
+``R_bragg`` sums amplitudes over the scored Bragg reflections and ``R_diffuse``
+sums the anisotropic component of the intensities over the diffuse reflections.
+Note that ``w`` only meaningfully mixes the two terms with the denominators,
+which exist when ``normalize = True``. Amplitudes and intensities differ by
+orders of magnitude and an unnormalized ``0.5`` would not be a half-and-half
+mixture. With ``normalize``, it also keeps the total O(1) across a weight sweep,
+so the sweep does not double as a step-size sweep.
+
+When ``fit_scale`` with respect to experimental targets::
+
+    |F_model| = k_bin · exp(−B / 4d²) · |<F_protein> + k_{mask,bin} · <F_mask>|
+    k_diffuse = max(D_aniso · I_obs_aniso / D_aniso · D_aniso, 0)
+
+``k_bin`` is per resolution bin, ``B`` one isotropic overall B, and ``k_{mask,bin}``
+per resolution bin, present only with bulk solvent. ``k_diffuse`` is one overall
+scalar for the whole diffuse list.
 
 A weight of exactly zero means the term is **not computed** and its target is
 **not required** — not computed and multiplied by zero, which would let a
@@ -50,9 +62,9 @@ import gemmi
 import numpy as np
 import reciprocalspaceship as rs
 import torch
-from jaxtyping import Bool, Float, Int
+from jaxtyping import Bool, Complex, Float, Int
 from loguru import logger
-from lunus.sf import mean_and_diffuse
+from lunus.sf import BraggScaler, mean_and_diffuse, SolventParts
 from lunus.sf.symmetry_torch import supercell_factors
 
 from sampleworks.core.forward_models.xray import lunus_sf
@@ -315,15 +327,22 @@ class DiffuseBraggLossFunction:
         making both dimensionless and O(1). Turning this off makes ``bragg_weight``
         effectively meaningless; it exists to diagnose that.
     fit_scale
-        Fit one scalar per term at every evaluation, the least-squares scale of
-        calc onto obs, so each term scores shape only and is invariant to the
-        overall scale of model and target. Needed for experimental data, where
-        Bragg amplitudes and diffuse intensities arrive on unrelated scales. It
-        discards the magnitude of disorder, which both observables carry, so turn
-        it off when the targets are on the model's absolute scale, as synthetic
-        ones are. The scale is detached; by the envelope theorem that gives the
-        exact gradient of the minimized residual, since ``∂/∂s`` vanishes at the
-        fitted ``s``.
+        Scale each term's calc onto its obs before the residual. Needed for
+        experimental data, where Bragg amplitudes and diffuse intensities arrive
+        on unrelated scales. It discards the magnitude of disorder, which both
+        observables carry, so turn it off when the targets are on the model's
+        absolute scale, as synthetic ones are.
+
+        The diffuse term fits one least-squares scalar at every evaluation. The
+        Bragg term is scaled by a ``lunus.sf.BraggScaler`` over log resolution
+        bins. On the first evaluation it fits one scale per bin, an isotropic
+        overall B and, with ``bulk_solvent`` on, a solvent scale per bin; on
+        every evaluation after that it refits the bin scales in closed form and
+        holds the rest. The scales are fitted on the reflections the residual
+        scores, so both exclusion options apply to the fit too.
+
+        Every fitted scale is detached: the gradient flows through the structure
+        factors only.
     bulk_solvent
         ``"off"`` (default) scores ``|Fprotein|``; ``"per_conformer"`` adds a
         bulk-solvent contribution from a mask built on each configuration's own
@@ -403,6 +422,7 @@ class DiffuseBraggLossFunction:
         self.bulk_solvent = bulk_solvent
         # Built in prepare(): the solvent mask needs the atoms.
         self._solvent: SolventModel | None = None
+        self._bragg_scaler: BraggScaler | None = None
         self.current_time: float | None = None
 
         # Validate the weight against the targets now, not on first evaluation.
@@ -689,11 +709,22 @@ class DiffuseBraggLossFunction:
             else None
         )
 
+        # Rebuilt on every prepare()
+        self._bragg_scaler = None
         if self._bragg is not None and self._bragg_mask is not None:
             self._bragg_fobs_t = torch.as_tensor(
                 self._bragg.f_obs, dtype=torch.float32, device=device
             )
             self._bragg_mask_t = torch.as_tensor(self._bragg_mask, device=device)
+            if self.fit_scale:
+                self._bragg_scaler = BraggScaler(
+                    self._bragg.hkl,
+                    self.setup.orth_matrix,
+                    self._bragg.f_obs,
+                    self._bragg_mask,
+                    fit_solvent=self._solvent is not None,
+                    device=device,
+                )
 
         if self._diffuse is not None:
             # Inline: lunus.sf loads submodules on first access (PEP 562), so this
@@ -766,32 +797,72 @@ class DiffuseBraggLossFunction:
         calc: Float[torch.Tensor, " n_refl"],
         obs: Float[torch.Tensor, " n_refl"],
     ) -> Float[torch.Tensor, ""]:
-        """Scaled, optionally normalized squared residual between calc and obs.
+        """Optionally normalized squared residual between calc and obs.
 
         Parameters
         ----------
         calc, obs
-            Calculated and observed values on one term's reflection list: Bragg
-            amplitudes, or the signed anisotropic component of diffuse intensities.
+            Calculated and observed values on one term's reflection list, assuming
+            calc already on the scale of obs: Bragg amplitudes, or the signed
+            anisotropic component of diffuse intensities.
 
         Returns
         -------
         Float[torch.Tensor, ""]
-            ``||s·calc − obs||²``, divided by ``||obs||²`` when ``normalize`` is on.
+            ``||calc − obs||²``, divided by ``||obs||²`` when ``normalize`` is on.
         """
-        if self.fit_scale:
-            # Least squares in the scale alone, floored at zero: the anisotropic
-            # diffuse component is signed, and an unconstrained fit would flip an
-            # anticorrelated calc onto the target and score it as a match. Detaching
-            # is exact: at the fitted scale d(residual)/d(scale) = 0, so the gradient
-            # through calc is the full gradient of the minimized residual (envelope
-            # theorem).
-            scale = torch.dot(calc, obs) / torch.dot(calc, calc).clamp_min(1e-30)
-            calc = scale.clamp_min(0.0).detach() * calc
         residual = torch.sum((calc - obs) ** 2)
         if self.normalize:
             residual = residual / torch.sum(obs**2).clamp_min(1e-30)
         return residual
+
+    def _scaled_bragg_amplitudes(
+        self,
+        mean_f_protein: Complex[torch.Tensor, " n_bragg"],
+        mean_f_mask: Complex[torch.Tensor, " n_bragg"] | None,
+    ) -> Float[torch.Tensor, " n_bragg"]:
+        """Model amplitudes on the Bragg target's scale, from the fitted scaling model.
+
+        Side effect: updates the scaler's state. The first call fits every scale
+        parameter and logs the R-factors; every call refits the bin scales.
+
+        Parameters
+        ----------
+        mean_f_protein
+            Ensemble-mean protein structure factors on the Bragg reflection list.
+        mean_f_mask
+            Ensemble-mean solvent-mask structure factors on the same list, or
+            ``None`` without bulk solvent.
+
+        Returns
+        -------
+        Float[torch.Tensor, " n_bragg"]
+            ``|F_model|``, differentiable in both inputs; the scales carry no gradient.
+
+        Raises
+        ------
+        RuntimeError
+            If :meth:`prepare` built no scaler.
+        """
+        if self._bragg_scaler is None:
+            raise RuntimeError("prepare() built no Bragg scaler for fit_scale.")
+        first_evaluation = self._bragg_scaler.state is None
+        if first_evaluation:
+            # The scaler's state is float64 and its coarse scan does not mix
+            # precisions, so the one-off fit gets double-precision copies.
+            self._bragg_scaler.fit(
+                mean_f_protein.detach().to(torch.complex128),
+                None if mean_f_mask is None else mean_f_mask.detach().to(torch.complex128),
+            )
+        self._bragg_scaler.refit(mean_f_protein, mean_f_mask, what="bins")
+        amplitudes = self._bragg_scaler.apply(mean_f_protein, mean_f_mask)
+        if first_evaluation:
+            r_scored, r_unscored = self._bragg_scaler.r_factors(amplitudes)
+            logger.info(
+                f"Fitted the Bragg scaling model: R {r_scored:.4f} on scored reflections, "
+                f"{r_unscored:.4f} on the rest"
+            )
+        return amplitudes
 
     def __call__(
         self,
@@ -832,13 +903,26 @@ class DiffuseBraggLossFunction:
         # there is no reason to pay for a forward pass first.
         weight = self._weight()
 
-        f_configs = lunus_sf.structure_factors(
-            self.setup, coordinates, occupancies, self._hkl_t, solvent=self._solvent
+        # The scaler fits its own solvent scale, so with bulk solvent it takes
+        # F_protein and F_mask apart; otherwise F is all there is to scale.
+        scales_solvent = self._bragg_scaler is not None and self._solvent is not None
+        structure_factor_output = lunus_sf.structure_factors(
+            self.setup,
+            coordinates,
+            occupancies,
+            self._hkl_t,
+            solvent=self._solvent,
+            return_parts=scales_solvent,
+        )
+        F_total = (
+            structure_factor_output.F_total
+            if isinstance(structure_factor_output, SolventParts)
+            else structure_factor_output
         )
         # TODO(#493): one setup and one F serve both terms. A diffuse target at
         # fractional hkl, or a supercell model, needs a setup per term and a
         # separate mean / diffuse call; the weights those calls take are #483.
-        mean_f, diffuse = mean_and_diffuse(f_configs)
+        mean_f, diffuse = mean_and_diffuse(F_total)
 
         total = torch.zeros((), dtype=torch.float32, device=coordinates.device)
 
@@ -846,16 +930,34 @@ class DiffuseBraggLossFunction:
         # is nan, and a term that cannot contribute should not be able to poison
         # the loss.
         if weight > 0.0:
+            if self._bragg_scaler is None:
+                bragg_amplitudes = torch.abs(mean_f[self._bragg_index_t])
+            elif isinstance(structure_factor_output, SolventParts):
+                # F_total is linear in both parts, so the ensemble-mean model is
+                # the scaling model applied to their means.
+                bragg_amplitudes = self._scaled_bragg_amplitudes(
+                    structure_factor_output.F_protein.mean(dim=0)[self._bragg_index_t],
+                    structure_factor_output.F_mask.mean(dim=0)[self._bragg_index_t],
+                )
+            else:
+                bragg_amplitudes = self._scaled_bragg_amplitudes(mean_f[self._bragg_index_t], None)
             total = total + weight * self._residual(
-                torch.abs(mean_f[self._bragg_index_t])[self._bragg_mask_t],
-                self._bragg_fobs_t[self._bragg_mask_t],
+                bragg_amplitudes[self._bragg_mask_t], self._bragg_fobs_t[self._bragg_mask_t]
             )
         if weight < 1.0:
             if self._isotropic_background_subtractor is None:
                 raise RuntimeError("prepare() built no anisotropic transform for the diffuse term.")
+            diffuse_aniso = self._isotropic_background_subtractor(diffuse[self._diffuse_index_t])
+            if self.fit_scale:
+                # Floored at zero: the anisotropic component is signed, and an
+                # unconstrained fit would flip an anticorrelated calc onto the
+                # target and score it as a match.
+                k_diffuse = torch.dot(diffuse_aniso, self._diffuse_iobs_aniso_t) / torch.dot(
+                    diffuse_aniso, diffuse_aniso
+                ).clamp_min(1e-30)
+                diffuse_aniso = k_diffuse.clamp_min(0.0).detach() * diffuse_aniso
             total = total + (1.0 - weight) * self._residual(
-                self._isotropic_background_subtractor(diffuse[self._diffuse_index_t]),
-                self._diffuse_iobs_aniso_t,
+                diffuse_aniso, self._diffuse_iobs_aniso_t
             )
 
         return total
