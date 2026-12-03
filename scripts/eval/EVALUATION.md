@@ -131,6 +131,9 @@ speeds some up considerably, especially for the tortoize and clashscore scripts.
 
 The `--depth` argument is the maximum directory depth to recurse into when looking for target CIF files.
 
+The `--strict` argument makes a job fail when its export breaks the contract in
+[DATA_CONTRACT.md](DATA_CONTRACT.md). Without it, the job logs a warning but still writes the export.
+
 The `--protein-configs-csv` argument is a CSV file describes what parts of each protein to evaluate.
 Examples can be found in `sampleworks/data/`.
 The file has the following columns:
