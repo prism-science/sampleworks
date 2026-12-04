@@ -909,6 +909,12 @@ class TestGuidanceEffectivenessMock:
         # (steps, ensemble, atoms, 3), or (steps, particles, ensemble, atoms, 3) for FK.
         half_guided_states = torch.stack([torch.as_tensor(s) for s in half_guided.trajectory])
         unguided_states = torch.stack([torch.as_tensor(s) for s in unguided.trajectory])
+
+        # this is an accessory check; if either is NaN, torch.isclose will return False
+        # automatically, leading to the last test succeeding when it should not.
+        assert half_guided_states.isfinite().all()
+        assert unguided_states.isfinite().all()
+
         step_matches_unguided = (
             torch.isclose(half_guided_states, unguided_states).flatten(1).all(dim=1)
         )
