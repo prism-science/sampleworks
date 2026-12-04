@@ -10,6 +10,7 @@ import sampleworks.utils.guidance_script_utils as guidance_script_utils
 import torch
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.io_utils import load_any
+from biotite.database import RequestError
 from biotite.structure import AtomArrayStack
 from biotite.structure.io.pdbx.cif import CIFFile
 from sampleworks.core.scalers.step_scalers import (
@@ -27,6 +28,7 @@ from sampleworks.utils.guidance_script_utils import (
     get_model_and_device,
     load_guidance_structure,
     save_everything,
+    saving_template,
 )
 
 from tests.utils.atom_array_builders import build_test_atom_array
@@ -88,7 +90,6 @@ def test_save_everything_uses_model_atom_array_for_mismatch(
     5-atom model template (not the 3-atom input structure) carrying exactly the
     coordinates of its slice of ``final_state``.
     """
-    refined_structure = {"asym_unit": build_test_atom_array(n_atoms=3, with_occupancy=True)}
     model_atom_array = build_test_atom_array(n_atoms=5, with_occupancy=False)
 
     # (ensemble=2, atoms=5, 3)
@@ -108,11 +109,11 @@ def test_save_everything_uses_model_atom_array_for_mismatch(
     save_everything(
         args,
         losses=[],
-        refined_structure=refined_structure,
+        template_atom_array=model_atom_array,
         traj_denoised=[],
         traj_next_step=[],
         final_state=final_state,
-        model_atom_array=model_atom_array,
+        deposit=guidance_script_utils._load_deposit(args.protein),
     )
 
     saved = ensure_atom_array_stack(load_any(tmp_path / "refined.cif"))
@@ -122,18 +123,117 @@ def test_save_everything_uses_model_atom_array_for_mismatch(
     assert "without polymer entity categories" in caplog.text
 
 
-def test_load_reference_cif_returns_none_for_non_deposited_name(
+def test_load_deposit_returns_none_for_non_deposited_name(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
     """A name that is not an RCSB id loads nothing, warns, and never touches the cache."""
     monkeypatch.setattr(guidance_script_utils, "_RCSB_CACHE", tmp_path / "rcsb-cache")
 
-    assert guidance_script_utils._load_reference_cif("example_run") is None
+    assert guidance_script_utils._load_deposit("example_run") is None
     assert "without polymer entity categories" in caplog.text
     assert not (tmp_path / "rcsb-cache").exists()
 
 
-def test_load_reference_cif_caches_atomically(
+def test_load_deposit_reads_a_local_file_without_fetching(
+    tmp_path: Path, resources_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A named deposit is read for any protein name, and RCSB is not consulted."""
+
+    def fetch_reference(pdb_id: str, *, format: str, target_path: str) -> str:
+        """Fail the test if RCSB is asked for the entry."""
+        raise AssertionError(f"fetched {pdb_id}")
+
+    monkeypatch.setattr(guidance_script_utils, "fetch", fetch_reference)
+    monkeypatch.setattr(guidance_script_utils, "_RCSB_CACHE", tmp_path / "rcsb-cache")
+
+    deposit = guidance_script_utils._load_deposit(
+        "example_run", resources_dir / "1vme" / "1vme_rcsb.cif"
+    )
+
+    assert deposit is not None
+    assert {position.asym_id for position in deposit.scheme} == {"A", "B"}
+    assert not (tmp_path / "rcsb-cache").exists()
+
+
+def test_load_deposit_raises_for_a_local_file_it_cannot_use(resources_dir: Path):
+    """A named file that lacks the deposit categories, such as a density input, fails."""
+    density_input = resources_dir / "1vme" / "1VME_single_001_density_input.cif"
+
+    with pytest.raises(ValueError, match="lacks required categories"):
+        guidance_script_utils._load_deposit("1vme", density_input)
+
+
+def test_run_guidance_rejects_an_unusable_deposit_before_loading_anything_else(
+    tmp_path: Path, resources_dir: Path
+):
+    """An unusable ``--deposit-cif`` fails before the structure is read."""
+    args = GuidanceConfig(
+        protein="1vme",
+        structure=tmp_path / "missing.cif",
+        density=Path("dummy"),
+        model_name="boltz2",
+        guidance_type="pure_guidance",
+        log_path="dummy",
+        output_dir=str(tmp_path),
+        deposit_cif=resources_dir / "1vme" / "1VME_single_001_density_input.cif",
+    )
+
+    with pytest.raises(ValueError, match="lacks required categories"):
+        guidance_script_utils._run_guidance(args, model_wrapper=None, device=None)
+
+
+def _unreachable_rcsb(path: Path) -> None:
+    """Fail as a fetch from an unreachable RCSB does."""
+    raise RequestError("RCSB is down")
+
+
+def _error_page(path: Path) -> None:
+    """Write an HTML error page where the deposited CIF should be."""
+    path.write_text("<html>Not Found</html>")
+
+
+@pytest.mark.parametrize(
+    ("download", "reason"),
+    [(_unreachable_rcsb, "RCSB is down"), (_error_page, "There are no blocks in the file")],
+    ids=["fetch-fails", "corrupt-download"],
+)
+def test_load_deposit_returns_none_when_the_deposit_cannot_be_loaded(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    download,
+    reason,
+):
+    """A failed fetch or an unreadable download warns and loads nothing."""
+
+    def fetch_reference(pdb_id: str, *, format: str, target_path: str) -> str:
+        """Fail or write ``download``'s file, as a faulty RCSB fetch would."""
+        path = Path(target_path) / f"{pdb_id}.{format}"
+        download(path)
+        return str(path)
+
+    monkeypatch.setattr(guidance_script_utils, "fetch", fetch_reference)
+    monkeypatch.setattr(guidance_script_utils, "_RCSB_CACHE", tmp_path / "rcsb-cache")
+
+    assert guidance_script_utils._load_deposit("1vme_0.5occA") is None
+    assert reason in caplog.text
+
+
+def test_load_deposit_raises_unexpected_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An error that is not a fetch or read failure is a bug, so it is not swallowed."""
+
+    def fetch_reference(pdb_id: str, *, format: str, target_path: str) -> str:
+        """Fail the way a programming error would."""
+        raise TypeError("unexpected")
+
+    monkeypatch.setattr(guidance_script_utils, "fetch", fetch_reference)
+    monkeypatch.setattr(guidance_script_utils, "_RCSB_CACHE", tmp_path / "rcsb-cache")
+
+    with pytest.raises(TypeError, match="unexpected"):
+        guidance_script_utils._load_deposit("1vme_0.5occA")
+
+
+def test_load_deposit_caches_atomically(
     tmp_path: Path, resources_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Populate the shared cache in one move and reuse it without fetching again."""
@@ -159,14 +259,14 @@ def test_load_reference_cif_caches_atomically(
         """
         fetch_calls.append(Path(target_path))
         downloaded = Path(target_path) / f"{pdb_id}.{format}"
-        downloaded.write_bytes((resources_dir / "1vme" / "1vme_final.cif").read_bytes())
+        downloaded.write_bytes((resources_dir / "1vme" / "1vme_rcsb.cif").read_bytes())
         return str(downloaded)
 
     monkeypatch.setattr(guidance_script_utils, "fetch", fetch_reference)
     monkeypatch.setattr(guidance_script_utils, "_RCSB_CACHE", cache_dir)
 
-    first = guidance_script_utils._load_reference_cif("1vme_0.5occA")
-    second = guidance_script_utils._load_reference_cif("1VME_1.0occB")
+    first = guidance_script_utils._load_deposit("1vme_0.5occA")
+    second = guidance_script_utils._load_deposit("1VME_1.0occB")
 
     assert first is not None and second is not None
     assert len(fetch_calls) == 1
@@ -231,13 +331,15 @@ def test_save_everything_writes_validated_metadata_to_all_cifs(
         output_dir=str(tmp_path),
     )
 
+    deposit = guidance_script_utils._load_deposit(args.protein)
     save_everything(
         args,
         losses=[],
-        refined_structure={"asym_unit": atom_array},
+        template_atom_array=saving_template({"asym_unit": atom_array}, {}, deposit),
         traj_denoised=[coords],
         traj_next_step=[coords],
         final_state=coords,
+        deposit=deposit,
     )
 
     assert len(fetch_calls) == 1

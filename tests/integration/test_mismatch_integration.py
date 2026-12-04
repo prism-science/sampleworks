@@ -1152,8 +1152,7 @@ class TestSave:
     def test_save_with_model_template(self, tmp_path: Path):
         """Saved output (refined.cif) reflects the model output's atom layout, not the input CIF's,
         when the two differ. Additionally, losses should be recorded correctly in these cases."""
-        n_struct, n_model = 5, 8
-        refined = {"asym_unit": build_test_atom_array(n_atoms=n_struct)}
+        n_model = 8
         predicted_atom_array = build_test_atom_array(n_atoms=n_model, with_occupancy=False)
         final_state = torch.randn(1, n_model, 3, generator=torch.Generator().manual_seed(0))
 
@@ -1170,11 +1169,11 @@ class TestSave:
         save_everything(
             args,
             losses=[0.5, 0.3],
-            refined_structure=refined,
+            template_atom_array=predicted_atom_array,
             traj_denoised=[],
             traj_next_step=[],
             final_state=final_state,
-            model_atom_array=predicted_atom_array,
+            deposit=None,
         )
 
         saved = ensure_atom_array_stack(load_any(tmp_path / "refined.cif"))

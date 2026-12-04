@@ -5,6 +5,8 @@ import os
 import pickle
 import traceback
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +15,8 @@ from typing import Any
 import numpy as np
 import torch
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
+from biotite import DeserializationError, InvalidFileError
+from biotite.database import RequestError
 from biotite.database.rcsb import fetch
 from biotite.structure import (
     AtomArray,
@@ -45,9 +49,16 @@ from sampleworks.utils.atom_array_utils import parse_structure
 from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.cif_utils import (
     add_category_to_cif,
-    carry_polymer_entity_categories,
     renumber_atom_site_ids,
     resolve_mixed_hetatm_atom_altlocs,
+)
+from sampleworks.utils.deposit_ids import (
+    annotate_deposit_ids,
+    Deposit,
+    DEPOSIT_LABEL_ANNOTATIONS,
+    DepositMismatchError,
+    place_in_deposit,
+    set_deposited_structure,
 )
 from sampleworks.utils.guidance_constants import (
     GuidanceType,
@@ -102,22 +113,32 @@ from sampleworks.utils.torch_utils import try_gpu
 _RCSB_CACHE = Path("~/.sampleworks/rcsb").expanduser()
 
 
-def _load_reference_cif(protein: str) -> CIFFile | None:
-    """Fetch and parse one deposited CIF for output metadata carry.
+def _load_deposit(protein: str, deposit_cif: Path | str | None = None) -> Deposit | None:
+    """Read the deposited mmCIF of a protein, so outputs can be written with its ids.
 
     Parameters
     ----------
     protein : str
         Protein name: an RCSB id followed only by occupancy tokens, as
         ``rcsb_id_from_protein_name`` accepts (e.g. ``"1VME_0.5occA_0.5occB"``).
+    deposit_cif : Path | str | None
+        Local mmCIF to read instead of fetching the RCSB entry (``--deposit-cif``).
 
     Returns
     -------
-    CIFFile | None
-        Parsed deposited CIF from the local RCSB cache, or ``None`` when the name is not an
-        RCSB id. The cache entry is populated atomically, so concurrent first-time fetches
-        cannot read a truncated file.
+    Deposit | None
+        The deposited mmCIF, read from ``deposit_cif`` or else the local RCSB cache, or
+        ``None`` (with a warning) when the name is not an RCSB id or the file cannot be
+        fetched or read. The cache entry is populated atomically, so concurrent first-time
+        fetches cannot read a truncated file.
+
+    Raises
+    ------
+    OSError, InvalidFileError, ValueError
+        If ``deposit_cif`` cannot be read or lacks the categories ``Deposit.from_cif`` needs.
     """
+    if deposit_cif is not None:
+        return Deposit.from_cif(CIFFile.read(str(deposit_cif)))
     rcsb_id = rcsb_id_from_protein_name(protein)
     if rcsb_id is None:
         logger.warning(
@@ -125,16 +146,53 @@ def _load_reference_cif(protein: str) -> CIFFile | None:
         )
         return None
     rcsb_id = rcsb_id.lower()
-    _RCSB_CACHE.mkdir(parents=True, exist_ok=True)
-    cached_path = _RCSB_CACHE / f"{rcsb_id}.cif"
-    if not cached_path.is_file():
-        # Grid-search workers share the cache directory. Fetching straight into it lets one
-        # worker read another's partially written entry, so stage the download in a private
-        # directory on the same filesystem and move it into place atomically.
-        with TemporaryDirectory(dir=_RCSB_CACHE) as staging_dir:
-            fetched_path = fetch(rcsb_id, format="cif", target_path=staging_dir)
-            os.replace(fetched_path, cached_path)
-    return CIFFile.read(str(cached_path))
+    try:
+        _RCSB_CACHE.mkdir(parents=True, exist_ok=True)
+        cached_path = _RCSB_CACHE / f"{rcsb_id}.cif"
+        if not cached_path.is_file():
+            # Grid-search workers share the cache directory. Fetching straight into it lets one
+            # worker read another's partially written entry, so stage the download in a private
+            # directory on the same filesystem and move it into place atomically.
+            with TemporaryDirectory(dir=_RCSB_CACHE) as staging_dir:
+                fetched_path = fetch(rcsb_id, format="cif", target_path=staging_dir)
+                os.replace(fetched_path, cached_path)
+        return Deposit.from_cif(CIFFile.read(str(cached_path)))
+    except (
+        OSError,
+        RequestError,
+        DeserializationError,
+        InvalidFileError,
+        ValueError,
+        KeyError,
+    ) as error:
+        logger.warning(
+            f"Writing outputs without polymer entity categories because the deposited "
+            f"CIF for {protein!r} could not be loaded: {error}"
+        )
+        return None
+
+
+@contextmanager
+def _logging_deposit_failure(fallback: str) -> Iterator[None]:
+    """Log a failure to label a structure from the deposit, without raising it.
+
+    We don't want a failure here to fail saving coordinates after sampling. Instead we will
+    write the structure without the deposit ids.
+
+    A structure that does not fit the deposit (``DepositMismatchError``) is logged as a
+    warning. Any other exception is a bug and is logged as an error with its traceback.
+
+    Parameters
+    ----------
+    fallback : str
+        Start of the log message: what the caller does when labelling fails.
+    """
+    try:
+        yield
+    except DepositMismatchError as error:
+        logger.warning(f"{fallback}: {error}")
+    except Exception:
+        logger.exception(f"{fallback} because of an unexpected error; this is a bug")
 
 
 def save_trajectory(
@@ -144,7 +202,7 @@ def save_trajectory(
     output_dir,
     subdir_name,
     save_every=10,
-    reference_cif: CIFFile | None = None,
+    deposit: Deposit | None = None,
 ):
     """Dispatch trajectory serialization to the handler for the selected scaler."""
     # IT-opt wiring (changed): this condition was `== GuidanceType.PURE_GUIDANCE`; we widened it to
@@ -152,10 +210,10 @@ def save_trajectory(
     # its final sampling pass emits a trajectory with the same [ensemble, atoms, 3] layout that
     # _save_trajectory already expects, so no separate writer is needed for it.
     if scaler_type in (GuidanceType.PURE_GUIDANCE, GuidanceType.LATENT_OPT):
-        _save_trajectory(trajectory, atom_array, output_dir, subdir_name, save_every, reference_cif)
+        _save_trajectory(trajectory, atom_array, output_dir, subdir_name, save_every, deposit)
     elif scaler_type == GuidanceType.FK_STEERING:
         _save_fk_steering_trajectory(
-            trajectory, atom_array, output_dir, subdir_name, save_every, reference_cif
+            trajectory, atom_array, output_dir, subdir_name, save_every, deposit
         )
     else:  # we shouldn't ever get here, since we can't have run guidance w/o this!
         raise ValueError(f"Invalid scaler type: {scaler_type}")
@@ -185,6 +243,7 @@ def relabel_model_residues(
     model_atom_array: AtomArray,
     struct_atom_array: AtomArray,
     reconciler: AtomReconciler,
+    deposit: Deposit | None = None,
 ) -> AtomArray:
     """Give the model topology the input's residue labels and the B-factors the loss scored.
 
@@ -195,6 +254,11 @@ def relabel_model_residues(
     the model's, except ``b_factor`` on matched atoms, which is the input's, as in
     ``SampleworksProcessedStructure.to_loss_inputs``.
 
+    With ``deposit``, residues instead take their deposited ids (``place_in_deposit``), so a
+    residue the model built inside a loop numbered with insertion codes (149A-149E in thrombin)
+    gets the right code. If placement fails, the consecutive labels are kept and a warning is
+    logged.
+
     Parameters
     ----------
     model_atom_array : AtomArray
@@ -203,11 +267,14 @@ def relabel_model_residues(
         Filtered input topology the reconciler was built against, ``n_struct`` atoms.
     reconciler : AtomReconciler
         Mapping between the two.
+    deposit : Deposit | None
+        Deposited mmCIF the input came from; ``None`` keeps the consecutive labels.
 
     Returns
     -------
     AtomArray
-        Relabeled copy of ``model_atom_array``.
+        Relabeled copy of ``model_atom_array``, with the ``DEPOSIT_LABEL_ANNOTATIONS`` when
+        placed in ``deposit``.
     """
     model_idx = reconciler.predicted_indices.cpu().numpy()  # (n_common,)
     struct_idx = reconciler.input_indices.cpu().numpy()  # (n_common,)
@@ -244,6 +311,9 @@ def relabel_model_residues(
     relabeled.res_id = (model_atom_array.res_id[starts] + offset)[residue_of_atom]
     relabeled.ins_code = ins_code[residue_of_atom]
     relabeled.b_factor[model_idx] = struct_atom_array.b_factor[struct_idx]
+    if deposit is not None:
+        with _logging_deposit_failure("Numbering model residues without the deposit"):
+            return place_in_deposit(relabeled, struct_atom_array, model_idx, struct_idx, deposit)
     residue_labels = list(
         zip(
             chain.tolist(),
@@ -265,7 +335,7 @@ def relabel_model_residues(
 def _write_structure_cif(
     output_path: Path,
     atom_array: AtomArray | AtomArrayStack,
-    reference_cif: CIFFile | None,
+    deposit: Deposit | None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """Write a structure with unique atom IDs and available entity metadata.
@@ -275,24 +345,51 @@ def _write_structure_cif(
     output_path : Path
         Destination CIF path.
     atom_array : AtomArray | AtomArrayStack
-        Single structure or multi-model ensemble to serialize.
-    reference_cif : CIFFile | None
-        Deposited CIF used to carry polymer entity categories when available.
+        Single structure or multi-model ensemble to serialize. When it carries the
+        ``DEPOSIT_LABEL_ANNOTATIONS`` (``_with_deposit_ids``), it is written with the deposit's
+        label ids and polymer entity categories.
+    deposit : Deposit | None
+        The deposit the annotations came from.
     metadata : dict[str, Any] | None
         Optional Sampleworks metadata added to the output CIF.
     """
-    cif_file = CIFFile()
-    set_structure(cif_file, atom_array)
+    cif_file = None
+    annotated = set(DEPOSIT_LABEL_ANNOTATIONS) <= set(atom_array.get_annotation_categories())
+    if deposit is not None and annotated:
+        with _logging_deposit_failure(f"Writing {output_path} without polymer entity categories"):
+            # A failed set_deposited_structure can leave rows behind, so keep the file only
+            # if it succeeds.
+            deposited_cif_file = CIFFile()
+            set_deposited_structure(deposited_cif_file, atom_array, deposit)
+            cif_file = deposited_cif_file
+    if cif_file is None:
+        cif_file = CIFFile()
+        set_structure(cif_file, atom_array)
     renumber_atom_site_ids(cif_file)
     if metadata is not None:
         add_category_to_cif(cif_file, metadata, category_name="sampleworks")
-    if reference_cif is not None:
-        try:
-            carry_polymer_entity_categories(cif_file, reference_cif)
-        except Exception as error:
-            # Entity metadata is best effort: never lose a completed run's coordinates over it.
-            logger.warning(f"Writing {output_path} without polymer entity categories: {error}")
     cif_file.write(str(output_path))
+
+
+def _with_deposit_ids(atom_array: AtomArray, deposit: Deposit | None) -> AtomArray:
+    """Annotate ``atom_array`` with its deposited label ids, or warn and return it unchanged.
+
+    Parameters
+    ----------
+    atom_array : AtomArray
+        Structure about to be saved.
+    deposit : Deposit | None
+        The deposit to place it in; ``None`` returns ``atom_array`` unchanged.
+
+    Returns
+    -------
+    AtomArray
+        Annotated copy (``annotate_deposit_ids``), or ``atom_array`` when it cannot be placed.
+    """
+    if deposit is not None:
+        with _logging_deposit_failure("Writing outputs without polymer entity categories"):
+            return annotate_deposit_ids(atom_array, deposit)
+    return atom_array
 
 
 def _save_trajectory(
@@ -301,7 +398,7 @@ def _save_trajectory(
     output_dir,
     subdir_name,
     save_every,
-    reference_cif: CIFFile | None = None,
+    deposit: Deposit | None = None,
 ):
     """Save a pure-guidance coordinate trajectory as sampled multi-model CIFs."""
     output_dir = Path(output_dir / "trajectory" / subdir_name)
@@ -322,7 +419,7 @@ def _save_trajectory(
         array_copy = atom_array.copy()
         array_copy = stack([array_copy] * ensemble_size)
         _write_coords_into_array(array_copy, coords.detach().numpy())
-        _write_structure_cif(output_dir / f"trajectory_{i}.cif", array_copy, reference_cif)
+        _write_structure_cif(output_dir / f"trajectory_{i}.cif", array_copy, deposit)
 
 
 def _save_fk_steering_trajectory(
@@ -331,7 +428,7 @@ def _save_fk_steering_trajectory(
     output_dir,
     subdir_name,
     save_every,
-    reference_cif: CIFFile | None = None,
+    deposit: Deposit | None = None,
 ):
     """Save the first-particle FK-steering trajectory as sampled multi-model CIFs."""
     output_dir = Path(output_dir / "trajectory" / subdir_name)
@@ -354,7 +451,7 @@ def _save_fk_steering_trajectory(
         # we save only the first ensemble out of n_particles, since saving
         # each particle at every step would clog trajectory saving
         _write_coords_into_array(array_copy, coords[0].detach().numpy())
-        _write_structure_cif(output_dir / f"trajectory_{i}.cif", array_copy, reference_cif)
+        _write_structure_cif(output_dir / f"trajectory_{i}.cif", array_copy, deposit)
 
 
 def save_losses(losses, output_dir):
@@ -484,7 +581,9 @@ def load_guidance_structure(structure_path: str | Path) -> dict[str, Any]:
     structure_path = Path(structure_path)
     safe_structure_path = resolve_mixed_hetatm_atom_altlocs(structure_path)
     try:
-        structure = parse_structure(safe_structure_path)
+        # Saving matches residues to the deposit by author chain name, which atomworks
+        # only loads on request.
+        structure = parse_structure(safe_structure_path, extra_fields=["auth_asym_id"])
     finally:
         # resolve_mixed_hetatm_atom_altlocs always returns a Path (pinned by
         # test_always_returns_path), so comparing Paths cannot mistake the
@@ -498,20 +597,59 @@ def load_guidance_structure(structure_path: str | Path) -> dict[str, Any]:
     return structure
 
 
+def saving_template(
+    refined_structure: dict, guidance_metadata: dict[str, Any], deposit: Deposit | None
+) -> AtomArray:
+    """Return the structure to save a run's coordinates into, with deposited ids.
+
+    If the model has its own atoms (a different atom count from the input), we save into the
+    model's atoms and give them the ids of the input and the deposit
+    (``relabel_model_residues``). Otherwise we save into the input's atoms with their
+    deposited ids (``_with_deposit_ids``).
+
+    Parameters
+    ----------
+    refined_structure : dict
+        Atomworks structure dict of the input; its ``"asym_unit"`` is the input's atoms.
+    guidance_metadata : dict[str, Any]
+        ``GuidanceOutput.metadata`` of the run. If it has ``"model_atom_array"``, it also has
+        ``"struct_atom_array"`` and ``"reconciler"``.
+    deposit : Deposit | None
+        Deposited mmCIF to label the structure from; ``None`` leaves it unlabeled.
+
+    Returns
+    -------
+    AtomArray
+        One model of the structure to save. It has the ``DEPOSIT_LABEL_ANNOTATIONS`` if it
+        could be placed in ``deposit``.
+    """
+    model_atom_array = guidance_metadata.get("model_atom_array")
+    # Use model's internal atom accounting template for mismatch runs when available
+    # Wrappers must guarantee model atom arrays have valid coords and occupancy.
+    if model_atom_array is not None:
+        return relabel_model_residues(
+            model_atom_array,
+            guidance_metadata["struct_atom_array"],
+            guidance_metadata["reconciler"],
+            deposit,
+        )
+    input_atom_array = ensure_atom_array_stack(refined_structure["asym_unit"])[0]
+    return _with_deposit_ids(input_atom_array, deposit)
+
+
 def save_everything(
     args: GuidanceConfig,
     losses: list[Any],
-    refined_structure: dict,
+    template_atom_array: AtomArray,
     traj_denoised: list[Any],
     traj_next_step: list[Any],
-    final_state: torch.Tensor | None = None,
-    model_atom_array: AtomArray | None = None,
-    reference_cif: CIFFile | None = None,
+    final_state: torch.Tensor,
+    *,
+    deposit: Deposit | None,
 ) -> None:
     """Save everything: refined structure/ensemble CIF, trajectories, and losses.
 
-    When `final_state` is provided, its coordinates are written into the
-    `refined_structure` atom array (respecting the occupancy/NaN validity mask) before
+    The `final_state` coordinates are written into copies of `template_atom_array` before
     saving.  Both the denoised and next-step trajectories are saved as
     multi-model CIF files (subsampled every 10 steps via ``save_trajectory``).
 
@@ -523,57 +661,32 @@ def save_everything(
         written to a JSON file in the same directory, and inserted into the output CIF file.
     losses : list[Any]
         Per-step loss values (may contain ``None`` entries for unguided steps).
-    refined_structure : dict
-        Atomworks structure dict whose ``"asym_unit"`` is used as the template
-        for saving.
+    template_atom_array : AtomArray
+        One model of the structure to save (``saving_template``), with one atom per atom of
+        ``final_state``. Wrappers must give model atom arrays valid coordinates and occupancy.
     traj_denoised : list[Any]
         Denoised-prediction trajectory tensors, one per diffusion step.
     traj_next_step : list[Any]
         Next-step (noisy) trajectory tensors, one per diffusion step.
-    final_state : torch.Tensor | None
-        Final coordinates with shape ``(ensemble, atoms, 3)``.  If ``None``,
-        the `refined_structure`'s existing coordinates are saved as-is.
-    model_atom_array : AtomArray | None
-        Optional model-space atom template. When provided (mismatch runs),
-        this template is used for final structure and trajectory saving.
-    reference_cif : CIFFile | None
-        Optional preloaded deposited CIF. When omitted, it is fetched from RCSB.
+    final_state : torch.Tensor
+        Final coordinates with shape ``(ensemble, atoms, 3)``.
+    deposit : Deposit | None
+        Deposited mmCIF (from ``_load_deposit``) whose ids and categories are written into the
+        outputs; ``None`` writes outputs without them.
     """
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("Saving results")
-    if reference_cif is None:
-        try:
-            reference_cif = _load_reference_cif(args.protein)
-        except Exception as error:
-            logger.warning(
-                f"Writing outputs without polymer entity categories because the deposited "
-                f"CIF for {args.protein!r} could not be loaded: {error}"
-            )
-
-    base_atom_array = ensure_atom_array_stack(refined_structure["asym_unit"])[0]
-
-    # Use model's internal atom accounting template for mismatch runs when available
-    # Wrappers must guarantee model atom arrays have valid coords and occupancy.
-    atom_array_for_saving: AtomArray = (
-        model_atom_array if model_atom_array is not None else base_atom_array
-    )
-
-    if final_state is not None:
-        ensemble_size = final_state.shape[0]
-
-        ensemble_array = stack([atom_array_for_saving.copy() for _ in range(ensemble_size)])
-        _write_coords_into_array(ensemble_array, final_state.detach().cpu().numpy())
-        atom_array = ensemble_array
-    else:
-        atom_array = base_atom_array
+    ensemble_size = final_state.shape[0]
+    atom_array = stack([template_atom_array.copy() for _ in range(ensemble_size)])
+    _write_coords_into_array(atom_array, final_state.detach().cpu().numpy())
 
     metadata = args.as_dict()
     _write_structure_cif(
         output_dir / "refined.cif",
         atom_array,
-        reference_cif,
+        deposit,
         metadata,
     )
 
@@ -584,20 +697,20 @@ def save_everything(
     save_trajectory(
         args.guidance_type,
         traj_denoised,  # <--- the difference is here!
-        atom_array_for_saving,
+        template_atom_array,
         output_dir,
         "denoised",
         save_every=10,
-        reference_cif=reference_cif,
+        deposit=deposit,
     )
     save_trajectory(
         args.guidance_type,
         traj_next_step,  # <--- and here!
-        atom_array_for_saving,
+        template_atom_array,
         output_dir,
         "next_step",
         save_every=10,
-        reference_cif=reference_cif,
+        deposit=deposit,
     )
     save_losses(losses, output_dir)
 
@@ -717,6 +830,8 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
 def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     """Run one configured guidance trajectory and save its outputs."""
     guidance_type = args.guidance_type
+    # Read the deposit first so that a bad --deposit-cif fails before sampling.
+    deposit = _load_deposit(args.protein, args.deposit_cif)
     structure = load_guidance_structure(args.structure)
     logger.info("Creating loss function")
     loss_function = build_loss(
@@ -949,20 +1064,14 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
         raise TypeError("Unknown guidance type!")
 
     metadata = result.metadata or {}
-    model_atom_array = metadata.get("model_atom_array")
-    if model_atom_array is not None:
-        model_atom_array = relabel_model_residues(
-            model_atom_array, metadata["struct_atom_array"], metadata["reconciler"]
-        )
-
     save_everything(
         args,
         losses,
-        refined_structure,
+        saving_template(refined_structure, metadata, deposit),
         traj_denoised,
         traj_next_step,
         final_state=torch.as_tensor(result.final_state),
-        model_atom_array=model_atom_array,
+        deposit=deposit,
     )
 
     if hasattr(model_wrapper, "_chiral_grad_stats") and model_wrapper._chiral_grad_stats:
