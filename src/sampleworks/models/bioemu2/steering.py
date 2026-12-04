@@ -22,8 +22,9 @@ def build_bioemu_fksteering(
     systematically within groups of ``resampling_group_size``. Every particle is a single
     structure and every particle is returned. The defaults here are BioEmu2's.
 
-    Pair it with :func:`sampleworks.models.bioemu2.sampler.build_bioemu2_edm_sampler`, whose
-    defaults match the EDM settings of BioEmu2's steered sampler. The sampleworks loss takes
+    Pair it with an ``AF3EDMSampler`` configured from
+    :func:`sampleworks.models.bioemu2.sampler.bioemu2_edm_settings`, which match the EDM
+    settings of BioEmu2's steered sampler. The sampleworks loss takes
     the place of BioEmu2's potentials, and the step scaler passed to
     :meth:`FKSteering.sample` takes the place of BioEmu2's gradient descent on the denoised
     prediction. For resampling without gradient guidance (BioEmu2's ``num_gd_steps=0``), pass

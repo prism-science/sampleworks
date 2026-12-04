@@ -84,17 +84,22 @@ algorithm as sampleworks' `FKSteering` with single structures as particles.
 `build_bioemu_fksteering()` (`models/bioemu2/steering.py`) returns an `FKSteering` with its
 settings: resample every 3 steps and at the last step, `fk_lambda=4.0`, systematic resampling,
 optional independent groups (`resampling_group_size`), and every particle returned. Pair it with
-`build_bioemu2_edm_sampler`, whose EDM settings match the steered sampler's:
+an `AF3EDMSampler` built from `bioemu2_edm_settings`, which match the steered sampler's EDM
+settings:
 
 ```python
+from sampleworks.core.samplers.edm import AF3EDMSampler, EDMSamplerConfig
 from sampleworks.core.scalers.step_scalers import DataSpaceDPSScaler
-from sampleworks.models.bioemu2.sampler import build_bioemu2_edm_sampler
+from sampleworks.models.bioemu2.sampler import bioemu2_edm_settings
 from sampleworks.models.bioemu2.steering import build_bioemu_fksteering
 
+sampler = AF3EDMSampler(
+    config=EDMSamplerConfig(**bioemu2_edm_settings(wrapper), alignment_reverse_diffusion=True)
+)
 result = build_bioemu_fksteering(num_steps=200).sample(
     structure=structure,
     model=wrapper,
-    sampler=build_bioemu2_edm_sampler(wrapper),
+    sampler=sampler,
     step_scaler=DataSpaceDPSScaler(step_size=0.0),  # resample only; >0 adds gradient guidance
     loss_function=loss,
     num_particles=16,  # 16 structures, all returned
