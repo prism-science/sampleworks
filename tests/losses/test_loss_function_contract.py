@@ -103,11 +103,12 @@ class LossCase:
 # SFC (normalize_amplitude=True -> normalized E-values) measured on the synthetic MTZ:
 # true ~2e-14, a 0.5 A perturbation ~0.34, and random ~0.44, so the 0.1 bar sits well
 # above numerical zero and ~3x below the smallest perturbation signal. diffuse_bragg
-# (normalize=True, fit_scale=True -> 1 - cos^2 on |F|) measured on the single-configuration
-# target: true ~1e-14, a 0.5 A perturbation ~0.3, so 1e-3 sits far from both. On the
-# two-configuration target (86499 reflections) the truth scores 2e-14 pure Bragg and 6e-10
-# pure diffuse. Diffuse is looser because its anisotropic component survives subtracting a
-# large radial background, which amplifies the relative error of the intensities it came from.
+# (normalize=True, fit_scale=True -> normalized MSE on scaled |F|) measured on the
+# single-configuration target: true ~4e-14, a 0.5 A perturbation ~0.14, so 1e-3 sits far
+# from both. The two-configuration bundles (86499 reflections) score with fit_scale off,
+# because their targets are on the model's absolute scale. Their diffuse term is looser
+# than the Bragg term because its anisotropic component survives subtracting a large radial
+# background, which amplifies the relative error of the intensities it came from.
 _LOSS_BUNDLES = {
     "real_space": LossBundle("test_coordinates_1vme", "loss_function_1vme", 0.01),
     "structure_factor": LossBundle("test_coordinates_1vme_sf", "loss_function_1vme_sf", 0.1),

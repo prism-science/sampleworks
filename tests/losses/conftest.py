@@ -380,6 +380,9 @@ def diffuse_bragg_losses(
 
     The pure terms are built with only the target they need, so constructing this
     fixture is itself the check that a zero weight does not require its target.
+    ``fit_scale`` is off: the targets are on the model's absolute scale, and the
+    fitted Bragg scaling model keeps state from its first evaluation, which a
+    shared loss would carry from one test into the next.
     """
     from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
     from sampleworks.core.losses.protocol import LossInputs
@@ -387,11 +390,18 @@ def diffuse_bragg_losses(
     atom_array, _ = diffuse_bragg_ensemble
     targets = diffuse_bragg_targets
     losses = {
-        1.0: DiffuseBraggLossFunction(bragg_target=targets.bragg, bragg_weight=1.0),
-        0.5: DiffuseBraggLossFunction(
-            bragg_target=targets.bragg, diffuse_target=targets.diffuse, bragg_weight=0.5
+        1.0: DiffuseBraggLossFunction(
+            bragg_target=targets.bragg, bragg_weight=1.0, fit_scale=False
         ),
-        0.0: DiffuseBraggLossFunction(diffuse_target=targets.diffuse, bragg_weight=0.0),
+        0.5: DiffuseBraggLossFunction(
+            bragg_target=targets.bragg,
+            diffuse_target=targets.diffuse,
+            bragg_weight=0.5,
+            fit_scale=False,
+        ),
+        0.0: DiffuseBraggLossFunction(
+            diffuse_target=targets.diffuse, bragg_weight=0.0, fit_scale=False
+        ),
     }
     inputs = LossInputs.from_atom_array(atom_array, ensemble_size=1)
     for loss in losses.values():
