@@ -199,7 +199,7 @@ pytest-loguru = "*"
 python-semantic-release = "*"
 # Pinned so editors, prek hooks, and CI lint and format with one Ruff version in every environment.
 ruff = "==0.16.8"
-ty = "==0.0.39"
+ty = "==1.0.0"
 
 # Differentiable structure factors and diffuse scattering. Scoped to a feature
 # rather than declared workspace-level so the analysis-only environments do not
@@ -389,19 +389,25 @@ include = ["src/sampleworks/eval/bond_angle_and_length_outlier_eval_script.py"]
 possibly-missing-attribute = "ignore"
 
 [tool.ty.rules]
+# Pre-existing type issues across the codebase; warn instead of error
+# so ty runs in CI without blocking PRs while the team fixes them.
+import-not-found = "ignore"
+incompatible-method-override = "warn"
 invalid-argument-type = "warn"
 invalid-assignment = "warn"
-invalid-method-override = "warn"
 invalid-parameter-default = "warn"
+missing-attribute = "warn"
+# Biotite's Cython members (BondList, align_optimal, ...) are invisible to ty.
+missing-module-member = "ignore"
 no-matching-overload = "warn"
 not-iterable = "warn"
 not-subscriptable = "warn"
 too-many-positional-arguments = "warn"
 unknown-argument = "warn"
-unresolved-attribute = "warn"
-# Pre-existing type issues across the codebase; warn instead of error
-# so ty runs in CI without blocking PRs while the team fixes them.
-unresolved-import = "ignore"
 unsupported-operator = "warn"
 unused-ignore-comment = "warn"
 unused-type-ignore-comment = "warn"
+
+[tool.ty.terminal]
+# ty 1.0 fails on warnings by default; the warn-level rules above are known debt, not CI failures.
+error-on-warning = false
