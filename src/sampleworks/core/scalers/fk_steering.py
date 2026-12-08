@@ -6,7 +6,7 @@ using Feynman-Kaç steering. All per-step guidance comes from a given StepScaler
 Per Singhal et al. (arXiv 2501.06848) and Boltz-1x (doi:10.1101/2024.11.19.624167)
 """
 
-from typing import Literal
+from typing import get_args, Literal
 
 import einx
 import torch
@@ -35,10 +35,6 @@ from sampleworks.utils.structure_utils import (
 
 ResamplingMethod = Literal["multinomial", "systematic"]
 
-# Log-weight given to particles with a non-finite potential, so that one bad particle loses
-# every resample instead of turning its group's weights into NaN.
-_NON_FINITE_LOG_WEIGHT = -1e4
-
 
 def resample_indices(
     log_weights: torch.Tensor,
@@ -57,8 +53,9 @@ def resample_indices(
     Parameters
     ----------
     log_weights : torch.Tensor
-        Unnormalized log-weights, shape ``(particles,)``. Non-finite entries get a weight that
-        loses every draw.
+        Unnormalized log-weights, shape ``(particles,)``. A particle with a non-finite
+        log-weight has zero probability and is never drawn; a group in which no log-weight is
+        finite keeps its particles unchanged.
     method : {"multinomial", "systematic"}
         Draw independently with replacement, or systematically.
     group_size : int | None
@@ -69,30 +66,50 @@ def resample_indices(
     torch.Tensor
         Ancestor index of every particle, shape ``(particles,)``.
     """
+    if method not in get_args(ResamplingMethod):
+        raise ValueError(f"Unknown resampling method: {method!r}")
     if group_size is not None and group_size < 1:
         raise ValueError(f"group_size must be at least 1, got {group_size}")
-    log_weights = torch.where(
-        torch.isfinite(log_weights),
-        log_weights,
-        torch.full_like(log_weights, _NON_FINITE_LOG_WEIGHT),
-    )
     indices, offset = [], 0
     for group in log_weights.split(group_size or len(log_weights)):
-        weights = F.softmax(group, dim=0)
-        n = len(weights)
-        if method == "multinomial":
-            drawn = torch.multinomial(weights, n, replacement=True)
-        elif method == "systematic":
-            positions = (
-                torch.arange(n, device=weights.device, dtype=weights.dtype)
-                + torch.rand((), device=weights.device, dtype=weights.dtype)
-            ) / n
-            drawn = torch.searchsorted(weights.cumsum(0), positions).clamp(max=n - 1)
-        else:
-            raise ValueError(f"Unknown resampling method: {method!r}")
-        indices.append(offset + drawn)
-        offset += n
+        indices.append(offset + _draw_group(group, method))
+        offset += len(group)
     return torch.cat(indices)
+
+
+def _draw_group(log_weights: torch.Tensor, method: ResamplingMethod) -> torch.Tensor:
+    """Draw ancestors for one resampling group, as indices into that group.
+
+    Parameters
+    ----------
+    log_weights : torch.Tensor
+        Unnormalized log-weights of the group, shape ``(group,)``.
+    method : {"multinomial", "systematic"}
+        Draw independently with replacement, or systematically.
+
+    Returns
+    -------
+    torch.Tensor
+        Ancestor index within the group for every particle, shape ``(group,)``.
+    """
+    n = len(log_weights)
+    finite = torch.isfinite(log_weights)
+    if not finite.any():
+        return torch.arange(n, device=log_weights.device)
+    weights = F.softmax(log_weights.masked_fill(~finite, -torch.inf), dim=0)
+    if method == "multinomial":
+        return torch.multinomial(weights, n, replacement=True)
+    positions = (
+        torch.arange(n, device=weights.device, dtype=weights.dtype)
+        + torch.rand((), device=weights.device, dtype=weights.dtype)
+    ) / n
+    cdf = weights.cumsum(0)
+    # right=True: a zero-weight particle repeats its predecessor's CDF value, so it is never the
+    # first entry above a position.
+    drawn = torch.searchsorted(cdf / cdf[-1], positions, right=True)
+    # Rounding can put a position at 1.0, past every CDF entry; give it to the last particle
+    # with weight.
+    return drawn.clamp(max=int(weights.nonzero().max()))
 
 
 class FKSteering:
@@ -102,9 +119,12 @@ class FKSteering:
     are ensembles of structures, rather than individual structures. With ``ensemble_size=1``
     particles are single structures, as in Singhal et al. and BioEmu2.
 
-    Between resamples the potential telescopes: a resample weighs each particle by
-    ``exp(fk_lambda * (loss at the previous resample - current loss))``, or
-    ``exp(-fk_lambda * loss)`` at the first one, times the sampler's proposal correction.
+    A resample weighs each particle by how much its loss fell since the previous resample,
+    ``exp(fk_lambda * (loss at the previous resample - current loss))`` (``exp(-fk_lambda *
+    loss)`` at the first resample), times the sampler's proposal corrections summed over the
+    same steps. Along a particle's line of ancestors the intermediate losses cancel, so its
+    weights multiply to ``exp(-fk_lambda * loss at the last resample)`` times every proposal
+    correction up to then, whatever ``resampling_interval`` is.
 
     Parameters
     ----------
@@ -126,8 +146,11 @@ class FKSteering:
         Particles per independent resampling group; ``None`` (default) resamples all
         particles together.
     return_all_particles : bool
-        Return every particle's ensemble, ``(particles * ensemble, atoms, 3)``, instead of the
-        lowest-loss particle's. Default is False.
+        Shape of ``GuidanceOutput.final_state``. False (default): the ensemble of the particle
+        with the lowest final loss, ``(ensemble, atoms, 3)``. True: every particle's ensemble,
+        ``(particles * ensemble, atoms, 3)``, particle-major, so rows
+        ``p * ensemble : (p + 1) * ensemble`` are particle ``p``. Writers treat each row of
+        ``final_state`` as one structure, so True writes ``particles * ensemble`` structures.
     """
 
     def __init__(
@@ -181,7 +204,9 @@ class FKSteering:
         Returns
         -------
         GuidanceOutput
-            Output containing final state, trajectory, losses, and metadata.
+            Output containing final state, trajectory, losses, and metadata. ``final_state``
+            is ``(ensemble, atoms, 3)``, or ``(particles * ensemble, atoms, 3)`` with
+            ``return_all_particles``; see the class docstring.
         """
 
         features = model.featurize(structure)
@@ -218,7 +243,8 @@ class FKSteering:
         losses: list[float | None] = []
 
         loss_prev: torch.Tensor | None = None
-        log_proposal_correction_prev: torch.Tensor | None = None
+        # Per-particle sum of the sampler's log proposal corrections since the last resample.
+        log_proposal_correction_since_resample: torch.Tensor | None = None
 
         if self.starting_step > 0:
             logger.info(
@@ -243,7 +269,7 @@ class FKSteering:
 
             if apply_guidance:
                 # A scheduled loss changes between steps; the potential increments below then
-                # telescope to the loss in force at the end, as for any annealed FK potential.
+                # sum to the loss in force at the end, as for any annealed FK potential.
                 progress = guidance_progress(i, first_guided_step, self.num_steps)
                 context = context.with_loss(loss_at_progress(loss_function, progress), loss_inputs)
 
@@ -259,9 +285,10 @@ class FKSteering:
                     loss_curr=loss_prev,
                     loss_at_last_resample=loss_at_last_resample,
                     loss_history=loss_history,
-                    log_proposal_correction=log_proposal_correction_prev,
+                    log_proposal_correction=log_proposal_correction_since_resample,
                     num_particles=num_particles,
                 )
+                log_proposal_correction_since_resample = None
 
             # PROPOSE
             step_output, denoised_4d = self._run_step(
@@ -282,7 +309,12 @@ class FKSteering:
                 loss_history.append(loss.clone())
 
             if step_output.log_proposal_correction is not None:
-                log_proposal_correction_prev = torch.as_tensor(step_output.log_proposal_correction)
+                step_correction = torch.as_tensor(step_output.log_proposal_correction)
+                log_proposal_correction_since_resample = (
+                    step_correction
+                    if log_proposal_correction_since_resample is None
+                    else log_proposal_correction_since_resample + step_correction
+                )
 
             if denoised_4d is not None:
                 trajectory_denoised.append(denoised_4d.clone().cpu())
@@ -302,7 +334,7 @@ class FKSteering:
         # final_coords_4d: (particles, ensemble, atoms, 3)
         final_coords_4d = coords_4d_current
         if self.return_all_particles:
-            # (particles * ensemble, atoms, 3)
+            # (particles * ensemble, atoms, 3), particle-major; written as that many structures.
             final_state = final_coords_4d.reshape(-1, final_coords_4d.shape[-2], 3)
         else:
             # The particle (ensemble) with the lowest final loss: (ensemble, atoms, 3).
@@ -541,8 +573,9 @@ class FKSteering:
         loss_history : list[torch.Tensor]
             History of per-particle loss tensors from previous steps; resampled in place.
         log_proposal_correction : torch.Tensor | None
-            Log-ratio of base to guided proposal, shape ``(particles,)``, or
-            ``None`` when the sampler does not produce a correction term.
+            Sum of the per-step log-ratios of base to guided proposal since the previous
+            resample, shape ``(particles,)``, or ``None`` when the sampler does not produce a
+            correction term.
         num_particles : int
             Number of FK particles.
 
