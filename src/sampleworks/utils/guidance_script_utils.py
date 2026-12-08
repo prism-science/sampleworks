@@ -247,6 +247,8 @@ def relabel_model_residues(
 ) -> AtomArray:
     """Give the model topology the input's residue labels and the B-factors the loss scored.
 
+    (NOTE: "model" refers to the structure prediction output here.)
+
     Chain, residue number and insertion code come from the input for every model residue with a
     matched atom. Residues the input lacks (termini or gaps predicted under a sequence override)
     take the chain and numbering of the nearest matched residue in the same model chain,
@@ -258,6 +260,11 @@ def relabel_model_residues(
     residue the model built inside a loop numbered with insertion codes (149A-149E in thrombin)
     gets the right code. If placement fails, the consecutive labels are kept and a warning is
     logged.
+
+    Consecutive labels repeat when the input numbering doesn't have gaps where the model has
+    "built" residues, like a refinement output numbered over modelled residues only. A chain with a
+    repeated label is numbered by the predicted structure's own residue numbers instead,
+    with a warning.
 
     Parameters
     ----------
@@ -295,7 +302,7 @@ def relabel_model_residues(
 
     # Residues the input lacks (chain ends, or gaps the model built) get residue numbers starting
     # from their neighbor. Those numbers can clash with the input's own numbers, and such a residue
-    # can take another input chain's label. The duplicate-label warning below reports these cases.
+    # can take another input chain's label. Clashing chains are renumbered below.
     for model_chain in np.unique(residue_chain):
         residues = np.flatnonzero(residue_chain == model_chain)
         known = residues[np.isin(residues, matched)]
@@ -306,22 +313,35 @@ def relabel_model_residues(
         offset[residues] = offset[nearest]
         chain[residues] = chain[nearest]
 
+    model_res_id = model_atom_array.res_id[starts]  # (n_residues,)
+    res_id = model_res_id + offset
     relabeled = model_atom_array.copy()
     relabeled.chain_id = chain[residue_of_atom]
-    relabeled.res_id = (model_atom_array.res_id[starts] + offset)[residue_of_atom]
+    relabeled.res_id = res_id[residue_of_atom]
     relabeled.ins_code = ins_code[residue_of_atom]
     relabeled.b_factor[model_idx] = struct_atom_array.b_factor[struct_idx]
     if deposit is not None:
         with _logging_deposit_failure("Numbering model residues without the deposit"):
             return place_in_deposit(relabeled, struct_atom_array, model_idx, struct_idx, deposit)
-    residue_labels = list(
-        zip(
-            chain.tolist(),
-            (model_atom_array.res_id[starts] + offset).tolist(),
-            ins_code.tolist(),
+
+    def duplicate_labels() -> list[tuple[str, int, str]]:
+        labels = Counter(zip(chain.tolist(), res_id.tolist(), ins_code.tolist()))
+        return [label for label, count in labels.items() if count > 1]
+
+    duplicates = duplicate_labels()
+    if duplicates:
+        # The input numbering leaves no room for unmodeled residues that we add in the prediction.
+        renumbered = np.isin(chain, sorted({label[0] for label in duplicates}))
+        res_id[renumbered] = model_res_id[renumbered]
+        ins_code[renumbered] = ""
+        relabeled.res_id = res_id[residue_of_atom]
+        relabeled.ins_code = ins_code[residue_of_atom]
+        logger.warning(
+            f"Continuing the input numbering on unmodeled residues repeats residue "
+            f"labels, e.g. {duplicates[:3]}. Chains {sorted(set(chain[renumbered].tolist()))} "
+            "are renumbered on the predicted model instead."
         )
-    )
-    duplicates = [label for label, count in Counter(residue_labels).items() if count > 1]
+        duplicates = duplicate_labels()
     if duplicates:
         logger.warning(
             f"Relabeled output model has duplicate residue labels {duplicates}. These residues "
@@ -598,7 +618,7 @@ def load_guidance_structure(structure_path: str | Path) -> dict[str, Any]:
 
 
 def saving_template(
-    refined_structure: dict, guidance_metadata: dict[str, Any], deposit: Deposit | None
+    input_structure: dict, guidance_metadata: dict[str, Any], deposit: Deposit | None
 ) -> AtomArray:
     """Return the structure to save a run's coordinates into, with deposited ids.
 
@@ -609,7 +629,7 @@ def saving_template(
 
     Parameters
     ----------
-    refined_structure : dict
+    input_structure : dict
         Atomworks structure dict of the input; its ``"asym_unit"`` is the input's atoms.
     guidance_metadata : dict[str, Any]
         ``GuidanceOutput.metadata`` of the run. If it has ``"model_atom_array"``, it also has
@@ -633,7 +653,7 @@ def saving_template(
             guidance_metadata["reconciler"],
             deposit,
         )
-    input_atom_array = ensure_atom_array_stack(refined_structure["asym_unit"])[0]
+    input_atom_array = ensure_atom_array_stack(input_structure["asym_unit"])[0]
     return _with_deposit_ids(input_atom_array, deposit)
 
 
@@ -956,7 +976,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             loss_function=loss_function,
         )
 
-        refined_structure = result.structure
+        input_structure = result.structure
         losses = result.losses if result.losses else []
         traj_denoised = result.metadata.get("trajectory_denoised", []) if result.metadata else []
         traj_next_step = list(result.trajectory) if result.trajectory else []
@@ -986,7 +1006,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             num_particles=args.num_particles,
         )
 
-        refined_structure = result.structure
+        input_structure = result.structure
         losses = result.losses if result.losses else []
         traj_denoised = result.metadata.get("trajectory_denoised", []) if result.metadata else []
         traj_next_step = list(result.trajectory) if result.trajectory else []
@@ -1055,7 +1075,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             loss_function=loss_function,
         )
 
-        refined_structure = result.structure
+        input_structure = result.structure
         losses = result.losses if result.losses else []
         traj_denoised = result.metadata.get("trajectory_denoised", []) if result.metadata else []
         traj_next_step = list(result.trajectory) if result.trajectory else []
@@ -1067,7 +1087,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     save_everything(
         args,
         losses,
-        saving_template(refined_structure, metadata, deposit),
+        saving_template(input_structure, metadata, deposit),
         traj_denoised,
         traj_next_step,
         final_state=torch.as_tensor(result.final_state),

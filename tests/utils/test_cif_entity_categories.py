@@ -14,6 +14,7 @@ from biotite.structure import (
     BondType,
     filter_amino_acids,
     get_residue_positions,
+    get_residue_starts,
     stack,
 )
 from biotite.structure.io.pdbx import get_structure
@@ -901,6 +902,63 @@ def test_relabel_keeps_input_labels_when_a_built_residue_contradicts_the_deposit
 
     assert not set(DEPOSIT_LABEL_ANNOTATIONS) & set(relabeled.get_annotation_categories())
     assert "lands on deposited ['HIS']" in caplog.text
+
+
+@pytest.mark.parametrize("dense_input_numbering", [False, True])
+def test_relabel_without_deposit_never_repeats_a_residue_label(
+    resources_dir: Path, dense_input_numbering: bool
+):
+    """Residues the built in loops get unique labels.
+
+    The input lacks two residues inside 1VME chain A. When its numbering skips them, the built
+    residues take the skipped numbers. When modeled residues are numbered continuously (no gaps),
+    (``dense_input_numbering``, which PDB-REDO and phenix.refine write into ``label_seq_id``), there
+    are no free numbers, so the chain gets renumbered from the model.
+    """
+    atoms = _read_by_author(resources_dir / "1vme" / "1vme_rcsb.cif")
+    chain_atoms = atoms[(atoms.chain_id == "A") & filter_amino_acids(atoms)]
+    residue = get_residue_positions(chain_atoms, np.arange(chain_atoms.array_length()))
+    struct = chain_atoms[~np.isin(residue, [5, 6])]
+    if dense_input_numbering:
+        struct.res_id = get_residue_positions(struct, np.arange(struct.array_length())) + 1
+    model = chain_atoms.copy()
+    model.res_id = residue + 1
+
+    relabeled = relabel_model_residues(model, struct, AtomReconciler.from_arrays(model, struct))
+
+    starts = get_residue_starts(relabeled)
+    labels = list(zip(relabeled.chain_id[starts], relabeled.res_id[starts], strict=True))
+    assert len(set(labels)) == len(labels)
+    expected = model.res_id if dense_input_numbering else chain_atoms.res_id
+    np.testing.assert_array_equal(relabeled.res_id, expected)
+
+
+def test_ligand_matches_its_author_chain_before_a_label_chain_of_the_same_name():
+    """Two glycerols numbered 201: author chain C (label D) and label chain C (author P).
+
+    A ligand in chain C is the first one. Without recorded author ids the name could be either
+    chain, and the author reading wins, as we do for polymer residues.
+    """
+    reference = _with_deposited_glycerol(_reference())
+    reference.block["struct_asym"] = CIFCategory(
+        {"id": ["A", "B", "C", "D"], "entity_id": ["1", "2", "3", "3"]}
+    )
+    reference.block["pdbx_nonpoly_scheme"] = CIFCategory(
+        {
+            "asym_id": ["C", "D"],
+            "entity_id": ["3", "3"],
+            "mon_id": ["GOL", "GOL"],
+            "pdb_strand_id": ["P", "C"],
+            "pdb_seq_num": ["201", "201"],
+            "pdb_ins_code": [".", "."],
+        }
+    )
+
+    annotated = annotate_deposit_ids(
+        _output([1, 2, 3], extra=(("C", 201, "GOL"),)), Deposit.from_cif(reference)
+    )
+
+    assert annotated.deposit_label_asym_id[annotated.res_name == "GOL"].tolist() == ["D"]
 
 
 def _with_free_amino_acid(chain: str, renumber: bool) -> AtomArray:

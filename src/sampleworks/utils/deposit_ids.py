@@ -740,7 +740,9 @@ def _resolve_deposit_positions(
             continue
         if name == "author lookup":
             with suppress(DepositMismatchError):
-                if by_label_ids() != positions:
+                label_positions = by_label_ids()
+                _one_residue_per_position(label_positions, atom_array)
+                if label_positions != positions:
                     logger.warning(
                         "The residue ids place the structure at different deposited positions "
                         "when read as author ids and as label ids. This happens when the author "
@@ -838,11 +840,12 @@ def _match_deposited_ligands(
 
     A residue without a polymer position matches a row when its ``res_id``, ``ins_code`` and
     ``res_name`` equal ``pdb_seq_num``, ``pdb_ins_code`` and ``mon_id`` in that row, and its
-    ``chain_id`` equals ``asym_id`` or ``pdb_strand_id`` (inputs may carry either). Residues
-    without a match, such as a ligand missing from the deposited mmCIF, are left out.
+    ``chain_id`` equals ``pdb_strand_id`` or, when no row matches that way, ``asym_id``
+    (inputs may carry either). Residues without a match, such as a ligand missing from the
+    deposited mmCIF, are left out.
 
     If the input file recorded author ids (``_recorded_author_ids``), they are used in place
-    of ``chain_id`` and ``res_id``.
+    of ``chain_id`` and ``res_id``, and are matched to ``pdb_strand_id`` only.
 
     Parameters
     ----------
@@ -865,7 +868,9 @@ def _match_deposited_ligands(
     """
     if not nonpoly:
         return {}
-    candidates: dict[tuple[str, ...], set[int]] = {}  # (chain, number, code, monomer) -> rows
+    # (chain, number, code, monomer) -> rows, with the chain read as author or as label chain
+    by_strand: dict[tuple[str, ...], set[int]] = {}
+    by_asym: dict[tuple[str, ...], set[int]] = {}
     for index, (asym, strand, number, code, monomer) in enumerate(
         zip(
             nonpoly["asym_id"],
@@ -876,12 +881,12 @@ def _match_deposited_ligands(
             strict=True,
         )
     ):
-        for chain in (asym, strand):
-            candidates.setdefault((chain, number, code, monomer), set()).add(index)
-    chains, numbers = _recorded_author_ids(residue_atoms) or (
-        residue_atoms.chain_id,
-        residue_atoms.res_id.astype(str),
-    )
+        by_strand.setdefault((strand, number, code, monomer), set()).add(index)
+        by_asym.setdefault((asym, number, code, monomer), set()).add(index)
+    recorded = _recorded_author_ids(residue_atoms)
+    if recorded is not None:
+        by_asym = {}  # recorded ids are author ids, so they never name a label chain
+    chains, numbers = recorded or (residue_atoms.chain_id, residue_atoms.res_id.astype(str))
     ligands: dict[int, int] = {}
     for residue, (position, *key) in enumerate(
         zip(
@@ -893,7 +898,9 @@ def _match_deposited_ligands(
             strict=True,
         )
     ):
-        matches = candidates.get(tuple(key), set()) if position is None else set()
+        matches = set()
+        if position is None:
+            matches = by_strand.get(tuple(key)) or by_asym.get(tuple(key), set())
         if len(matches) > 1:
             raise DepositMismatchError(
                 f"{key[3]} {key[0]} {key[1]}{key[2]} names several deposited ligands"

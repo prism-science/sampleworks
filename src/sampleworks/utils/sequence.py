@@ -16,7 +16,7 @@ from atomworks.io.utils.sequence import get_1_from_3_letter_code
 from biotite.sequence import Alphabet, GeneralSequence, ProteinSequence
 from biotite.sequence.align import align_optimal, SubstitutionMatrix
 from biotite.sequence.io.fasta import FastaFile
-from biotite.structure import get_residue_starts
+from biotite.structure import AtomArray, AtomArrayStack, get_residue_starts
 from biotite.structure.info import residue as ccd_residue
 from loguru import logger
 
@@ -399,6 +399,32 @@ def align_sequences(
     return positions, len(alignments) > 1
 
 
+def _author_numbers(chain_array: AtomArray | AtomArrayStack, starts: np.ndarray) -> np.ndarray:
+    """Return the residue numbers that show where a chain skips unmodelled residues.
+
+    Refinement programs (phenix.refine, PDB-REDO) number ``label_seq_id`` over the modelled
+    residues only, so it has no jump at an unmodelled loop. The author numbers keep the jump.
+
+    Parameters
+    ----------
+    chain_array : AtomArray | AtomArrayStack
+        Atoms of one chain.
+    starts : np.ndarray
+        Index of the first atom of each residue, shape ``(n_residues,)``.
+
+    Returns
+    -------
+    np.ndarray
+        ``auth_seq_id`` of each residue when the chain has that annotation and every value is
+        an integer, otherwise ``res_id``. Shape ``(n_residues,)``.
+    """
+    if "auth_seq_id" in chain_array.get_annotation_categories():
+        author_numbers = np.asarray(chain_array.auth_seq_id)[starts].astype(str)
+        if np.all(np.char.isdigit(np.char.lstrip(author_numbers, "-"))):
+            return author_numbers.astype(np.int64)
+    return chain_array.res_id[starts]
+
+
 def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> dict[str, Any]:
     """Return a structure with its protein-chain sequence overridden when provided.
 
@@ -491,7 +517,7 @@ def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> 
         )
 
     residue_seq_idx, ambiguous_at = align_to_sequence(
-        observed_seq, sequence, residue_ids, insertion_codes
+        observed_seq, sequence, _author_numbers(chain_array, starts[:-1]), insertion_codes
     )
     if ambiguous_at is not None:
         logger.warning(
