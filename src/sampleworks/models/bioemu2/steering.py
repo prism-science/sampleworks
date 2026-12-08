@@ -6,7 +6,6 @@ from sampleworks.core.scalers.fk_steering import FKSteering
 def build_bioemu_fksteering(
     num_steps: int = 200,
     *,
-    ensemble_size: int = 1,
     resampling_interval: int = 3,
     fk_lambda: float = 4.0,
     resampling_group_size: int | None = None,
@@ -31,15 +30,13 @@ def build_bioemu_fksteering(
     ``DataSpaceDPSScaler(step_size=0.0)``: it reports the loss but does not move particles.
     (``NoScalingScaler`` reports a zero loss, so nothing would be resampled.)
     ``FKSteering.sample(..., num_particles=n)`` returns ``n`` structures, BioEmu2's
-    ``batch_size``.
+    ``batch_size``. To resample whole ensembles instead of single structures, construct
+    ``FKSteering`` directly with ``ensemble_size > 1``.
 
     Parameters
     ----------
     num_steps : int
         Diffusion steps.
-    ensemble_size : int
-        Structures per particle. BioEmu2 uses 1; larger values resample whole ensembles, scored
-        together by the loss, and return ``num_particles * ensemble_size`` structures.
     resampling_interval : int
         Steps between resamples.
     fk_lambda : float
@@ -58,7 +55,7 @@ def build_bioemu_fksteering(
         Trajectory scaler that resamples systematically and returns every particle.
     """
     return FKSteering(
-        ensemble_size=ensemble_size,
+        ensemble_size=1,
         num_steps=num_steps,
         resampling_interval=resampling_interval,
         fk_lambda=fk_lambda,
