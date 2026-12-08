@@ -77,6 +77,64 @@ The checkpoint resolves from `--model-checkpoint`, `BIOEMU2_CHECKPOINT`,
 `/checkpoints/bioemu2-preview/checkpoint.ckpt`, then
 `/mnt/diffuse-shared/raw/checkpoints/bioemu2-preview/checkpoint.ckpt`.
 
+## Steering
+
+BioEmu2's `edm_fk` sampler (`GuidedFKSampler`) is FK steering per Singhal et al., the same
+algorithm as sampleworks' `FKSteering` with single structures as particles.
+`build_bioemu_fksteering()` (`models/bioemu2/steering.py`) returns an `FKSteering` with its
+settings: resample every 3 steps and at the last step, `fk_lambda=4.0`, systematic resampling,
+optional independent groups (`resampling_group_size`), and every particle returned. Pair it with
+an `AF3EDMSampler` built from `bioemu2_edm_settings`, which match the steered sampler's EDM
+settings:
+
+```python
+from sampleworks.core.samplers.edm import AF3EDMSampler, EDMSamplerConfig
+from sampleworks.core.scalers.step_scalers import DataSpaceDPSScaler
+from sampleworks.models.bioemu2.sampler import bioemu2_edm_settings
+from sampleworks.models.bioemu2.steering import build_bioemu_fksteering
+
+sampler = AF3EDMSampler(
+    config=EDMSamplerConfig(**bioemu2_edm_settings(wrapper), alignment_reverse_diffusion=True)
+)
+result = build_bioemu_fksteering(num_steps=200).sample(
+    structure=structure,
+    model=wrapper,
+    sampler=sampler,
+    step_scaler=DataSpaceDPSScaler(step_size=0.0),  # resample only; >0 adds gradient guidance
+    loss_function=loss,
+    num_particles=16,  # 16 structures, all returned
+)
+```
+
+`build_bioemu_fksteering` is Python-only. The CLI never calls it:
+`sampleworks-guidance --model bioemu2 --guidance-type fk_steering` builds a plain `FKSteering`
+from the `--fk-*` flags, which resamples multinomially (by default every step) and returns the
+lowest-loss particle.
+
+`FKSteering` gained the options this needs, all off by default: `resampling_method`
+(`"multinomial"` or `"systematic"`), `resampling_group_size` and `return_all_particles`. With
+`return_all_particles`, `final_state` holds every particle's ensemble,
+`(particles * ensemble, atoms, 3)`, and `refined.cif` gets that many models; otherwise it is the
+lowest-loss particle's `(ensemble, atoms, 3)`. Three changes apply to every run:
+
+- With `resampling_interval > 1`, a resample now weighs particles by the loss change since the
+  previous resample, as BioEmu2 does, instead of the change over the last step only.
+  `resampling_interval=1` (the CLI default) is unchanged.
+- With `resampling_interval > 1`, the sampler's proposal corrections are summed over every step
+  since the previous resample instead of taking the last step's alone. How each step's
+  correction is computed is tracked in #711.
+- A particle with a non-finite loss is never drawn at a resample, instead of making the softmax
+  NaN; a resampling group in which every loss is non-finite keeps its particles.
+
+What is not reproduced:
+
+- BioEmu2's gradient guidance runs 20 gradient-descent steps on the denoised prediction with
+  per-potential, time-dependent weights; here the step scaler takes one guidance step per
+  diffusion step (#712).
+- BioEmu2's potentials can anneal their resampling weight with time; `fk_lambda` is constant
+  (#713).
+- BioEmu2's FKC sampler (`edm_fkc`, annealed tilt with a reheat schedule) is not ported (#714).
+
 ## Environment
 
 `bioemu2` / `bioemu2-dev` pixi environments (Python 3.12, `bioemu2==0.1.0rc0`). Linux uses
@@ -130,4 +188,5 @@ high-quality physicality check, and the median CA-RMSD to the input.
 
 - Bake the checkpoint into the checkpoints image used by `Dockerfile` (`CHECKPOINTS_IMAGE`).
 - Disulfide `Bond`s and contact conditioning are not passed to BioEmu2.
-- Reproducing BioEmu2's steered sampling with sampleworks' `FKSteering` is a separate, stacked PR.
+- CLI flags for the new `FKSteering` options and a CLI route to `build_bioemu_fksteering`; both
+  are Python-only for now (see Steering).
