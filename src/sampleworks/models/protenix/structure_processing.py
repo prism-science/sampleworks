@@ -1,7 +1,6 @@
-import copy
 import functools
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -41,53 +40,6 @@ class ChainEntity(NamedTuple):
 
     entity_index: int
     copy_id: int
-
-
-def merge_covalent_bonds(covalent_bonds, all_entity_counts):
-    """Merge covalent bonds with same entity and position.
-
-    Parameters
-    ----------
-    covalent_bonds: list[dict]
-        List of covalent bond dictionaries.
-    all_entity_counts: dict[str, int]
-        Mapping of entity_id to chain count.
-
-    Returns
-    -------
-    list[dict]
-        List of merged covalent bond dictionaries.
-    """
-    bonds_recorder = defaultdict(list)
-    bonds_entity_counts = {}
-
-    for bond_dict in covalent_bonds:
-        bond_unique_string = [str(bond_dict.get("bondOrder", 1))]
-        entity_counts = (
-            all_entity_counts[str(bond_dict["entity1"])],
-            all_entity_counts[str(bond_dict["entity2"])],
-        )
-        for i in range(2):
-            for j in ["entity", "position", "atom"]:
-                k = f"{j}{i + 1}"
-                bond_unique_string.append(str(bond_dict[k]))
-        bond_unique_string = "_".join(bond_unique_string)
-        bonds_recorder[bond_unique_string].append(bond_dict)
-        bonds_entity_counts[bond_unique_string] = entity_counts
-
-    merged_covalent_bonds = []
-    for k, v in bonds_recorder.items():
-        counts1 = bonds_entity_counts[k][0]
-        counts2 = bonds_entity_counts[k][1]
-        if counts1 == counts2 == len(v):
-            bond_dict_copy = copy.deepcopy(v[0])
-            del bond_dict_copy["copy1"]
-            del bond_dict_copy["copy2"]
-            merged_covalent_bonds.append(bond_dict_copy)
-        else:
-            merged_covalent_bonds.extend(v)
-
-    return merged_covalent_bonds
 
 
 @functools.cache
@@ -407,7 +359,8 @@ def _covalent_bonds(
     Returns
     -------
     list[dict[str, Any]]
-        Unmerged Protenix ``covalent_bonds`` entries.
+        Protenix ``covalent_bonds`` entries. Each entry names the copy of both chains.
+        Without copies, Protenix bonds copy k of one entity to copy k of the other.
     """
     positions = _residue_positions(atom_array, is_polymer_atom)
     bonds = _select_covalent_bonds(atom_array, is_polymer_atom, positions, has_modifications)
@@ -452,12 +405,7 @@ def structure_to_protenix_json(structure: dict) -> dict[str, Any]:
     )
     covalent_bonds = _covalent_bonds(atom_array, is_polymer_atom, chain_entities, has_modifications)
     if covalent_bonds:
-        entity_counts = {
-            str(entity_index): entity_dict["count"]
-            for entity_index, entry in enumerate(sequences, start=1)
-            for entity_dict in entry.values()
-        }
-        json_dict["covalent_bonds"] = merge_covalent_bonds(covalent_bonds, entity_counts)
+        json_dict["covalent_bonds"] = covalent_bonds
 
     json_dict["name"] = structure.get("metadata", {}).get("name", "sample")
 
