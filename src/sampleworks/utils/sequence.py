@@ -86,7 +86,7 @@ def split_chain_sequences(sequence: str) -> tuple[str, ...]:
     Parameters
     ----------
     sequence : str
-        One sequence per protein chain, joined by ``CHAIN_SEQUENCE_SEPARATOR``.
+        One sequence per protein chain, joined by ``":"`` (:data:`CHAIN_SEQUENCE_SEPARATOR`).
         A sequence without a separator is a single chain. Case-insensitive.
 
     Returns
@@ -127,14 +127,14 @@ def resolve_sequence_arg(
     Returns
     -------
     str or None
-        The amino-acid sequence, with chains joined by ``CHAIN_SEQUENCE_SEPARATOR``,
-        or ``None`` when *value* is empty.
+        The amino-acid sequence, with chains joined by ``":"``
+        (:data:`CHAIN_SEQUENCE_SEPARATOR`), or ``None`` when *value* is empty.
 
     Raises
     ------
     ValueError
-        If a FASTA file contains no sequence, a chain sequence is empty, or a
-        chain sequence is not a valid protein sequence.
+        If a FASTA file has no records or an empty record, a chain sequence is empty, or
+        a chain sequence is not a valid protein sequence.
     """
     if value is None:
         return None
@@ -151,8 +151,8 @@ def resolve_sequence_arg(
     # Check the suffix first: stat() on a literal sequence > 255 chars raises ENAMETOOLONG.
     if path.suffix.lower() in _FASTA_EXTENSIONS and path.is_file():
         records = [record_sequence.strip() for _, record_sequence in FastaFile.read_iter(path)]
-        if not any(records):
-            raise ValueError(f"FASTA file contains no sequence: {path}")
+        if not records or not all(records):
+            raise ValueError(f"FASTA file {path} must hold one non-empty record per protein chain")
         sequence = CHAIN_SEQUENCE_SEPARATOR.join(records)
 
     return CHAIN_SEQUENCE_SEPARATOR.join(split_chain_sequences(sequence))
@@ -539,8 +539,8 @@ def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> 
     structure : dict[str, Any]
         Atomworks-parsed structure containing a ``chain_info`` mapping.
     sequence : str or None
-        One-letter amino-acid sequence per protein chain, joined by
-        ``CHAIN_SEQUENCE_SEPARATOR`` (``SEQ:SEQ``) in the order the protein chains
+        One-letter amino-acid sequence per protein chain, joined by ``":"``
+        (:data:`CHAIN_SEQUENCE_SEPARATOR`, e.g. ``SEQ:SEQ``) in the order the protein chains
         appear in ``chain_info``. Non-protein chains (ligands, nucleic acids) keep
         their parsed definitions. ``None`` or an empty string leaves the structure
         unchanged.

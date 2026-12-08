@@ -89,7 +89,7 @@ def test_resolve_sequence_arg_rejects_fasta_with_empty_record(tmp_path: Path):
     fasta = tmp_path / "sequences.fasta"
     fasta.write_text(">first\nACD\n>second\n")
 
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(ValueError, match="non-empty record"):
         resolve_sequence_arg(fasta)
 
 
@@ -98,7 +98,7 @@ def test_resolve_sequence_arg_rejects_empty_fasta(tmp_path: Path):
     fasta = tmp_path / "empty.fasta"
     fasta.write_text(">protein\n")
 
-    with pytest.raises(ValueError, match="no sequence"):
+    with pytest.raises(ValueError, match="non-empty record"):
         resolve_sequence_arg(fasta)
 
 
