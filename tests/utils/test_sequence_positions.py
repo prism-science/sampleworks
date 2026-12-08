@@ -81,7 +81,7 @@ def test_existing_seq_idx_is_preserved():
     atoms = _chain_atoms("A", [(1, "", "ALA"), (2, "", "CYS")])
     atoms.set_annotation("seq_idx", np.repeat([4, 7], 2))
 
-    annotated = annotate_sequence_positions(atoms, {"A": _protein_info("AC")})
+    annotated = annotate_sequence_positions(atoms, {"A": _protein_info("GGGGAGGC")})
 
     assert _residue_seq_idx(annotated) == [4, 7]
 
@@ -107,6 +107,24 @@ def test_unknown_res_id_raises():
 
     with pytest.raises(ValueError, match=r"Chain A.*\[99\]"):
         annotate_sequence_positions(atoms, {"A": _protein_info("ACD", res_ids=[1, 2, 3])})
+
+
+def test_partial_chain_with_insertion_codes_raises():
+    """Residues 3 and 3A beside an unresolved gap cannot both be placed by number."""
+    atoms = _chain_atoms("A", [(3, "", "ALA"), (3, "A", "CYS"), (5, "", "GLU")])
+    info = _protein_info("MKACDE", res_ids=[1, 2, 3, 4, 5, 6])
+
+    with pytest.raises(ValueError, match=r"Chain A.*\[3\]"):
+        annotate_sequence_positions(atoms, {"A": info})
+
+
+def test_partial_chain_with_repeated_deposited_number_raises():
+    """A residue number listed twice in the deposited numbering has no single position."""
+    atoms = _chain_atoms("A", [(3, "", "ALA"), (5, "", "GLU")])
+    info = _protein_info("MKACDE", res_ids=[1, 2, 3, 3, 4, 5])
+
+    with pytest.raises(ValueError, match=r"Chain A.*\[3\]"):
+        annotate_sequence_positions(atoms, {"A": info})
 
 
 def test_partial_chain_without_res_id_numbering_raises():
