@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import sampleworks.utils.guidance_script_utils as guidance_script_utils
 import torch
+from atomworks.enums import ChainType
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure import (
     AtomArray,
@@ -24,6 +25,7 @@ from sampleworks.utils.deposit_ids import (
     annotate_deposit_ids,
     Deposit,
     DEPOSIT_LABEL_ANNOTATIONS,
+    DepositMismatchError,
     place_in_deposit,
     set_deposited_structure,
 )
@@ -1261,3 +1263,161 @@ def test_loaded_guidance_input_is_placed_by_the_author_ids_its_file_records(reso
     np.testing.assert_array_equal(placed.res_id, np.asarray(polymer.auth_seq_id).astype(int))
     np.testing.assert_array_equal(placed.deposit_label_asym_id, polymer.chain_id)
     np.testing.assert_array_equal(placed.deposit_label_seq_id, polymer.res_id.astype(str))
+
+
+def _modelled_residues_only(reference: CIFFile, dense_author_numbers: bool = False) -> CIFFile:
+    """Rewrite a single-chain deposit the way PDB-REDO and phenix.refine write their output.
+
+    ``entity_poly_seq`` and ``pdbx_poly_seq_scheme`` keep only the modelled residues, and the
+    label sequence numbers run 1..n over them. Author numbers keep their gaps unless
+    ``dense_author_numbers``.
+
+    Side effect: ``reference`` is modified in place and returned.
+    """
+    block = reference.block
+    scheme = {name: column.as_array(str) for name, column in block["pdbx_poly_seq_scheme"].items()}
+    poly_seq = {name: column.as_array(str) for name, column in block["entity_poly_seq"].items()}
+    modelled = np.isin(scheme["pdb_seq_num"], block["atom_site"]["auth_seq_id"].as_array(str))
+    dense = np.arange(1, modelled.sum() + 1).astype(str)
+    scheme = {name: values[modelled] for name, values in scheme.items()}
+    scheme["seq_id"] = scheme["ndb_seq_num"] = dense
+    if dense_author_numbers:
+        scheme["pdb_seq_num"] = scheme["auth_seq_num"] = dense
+    block["pdbx_poly_seq_scheme"] = CIFCategory(scheme)
+    block["entity_poly_seq"] = CIFCategory(
+        {**{name: values[modelled] for name, values in poly_seq.items()}, "num": dense}
+    )
+    return reference
+
+
+def test_with_sequences_restores_the_positions_a_refinement_output_leaves_out(
+    resources_dir: Path, seq_5i09_deposited: str
+):
+    """Extending a modelled-residues-only 5I09 deposit gives back the full deposited sequence.
+
+    The deposit lists 386 residues, 20 of them unmodelled (both termini and two loops). With
+    those rows removed and the label numbers closed up, the full sequence and the author
+    numbers must put every residue back at its deposited label and author number.
+    """
+    path = resources_dir / "5I09" / "5I09_prediction.cif"
+    deposited = Deposit.from_cif(CIFFile.read(str(path)))
+    modelled_only = Deposit.from_cif(_modelled_residues_only(CIFFile.read(str(path))))
+    assert len(modelled_only.scheme) == 366
+
+    extended = modelled_only.with_sequences({"A": seq_5i09_deposited})
+
+    assert extended.scheme == deposited.scheme
+    for column in ("num", "mon_id"):
+        np.testing.assert_array_equal(
+            extended.block["entity_poly_seq"][column].as_array(str),
+            deposited.block["entity_poly_seq"][column].as_array(str),
+        )
+    assert deposited.with_sequences({"A": seq_5i09_deposited}) is deposited
+
+
+def test_with_sequences_rejects_a_deposit_whose_author_numbers_leave_no_room(
+    resources_dir: Path, seq_5i09_deposited: str
+):
+    """Author numbers without gaps cannot say where the loops are, or number their residues."""
+    reference = CIFFile.read(str(resources_dir / "5I09" / "5I09_prediction.cif"))
+    modelled_only = Deposit.from_cif(_modelled_residues_only(reference, dense_author_numbers=True))
+
+    with pytest.raises(DepositMismatchError):
+        modelled_only.with_sequences({"A": seq_5i09_deposited})
+
+
+def test_with_sequences_reserves_ligand_author_numbers():
+    """A free serine on author chain Q must not become the next polymer residue."""
+    reference = _reference()
+    reference.block["pdbx_nonpoly_scheme"] = CIFCategory(
+        {
+            "asym_id": ["C"],
+            "entity_id": ["3"],
+            "mon_id": ["SER"],
+            "pdb_strand_id": ["Q"],
+            "pdb_seq_num": ["-1"],
+            "pdb_ins_code": ["."],
+        }
+    )
+    deposit = Deposit.from_cif(reference)
+    with pytest.raises(DepositMismatchError, match="no free author number"):
+        deposit.with_sequences({"B": "GGS"})
+
+
+def test_with_sequences_preserves_interleaved_alternatives():
+    """Both CYS and CSO move together even when another entity separates their rows."""
+    reference = _reference()
+    for category in ("entity_poly_seq", "pdbx_poly_seq_scheme"):
+        columns = reference.block[category]
+        order = [*range(10), 11, 10, 12]
+        reference.block[category] = CIFCategory(
+            {name: column.as_array(str)[order] for name, column in columns.items()}
+        )
+    deposit = Deposit.from_cif(reference)
+    extended = deposit.with_sequences({"A": "AMGHHHHMCKC"})
+    assert extended.chain_positions["B"] == deposit.chain_positions["B"]
+    for category, number in (("entity_poly_seq", "num"), ("pdbx_poly_seq_scheme", "seq_id")):
+        columns = extended.block[category]
+        alternatives = columns[number].as_array(str) == "11"
+        assert columns["mon_id"].as_array(str)[alternatives].tolist() == ["CYS", "CSO"]
+        assert deposit.block[category][number].as_array(str)[[9, 10, 11]].tolist() == [
+            "10",
+            "1",
+            "10",
+        ]
+
+
+def test_with_sequences_extends_each_copy_of_an_entity():
+    """Copies share sequence positions but retain their own author chains."""
+    deposit = Deposit.from_cif(_swapped_homodimer())
+    extended = deposit.with_sequences({"A": "MGHHHHMCKCS"})
+    assert extended.chain_positions["A"][-1].author_key == ("B", "11", "")
+    assert extended.chain_positions["B"][-1].author_key == ("A", "11", "")
+    with pytest.raises(DepositMismatchError, match="different sequences"):
+        deposit.with_sequences({"A": "MGHHHHMCKCS", "B": "MGHHHHMCKCA"})
+
+
+@pytest.mark.parametrize("missing_chain", ["A", "B"])
+def test_with_sequences_rejects_inconsistent_scheme(missing_chain):
+    """A missing scheme row cannot silently change shared entity numbering."""
+    reference = _swapped_homodimer()
+    scheme = reference.block["pdbx_poly_seq_scheme"]
+    keep = (scheme["asym_id"].as_array(str) != missing_chain) | (
+        scheme["seq_id"].as_array(str) != "1"
+    )
+    reference.block["pdbx_poly_seq_scheme"] = CIFCategory(
+        {name: column.as_array(str)[keep] for name, column in scheme.items()}
+    )
+    with pytest.raises(DepositMismatchError, match="fit the full sequence differently"):
+        Deposit.from_cif(reference).with_sequences({"A": "MGHHHHMCKCS"})
+
+
+def test_with_sequences_rejects_missing_entity_position():
+    """An entity residue absent from the only chain has no label number to carry over."""
+    reference = _reference()
+    scheme = reference.block["pdbx_poly_seq_scheme"]
+    reference.block["pdbx_poly_seq_scheme"] = CIFCategory(
+        {name: column.as_array(str)[:-1] for name, column in scheme.items()}
+    )
+    with pytest.raises(DepositMismatchError, match="lacks a chain position"):
+        Deposit.from_cif(reference).with_sequences({"B": "GS"})
+
+
+@pytest.mark.parametrize("sequence, reason", [("GGG", "several ways"), ("GAS", "does not fit")])
+def test_invalid_override_keeps_deposited_sequence(
+    sequence, reason, caplog: pytest.LogCaptureFixture
+):
+    """Guidance warns and keeps the deposit when the two glycines fit twice or not at all."""
+    deposit = Deposit.from_cif(_reference())
+    structure = {
+        "chain_info": {
+            "B": {
+                "chain_type": ChainType.POLYPEPTIDE_L,
+                "processed_entity_canonical_sequence": sequence,
+            },
+            "C": {"chain_type": ChainType.NON_POLYMER},
+        }
+    }
+    assert guidance_script_utils._with_override_sequences(deposit, structure) is deposit
+    assert "Keeping the deposited sequence" in caplog.text
+    assert reason in caplog.text
