@@ -628,7 +628,7 @@ def _chain_sequence_positions(
     ------
     ValueError
         If the chain is not fully observed and its residues cannot be placed through
-        ``info["res_id"]``.
+        ``info["res_id"]``, including when a residue number is repeated (insertion codes).
     """
     sequence_length = len(info["processed_entity_canonical_sequence"])
     # A fully observed chain needs no numbering, which also keeps insertion-code residues apart.
@@ -638,6 +638,18 @@ def _chain_sequence_positions(
         raise ValueError(
             f"Chain {chain_id} has {len(residue_ids)} observed residues but a sequence of "
             f"{sequence_length}, and its chain_info has no res_id numbering to place them"
+        )
+    observed_ids, observed_counts = np.unique(residue_ids, return_counts=True)
+    deposited_ids, deposited_counts = np.unique(np.asarray(info["res_id"]), return_counts=True)
+    repeated = np.union1d(
+        observed_ids[observed_counts > 1],
+        np.intersect1d(deposited_ids[deposited_counts > 1], observed_ids),
+    )
+    if repeated.size:
+        raise ValueError(
+            f"Chain {chain_id} is partially observed and repeats res_id(s) "
+            f"{repeated[:10].tolist()} (insertion codes), so its residues cannot be placed by "
+            f"number. For a protein chain, a sequence override places them by alignment"
         )
     position_of = {int(res_id): i for i, res_id in enumerate(info["res_id"])}
     unplaced = sorted({int(res_id) for res_id in residue_ids} - position_of.keys())
