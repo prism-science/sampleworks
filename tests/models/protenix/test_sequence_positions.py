@@ -318,6 +318,34 @@ def test_crossed_bonds_keep_their_copies():
     assert result["covalent_bonds"] == [_bond(1, 2), _bond(2, 1)]
 
 
+def test_bond_between_insertion_coded_ligand_residues_is_kept():
+    """Ligand residues 201 and 201A are separate residues, and the bond between them is kept."""
+    atoms = _atoms(
+        ["A", "B", "B"],
+        [1, 201, 201],
+        ["ALA", "NAG", "NAG"],
+        ["CA", "O4", "C1"],
+        [(1, 2, BondType.SINGLE)],
+        ins_code=["", "", "A"],
+    )
+    structure = {"asym_unit": atoms, "chain_info": {"A": _protein_info("A"), "B": LIGAND_INFO}}
+
+    result = structure_to_protenix_json(structure)
+
+    assert result["covalent_bonds"] == [
+        {
+            "entity1": 2,
+            "position1": 1,
+            "atom1": "O4",
+            "copy1": 1,
+            "entity2": 2,
+            "position2": 2,
+            "atom2": "C1",
+            "copy2": 1,
+        }
+    ]
+
+
 def test_multi_residue_ligand_positions_are_residue_ordinals():
     """Position each ligand residue by its order in the ligand chain."""
     atoms = _atoms(
