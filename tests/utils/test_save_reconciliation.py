@@ -61,11 +61,11 @@ def test_save_restores_input_numbering_and_keeps_model_only_atoms_in_residue(tmp
     save_everything(
         _guidance_config(tmp_path),
         losses=[],
-        refined_structure={"asym_unit": struct.copy()},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[],
         traj_next_step=[],
         final_state=coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
+        deposit=None,
     )
 
     output_path = tmp_path / "refined.cif"
@@ -105,11 +105,11 @@ def test_save_writes_modeled_met_and_input_b_factors_at_mse_position(tmp_path: P
     save_everything(
         _guidance_config(tmp_path),
         losses=[],
-        refined_structure={"asym_unit": unfiltered},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[],
         traj_next_step=[],
         final_state=coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
+        deposit=None,
     )
 
     output = load_structure_with_altlocs(tmp_path / "refined.cif")
@@ -153,23 +153,24 @@ def test_relabel_fills_gaps_per_offset_and_keeps_model_only_chain():
     )
 
 
-def test_relabel_warns_when_gap_residues_reuse_an_input_label(caplog):
-    """A gap residue numbered from its neighbor can end up with an existing label, and
-    we warn about it."""
+def test_relabel_numbers_by_the_model_when_gap_residues_reuse_an_input_label(caplog):
+    """A gap residue numbered from its neighbor can end up with an existing label. The chain
+    then takes the model's numbers, and we warn about it."""
     model = build_test_atom_array(
         chain_ids=["A"] * 3, res_ids=[1, 2, 3], atom_names=["CA"] * 3, b_factor_value=20.0
     )
     struct = build_test_atom_array(
         chain_ids=["X", "X"], res_ids=[11, 12], atom_names=["CA", "CA"], b_factor_value=50.0
     )
-    # Model residues 1 and 3 are matched; the gap residue 2 follows residue 1 and takes 12.
+    # Model residues 1 and 3 are matched; the gap residue 2 follows residue 1 and would take 12.
     struct.set_annotation("seq_idx", np.array([0, 2]))
 
     with caplog.at_level(logging.WARNING):
         relabeled = relabel_model_residues(model, struct, AtomReconciler.from_arrays(model, struct))
 
-    assert relabeled.res_id.tolist() == [11, 12, 12]
-    assert "duplicate residue labels" in caplog.text
+    assert relabeled.chain_id.tolist() == ["X"] * 3
+    assert relabeled.res_id.tolist() == [1, 2, 3]
+    assert "repeats residue labels" in caplog.text
 
 
 def test_relabel_numbers_residues_the_input_lacks_from_their_neighbors():
@@ -213,11 +214,11 @@ def test_save_maps_each_final_and_trajectory_coordinate_set(
     save_everything(
         _guidance_config(tmp_path, guidance_type),
         losses=[],
-        refined_structure={"asym_unit": struct.copy()},
+        template_atom_array=relabel_model_residues(model, struct, reconciler),
         traj_denoised=[trajectory_shape(denoised_coords)],
         traj_next_step=[trajectory_shape(next_coords)],
         final_state=final_coords,
-        model_atom_array=relabel_model_residues(model, struct, reconciler),
+        deposit=None,
     )
 
     paths_and_expected = [

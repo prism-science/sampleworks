@@ -518,6 +518,23 @@ def test_residue_after_gap_is_not_pulled_across_the_gap():
     np.testing.assert_array_equal(updated.seq_idx, [*range(0, 12), *range(17, 23)])
 
 
+def test_gap_follows_author_numbers_when_label_numbers_have_no_gap():
+    """A refinement output may number label ids over modelled residues only, ignoring gaps.
+    Author ids keep the gap, generally, so we should trust those when available.
+
+    Same 5I09 motif as above, but ``res_id`` (the label number) runs 1-18 without a jump, as
+    PDB-REDO and phenix.refine write it. The author numbers still skip 126-130.
+    """
+    structure = _single_chain_structure(list(range(1, 19)), "MVEATAQETDFK" + "SRHMLS")
+    structure["asym_unit"].set_annotation(
+        "auth_seq_id", np.array([*range(114, 126), *range(131, 137)])
+    )
+
+    updated = apply_sequence_override(structure, "MVEATAQETDFKSHLDGSRHMLS")["asym_unit"]
+
+    np.testing.assert_array_equal(updated.seq_idx, [*range(0, 12), *range(17, 23)])
+
+
 def test_5i09_observed_residues_follow_author_numbering(structure_5i09_density: dict):
     """Regression for 5I09: every observed residue lands at author number - 1 (RCSB numbering)."""
     updated = apply_sequence_override(structure_5i09_density, _5I09_FULL_SEQUENCE)["asym_unit"]
