@@ -554,8 +554,9 @@ def infer_sequence_override(structure: dict[str, Any]) -> str | None:
     str or None
         The sequence of every protein chain, joined by ``":"``
         (:data:`CHAIN_SEQUENCE_SEPARATOR`) in ``chain_info`` order, when any protein chain
-        has unresolved residues; ``None`` when no protein chain has unresolved residues or
-        the file states no sequence (atomworks then reads it off the coordinates).
+        has unresolved residues; ``None`` when no protein chain has unresolved residues, the
+        file states no sequence (atomworks then reads it off the coordinates), or a stated
+        sequence has residues outside the 20 canonical amino acids (e.g. ``X`` for UNK).
     """
     protein_chain_info = {
         chain_id: info
@@ -577,13 +578,24 @@ def infer_sequence_override(structure: dict[str, Any]) -> str | None:
     if not gapped_chain_ids:
         return None
 
+    stated_sequences = [
+        info["processed_entity_canonical_sequence"] for info in protein_chain_info.values()
+    ]
+    non_canonical = sorted(set("".join(stated_sequences)) - _CANONICAL_AMINO_ACIDS)
+    if non_canonical:
+        logger.warning(
+            f"Protein chains {gapped_chain_ids} have unresolved residues, but the stated "
+            f"sequences have non-canonical residues {non_canonical}, so they cannot be the "
+            f"sequence override; model atoms in these chains may be paired with the wrong input "
+            f"residues. Pass --sequence to give one."
+        )
+        return None
+
     logger.info(
         f"Protein chains {gapped_chain_ids} have unresolved residues; using the sequences stated "
         f"in the structure file as the sequence override. Pass --sequence to choose others."
     )
-    return CHAIN_SEQUENCE_SEPARATOR.join(
-        info["processed_entity_canonical_sequence"] for info in protein_chain_info.values()
-    )
+    return CHAIN_SEQUENCE_SEPARATOR.join(stated_sequences)
 
 
 def apply_sequence_override(structure: dict[str, Any], sequence: str | None) -> dict[str, Any]:

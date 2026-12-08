@@ -500,6 +500,15 @@ def test_no_inferred_override_without_unresolved_residues():
     assert infer_sequence_override(structure) is None
 
 
+def test_no_inferred_override_with_non_canonical_residues():
+    """A stated sequence with an unknown residue (X) is not used as the override."""
+    structure = _single_chain_structure([1, 2], "MK")
+    structure["chain_info"]["A"]["processed_entity_canonical_sequence"] = "MKX"
+    structure["chain_info"]["A"]["unprocessed_entity_canonical_sequence"] = "MKX"
+
+    assert infer_sequence_override(structure) is None
+
+
 def test_inferred_override_covers_every_protein_chain(resources_dir: Path):
     """Both gapped 1VME protein chains get their stated sequence, in chain order."""
     from atomworks.enums import ChainType
