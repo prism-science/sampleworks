@@ -195,6 +195,33 @@ def _logging_deposit_failure(fallback: str) -> Iterator[None]:
         logger.exception(f"{fallback} because of an unexpected error; this is a bug")
 
 
+def _with_override_sequences(deposit: Deposit, structure: dict[str, Any]) -> Deposit:
+    """Extend a deposit that lists fewer residues than the sequence override, or warn.
+
+    Parameters
+    ----------
+    deposit : Deposit
+        Deposited mmCIF.
+    structure : dict[str, Any]
+        Input structure after ``apply_sequence_override``; its ``chain_info`` holds the
+        override sequence of each protein chain.
+
+    Returns
+    -------
+    Deposit
+        ``deposit`` with each protein chain's sequence extended to its override
+        (``Deposit.with_sequences``), or ``deposit`` itself when it cannot be extended.
+    """
+    sequences = {
+        chain_id: info["processed_entity_canonical_sequence"]
+        for chain_id, info in structure["chain_info"].items()
+        if info["chain_type"].is_protein()
+    }
+    with _logging_deposit_failure("Keeping the deposited sequence"):
+        return deposit.with_sequences(sequences)
+    return deposit
+
+
 def save_trajectory(
     scaler_type: str,
     trajectory,
@@ -865,9 +892,10 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
     is_boltz = "Boltz" in wrapper_class_name
     is_bioemu2 = "BioEmu2" in wrapper_class_name
 
-    structure = apply_sequence_override(
-        structure, args.sequence or infer_sequence_override(structure)
-    )
+    sequence_override = args.sequence or infer_sequence_override(structure)
+    structure = apply_sequence_override(structure, sequence_override)
+    if deposit is not None and sequence_override:
+        deposit = _with_override_sequences(deposit, structure)
 
     # Annotate structure with model-specific configuration (including recycling_steps)
     # See https://github.com/prism-science/sampleworks/issues/192 for a plan to organize this
