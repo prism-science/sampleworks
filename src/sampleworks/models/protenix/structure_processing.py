@@ -283,13 +283,12 @@ def _select_covalent_bonds(
     bonds = atom_array.bonds.as_array()
     atom_i, atom_j = bonds[:, 0], bonds[:, 1]
     chain_ids = np.asarray(atom_array.chain_id)
-    res_ids = np.asarray(atom_array.res_id)
     atoms_per_chain = Counter(chain_ids.tolist())
     is_ion = np.array([atoms_per_chain[chain_id] == 1 for chain_id in chain_ids], dtype=bool)
     is_ligand = ~is_polymer_atom & ~is_ion
 
     other_chain = chain_ids[atom_i] != chain_ids[atom_j]
-    other_residue = other_chain | (res_ids[atom_i] != res_ids[atom_j])
+    other_residue = other_chain | (positions[atom_i] != positions[atom_j])
     ligand_polymer = (is_ligand[atom_i] & is_polymer_atom[atom_j]) | (
         is_polymer_atom[atom_i] & is_ligand[atom_j]
     )
