@@ -138,9 +138,11 @@ def test_polymer_bond_endpoints_use_sequence_positions(seq_idx):
             "entity1": 1,
             "position1": 4,
             "atom1": "SE",
+            "copy1": 1,
             "entity2": 1,
             "position2": 9,
             "atom2": "SG",
+            "copy2": 1,
         }
     ]
 
@@ -163,7 +165,16 @@ def test_polymer_polymer_bond_needs_a_modification(third_residue, expect_bond):
     result = structure_to_protenix_json(structure)
 
     expected_bonds = [
-        {"entity1": 1, "position1": 1, "atom1": "SG", "entity2": 1, "position2": 5, "atom2": "SG"}
+        {
+            "entity1": 1,
+            "position1": 1,
+            "atom1": "SG",
+            "copy1": 1,
+            "entity2": 1,
+            "position2": 5,
+            "atom2": "SG",
+            "copy2": 1,
+        }
     ]
     assert result.get("covalent_bonds") == (expected_bonds if expect_bond else None)
 
@@ -230,24 +241,64 @@ def test_unresolved_n_terminus_keeps_full_sequence(unresolved):
         "count": 1,
     }
     assert result["covalent_bonds"] == [
-        {"entity1": 1, "position1": 4, "atom1": "SG", "entity2": 2, "position2": 1, "atom2": "C1"}
+        {
+            "entity1": 1,
+            "position1": 4,
+            "atom1": "SG",
+            "copy1": 1,
+            "entity2": 2,
+            "position2": 1,
+            "atom2": "C1",
+            "copy2": 1,
+        }
     ]
 
 
-def test_homodimer_shares_one_entity_and_merges_bonds():
-    """Group identical chains under one counted entity and merge a bond present in each copy."""
+def _homodimer_with_ligands(bonds) -> dict:
+    """Two copies of protein GCG (chains A, B) and two of ligand LIG (chains C, D).
+
+    Parameters
+    ----------
+    bonds : Sequence[tuple[int, int, BondType]]
+        Bonds between the SG of A (atom 1) or B (atom 4) and the C1 of C (atom 6) or D (atom 8).
+
+    Returns
+    -------
+    dict
+        Structure with ``asym_unit`` and ``chain_info``.
+    """
     atoms = _atoms(
         ["A"] * 3 + ["B"] * 3 + ["C", "C", "D", "D"],
         [1, 2, 3, 1, 2, 3, 1, 1, 1, 1],
         ["GLY", "CYS", "GLY"] * 2 + ["LIG"] * 4,
         ["CA", "SG", "CA"] * 2 + ["C1", "C2"] * 2,
-        [(1, 6, BondType.DOUBLE), (4, 8, BondType.DOUBLE)],
+        bonds,
     )
     protein = _protein_info("GCG")
-    structure = {
+    return {
         "asym_unit": atoms,
         "chain_info": {"A": protein, "B": protein, "C": LIGAND_INFO, "D": LIGAND_INFO},
     }
+
+
+def _bond(copy1: int, copy2: int) -> dict:
+    """The CYS SG to ligand C1 double bond between the given copies."""
+    return {
+        "entity1": 1,
+        "position1": 2,
+        "atom1": "SG",
+        "copy1": copy1,
+        "entity2": 2,
+        "position2": 1,
+        "atom2": "C1",
+        "copy2": copy2,
+        "bondOrder": 2,
+    }
+
+
+def test_homodimer_shares_one_entity_and_names_bond_copies():
+    """Group identical chains under one counted entity and give each bond its copies."""
+    structure = _homodimer_with_ligands([(1, 6, BondType.DOUBLE), (4, 8, BondType.DOUBLE)])
 
     result = structure_to_protenix_json(structure)
 
@@ -255,17 +306,16 @@ def test_homodimer_shares_one_entity_and_merges_bonds():
         {"proteinChain": {"sequence": "GCG", "msa": {}, "count": 2}},
         {"ligand": {"ligand": "CCD_LIG", "count": 2}},
     ]
-    assert result["covalent_bonds"] == [
-        {
-            "entity1": 1,
-            "position1": 2,
-            "atom1": "SG",
-            "entity2": 2,
-            "position2": 1,
-            "atom2": "C1",
-            "bondOrder": 2,
-        }
-    ]
+    assert result["covalent_bonds"] == [_bond(1, 1), _bond(2, 2)]
+
+
+def test_crossed_bonds_keep_their_copies():
+    """A bond from protein copy 1 to ligand copy 2 keeps those copies."""
+    structure = _homodimer_with_ligands([(1, 8, BondType.DOUBLE), (4, 6, BondType.DOUBLE)])
+
+    result = structure_to_protenix_json(structure)
+
+    assert result["covalent_bonds"] == [_bond(1, 2), _bond(2, 1)]
 
 
 def test_multi_residue_ligand_positions_are_residue_ordinals():
@@ -286,6 +336,24 @@ def test_multi_residue_ligand_positions_are_residue_ordinals():
 
     assert result["sequences"][1] == {"ligand": {"ligand": "CCD_NAG_NAG", "count": 1}}
     assert result["covalent_bonds"] == [
-        {"entity1": 1, "position1": 1, "atom1": "ND2", "entity2": 2, "position2": 1, "atom2": "C1"},
-        {"entity1": 2, "position1": 1, "atom1": "O4", "entity2": 2, "position2": 2, "atom2": "C1"},
+        {
+            "entity1": 1,
+            "position1": 1,
+            "atom1": "ND2",
+            "copy1": 1,
+            "entity2": 2,
+            "position2": 1,
+            "atom2": "C1",
+            "copy2": 1,
+        },
+        {
+            "entity1": 2,
+            "position1": 1,
+            "atom1": "O4",
+            "copy1": 1,
+            "entity2": 2,
+            "position2": 2,
+            "atom2": "C1",
+            "copy2": 1,
+        },
     ]
