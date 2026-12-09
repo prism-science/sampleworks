@@ -50,8 +50,8 @@ def test_featurize_does_not_reuse_another_structures_msa_input(
             out_dir / "protenix_input.json"
         )
 
-        # A reused dump models the other structure's sequences, so it would leave most
-        # resolved input atoms without a model counterpart.
+        # The model atoms should come from this structure's input JSON, not the previous one.
+        # If featurize reused the old JSON, many of these input atoms would have no match.
         input_atoms = conditioning.true_atom_array
         resolved_input_atoms = input_atoms[get_valid_atom_mask(input_atoms)]
         reconciler = AtomReconciler.from_arrays(conditioning.model_atom_array, resolved_input_atoms)
