@@ -319,6 +319,24 @@ def get_sequences(atom_array, chain_info, valid_positions=None):
     return entity_seq
 
 
+def _annotation_at_residue_starts(atom_array: AtomArray, annotation: str) -> np.ndarray:
+    """Return one value of a per-atom annotation for each residue.
+
+    Parameters
+    ----------
+    atom_array: AtomArray
+        Atoms of one or more residues.
+    annotation: str
+        Name of the annotation to read, e.g. ``"res_name"`` or ``"res_id"``.
+
+    Returns
+    -------
+    np.ndarray
+        Shape (n_residues,): the annotation of each residue's first atom, in residue order.
+    """
+    return atom_array.get_annotation(annotation)[get_residue_starts(atom_array)]
+
+
 def get_poly_res_names(atom_array, chain_info, valid_positions=None):
     """Get residue names and sequence positions for polymer entities.
 
@@ -357,18 +375,17 @@ def get_poly_res_names(atom_array, chain_info, valid_positions=None):
                         chain_array = filter_altloc(chain_atom)
                         if len(chain_array) == 0:
                             break
-                        starts = get_residue_starts(chain_array, add_exclusive_stop=True)
-                        res_names = cast(np.ndarray, chain_array.res_name)[starts[:-1]].tolist()
+                        res_names = _annotation_at_residue_starts(chain_array, "res_name").tolist()
                         chain_has_seq_idx = hasattr(chain_array, "seq_idx") and np.any(
                             np.asarray(chain_array.seq_idx) >= 0
                         )
                         if chain_has_seq_idx:
-                            seq_idx_vals = cast(np.ndarray, chain_array.seq_idx)[starts[:-1]]
                             # The `if chain_has_seq_idx:` filter branch below keys on
                             # raw res_id and keeps the matching seq_idx positions.
-                            positions = [int(s) + 1 for s in seq_idx_vals]
+                            seq_idx = _annotation_at_residue_starts(chain_array, "seq_idx")
+                            positions = (seq_idx + 1).tolist()
                         elif hasattr(chain_array, "res_id"):
-                            res_ids = cast(np.ndarray, chain_array.res_id)[starts[:-1]].tolist()
+                            res_ids = _annotation_at_residue_starts(chain_array, "res_id").tolist()
                             min_res_id = min(res_ids) if res_ids else 1
                             positions = [r - min_res_id + 1 for r in res_ids]
                         else:
@@ -380,7 +397,7 @@ def get_poly_res_names(atom_array, chain_info, valid_positions=None):
                             if chain_has_seq_idx:
                                 # Insertion-coded residues can share a raw res_id,
                                 # retain every corresponding full-sequence position.
-                                raw_res_ids = cast(np.ndarray, chain_array.res_id)[starts[:-1]]
+                                raw_res_ids = _annotation_at_residue_starts(chain_array, "res_id")
                                 valid_seq_positions = {
                                     pos
                                     for res_id, pos in zip(raw_res_ids, positions, strict=True)
@@ -622,8 +639,7 @@ def structure_to_protenix_json(structure: dict) -> dict[str, Any]:
 
             for chain_id in current_lig_chain_ids:
                 lig_atom_array = atom_array[atom_array.chain_id == chain_id]
-                starts = get_residue_starts(lig_atom_array, add_exclusive_stop=True)
-                seq = cast(np.ndarray, lig_atom_array.res_name)[starts[:-1]].tolist()
+                seq = _annotation_at_residue_starts(lig_atom_array, "res_name").tolist()
                 label_entity_id_to_sequences[label_entity_id] = seq
                 break
 
