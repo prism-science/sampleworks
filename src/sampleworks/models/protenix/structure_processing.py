@@ -2,7 +2,7 @@ import functools
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
 from atomworks.enums import ChainType
@@ -40,6 +40,20 @@ class ChainEntity(NamedTuple):
 
     entity_index: int
     copy_id: int
+
+
+class PolymerEntity(TypedDict):
+    """A polymer entry of the Protenix ``sequences`` list, without its ``count``."""
+
+    sequence: str
+    msa: NotRequired[dict[str, str]]
+    modifications: NotRequired[list[dict[str, int | str]]]
+
+
+class LigandEntity(TypedDict):
+    """A ligand entry of the Protenix ``sequences`` list, without its ``count``."""
+
+    ligand: str
 
 
 @functools.cache
@@ -117,7 +131,7 @@ def _residue_names(chain_atoms: AtomArray) -> list[str]:
     return np.asarray(chain_atoms.res_name)[get_residue_starts(chain_atoms)].tolist()
 
 
-def _modifications(chain_atoms: AtomArray, entity_type: str) -> list[dict[str, Any]]:
+def _modifications(chain_atoms: AtomArray, entity_type: str) -> list[dict[str, int | str]]:
     """List the non-standard residues of a polymer chain in Protenix's format.
 
     Parameters
@@ -129,18 +143,17 @@ def _modifications(chain_atoms: AtomArray, entity_type: str) -> list[dict[str, A
 
     Returns
     -------
-    list[dict[str, Any]]
+    list[dict[str, int | str]]
         One entry per observed non-standard residue, positioned 1-based in the deposited
         sequence.
     """
     residue_starts = get_residue_starts(chain_atoms)
     res_names = np.asarray(chain_atoms.res_name)[residue_starts]
     positions = np.asarray(chain_atoms.seq_idx)[residue_starts] + 1
-    position_key, type_key = (
-        ("ptmPosition", "ptmType")
-        if entity_type == "proteinChain"
-        else ("basePosition", "modificationType")
-    )
+    if entity_type == "proteinChain":
+        position_key, type_key = "ptmPosition", "ptmType"
+    else:
+        position_key, type_key = "basePosition", "modificationType"
     return [
         {position_key: int(position), type_key: f"CCD_{res_name}"}
         for position, res_name in zip(positions, res_names)
@@ -148,7 +161,9 @@ def _modifications(chain_atoms: AtomArray, entity_type: str) -> list[dict[str, A
     ]
 
 
-def _entity_entry(chain_atoms: AtomArray, info: dict[str, Any]) -> tuple[str, dict] | None:
+def _entity_entry(
+    chain_atoms: AtomArray, info: dict[str, Any]
+) -> tuple[str, PolymerEntity | LigandEntity] | None:
     """Describe one chain as a Protenix ``sequences`` entry, without its ``count``.
 
     Parameters
@@ -160,7 +175,7 @@ def _entity_entry(chain_atoms: AtomArray, info: dict[str, Any]) -> tuple[str, di
 
     Returns
     -------
-    tuple[str, dict] | None
+    tuple[str, PolymerEntity | LigandEntity] | None
         Entity type and entity dict, or None for a polymer type Protenix does not take.
     """
     chain_type = info["chain_type"]
@@ -169,16 +184,14 @@ def _entity_entry(chain_atoms: AtomArray, info: dict[str, Any]) -> tuple[str, di
             _expand_tilde_ccd_code(name) if name.startswith("~") else name
             for name in _residue_names(chain_atoms)
         ]
-        return "ligand", {"ligand": f"CCD_{'_'.join(ccd_codes)}"}
+        return "ligand", LigandEntity(ligand=f"CCD_{'_'.join(ccd_codes)}")
 
-    entity_type = POLYMER_ENTITY_TYPES.get(chain_type)
-    if entity_type is None:
+    if (entity_type := POLYMER_ENTITY_TYPES.get(chain_type)) is None:
         return None
-    entity_dict: dict[str, Any] = {"sequence": info["processed_entity_canonical_sequence"]}
+    entity_dict = PolymerEntity(sequence=info["processed_entity_canonical_sequence"])
     if entity_type == "proteinChain":
         entity_dict["msa"] = {}
-    modifications = _modifications(chain_atoms, entity_type)
-    if modifications:
+    if modifications := _modifications(chain_atoms, entity_type):
         entity_dict["modifications"] = modifications
     return entity_type, entity_dict
 
@@ -201,7 +214,7 @@ def _group_chains_into_entities(
         The ``sequences`` list in order of first appearance, and the entity and copy of
         every chain it covers.
     """
-    entries: list[tuple[str, dict]] = []
+    entries: list[tuple[str, PolymerEntity | LigandEntity]] = []
     counts: list[int] = []
     chain_entities: dict[str, ChainEntity] = {}
     chain_ids = np.asarray(atom_array.chain_id)
