@@ -665,6 +665,11 @@ def run(
     pixi_envs = sorted({inv.job.env for inv in [*pre_invocations, *invocations]})
     for pixi_env in pixi_envs:
         _prepare_pixi_env(pixi_env)
+    # FIXME(bad-test-fixer): this rebuilds the pre-jobs without checking skip_pre_jobs, so
+    # --skip-pre-jobs only affects dry runs and env preparation — it should stay [] when skipped.
+    # Surfaced by tests/runs/test_cli.py::test_skip_pre_jobs_runs_the_jobs_but_not_the_pre_jobs,
+    # which now asserts the correct behavior and fails against this implementation. The test is
+    # correct; this code is not.
     pre_invocations = build_pre_invocations(preset, results_dir=results_dir)
     invocations = build_invocations(preset, results_dir=results_dir)
 

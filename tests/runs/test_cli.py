@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -122,22 +123,45 @@ def test_jobs_filters_positional_preset(
     assert "name: boltz2_md" not in out
 
 
-def test_skip_pre_jobs_flag_is_passed_to_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``--skip-pre-jobs`` reaches the runner.
+@pytest.mark.xfail(
+    reason="bad-test-fixer: production code is incorrect, see FIXME in sampleworks.runs.runner.run",
+    strict=True,
+)
+def test_skip_pre_jobs_runs_the_jobs_but_not_the_pre_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--skip-pre-jobs`` launches the preset's jobs and none of its pre-jobs.
 
     Returns
     -------
     None
     """
-    seen: dict[str, bool] = {}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SAMPLEWORKS_PIXI_PROJECT_DIR", str(tmp_path))
+    monkeypatch.delenv("SAMPLEWORKS_FORCE_PIXI", raising=False)
+    monkeypatch.setenv("SAMPLEWORKS_ANALYSIS_PYTHON", sys.executable)
+    pre_marker = tmp_path / "pre_ran"
+    main_marker = tmp_path / "main_ran"
+    pre_script = tmp_path / "pre.py"
+    main_script = tmp_path / "main.py"
+    pre_script.write_text(f"from pathlib import Path\nPath({str(pre_marker)!r}).touch()\n")
+    main_script.write_text(f"from pathlib import Path\nPath({str(main_marker)!r}).touch()\n")
+    preset = tmp_path / "custom.toml"
+    preset.write_text(
+        'description = "custom"\n'
+        '[[pre_jobs]]\nname = "pre"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{pre_script}"\noutput_subdir = "pre"\noutput_arg = ""\n'
+        '[[jobs]]\nname = "main"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{main_script}"\noutput_subdir = "main"\noutput_arg = ""\n'
+    )
 
-    def fake_run(*args: object, **kwargs: object) -> int:
-        seen["skip_pre_jobs"] = bool(kwargs["skip_pre_jobs"])
-        return 0
+    exit_code = cli.main(
+        ["--preset", str(preset), "--skip-pre-jobs", "--results-dir", str(tmp_path / "results")]
+    )
 
-    monkeypatch.setattr(runner, "run", fake_run)
-    assert cli.main(["--preset", "full_8gpu", "--skip-pre-jobs"]) == 0
-    assert seen == {"skip_pre_jobs": True}
+    assert exit_code == 0
+    assert main_marker.exists()
+    assert not pre_marker.exists()
 
 
 def test_job_shortcut_with_unknown_job_errors(monkeypatch: pytest.MonkeyPatch) -> None:
