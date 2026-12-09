@@ -10,12 +10,15 @@ term.
 
 This file tests what is particular to this loss: a sign-flipped diffuse pattern
 is not mistaken for a match, and the options this loss alone has: the convex
-weight, separate Bragg and diffuse reflection lists, R-free handling and bulk
-solvent.
+weight, separate Bragg and diffuse reflection lists, R-free and outlier
+handling and bulk solvent.
 
 The targets are written by the lunus generator in-process rather than read from a
 checked-in file, so the fixtures cannot drift from the generator that made them.
 """
+
+from dataclasses import replace
+from pathlib import Path
 
 import gemmi
 import numpy as np
@@ -23,31 +26,50 @@ import pandas as pd
 import pytest
 import reciprocalspaceship as rs
 import torch
+from biotite.structure import AtomArray
 from sampleworks.core.losses.protocol import LossInputs
+from sampleworks.synthetic.synthetic_utils import resolve_mtz_column
 
 from tests.losses.conftest import DiffuseBraggTargets
 
 
 pytest.importorskip("lunus.sf", reason="lunus[sf] not installed")
 
-# Deliberately unmarked: these need neither a GPU nor model weights, and the module
-# runs in well under a minute on CPU. Marking it would hide the only coverage of the
-# ensemble terms from `pixi run -e <env> tests`.
+# Deliberately unmarked: these need neither a GPU nor model weights, and marking the
+# module would hide the only coverage of the ensemble terms from `pixi run -e <env> tests`.
 
 
-def prepared_loss(targets: DiffuseBraggTargets, atom_array, weight, **kwargs):
+def prepared_loss(
+    targets: DiffuseBraggTargets, atom_array, weight, fit_scale: bool = False, **kwargs
+):
     """A loss on both ensemble targets at ``bragg_weight=weight``, prepared on ``atom_array``.
 
     Prepared the way the sampling loop does it, through single-conformer
-    ``LossInputs``. Keyword arguments go to ``DiffuseBraggLossFunction``.
+    ``LossInputs``. ``fit_scale`` is off unless asked for: the targets are on the
+    model's absolute scale, so only ``TestScaleFit`` needs the fit. Other keyword
+    arguments go to ``DiffuseBraggLossFunction``.
     """
     from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
     loss_function = DiffuseBraggLossFunction(
-        bragg_target=targets.bragg, diffuse_target=targets.diffuse, bragg_weight=weight, **kwargs
+        bragg_target=targets.bragg,
+        diffuse_target=targets.diffuse,
+        bragg_weight=weight,
+        fit_scale=fit_scale,
+        **kwargs,
     )
     loss_function.prepare(LossInputs.from_atom_array(atom_array, ensemble_size=1), device="cpu")
     return loss_function
+
+
+@pytest.fixture(scope="module")
+def solvent_targets(diffuse_bragg_targets: DiffuseBraggTargets) -> DiffuseBraggTargets:
+    """The targets generated with bulk solvent, in the fields ``prepared_loss`` reads."""
+    return replace(
+        diffuse_bragg_targets,
+        bragg=diffuse_bragg_targets.bragg_solvent,
+        diffuse=diffuse_bragg_targets.diffuse_solvent,
+    )
 
 
 def score(loss_function, atom_array, coords, requires_grad=False):
@@ -61,9 +83,32 @@ def score(loss_function, atom_array, coords, requires_grad=False):
     x = torch.as_tensor(coords, dtype=torch.float32)
     if requires_grad:
         x = x.detach().clone().requires_grad_(True)
+    loss_inputs = LossInputs.from_atom_array(atom_array, ensemble_size=n)
     occ = torch.as_tensor(np.tile(np.asarray(atom_array.occupancy, dtype=np.float32) / n, (n, 1)))
-    dummy = torch.zeros_like(occ)
-    return loss_function(x, dummy.long(), dummy, occ), x
+    return loss_function(x, loss_inputs.elements, loss_inputs.b_factors, occ), x
+
+
+N_OUTLIERS_IN_WORK = 50
+
+
+@pytest.fixture(scope="module")
+def bragg_with_outliers(
+    diffuse_bragg_targets: DiffuseBraggTargets, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """The Bragg target with some working-set amplitudes zeroed, which marks them as outliers.
+
+    The strongest working-set reflections are the ones zeroed, so scoring them moves
+    the loss well clear of its noise floor.
+    """
+    dataset = rs.read_mtz(str(diffuse_bragg_targets.bragg))
+    amplitude_column = resolve_mtz_column(dataset, rs.StructureFactorAmplitudeDtype())
+    amplitudes = dataset[amplitude_column].to_numpy(dtype=np.float64)
+    work_rows = np.flatnonzero(dataset["R-free-flags"].to_numpy() != 1)
+    outlier_rows = work_rows[np.argsort(amplitudes[work_rows])[-N_OUTLIERS_IN_WORK:]]
+    dataset.iloc[outlier_rows, dataset.columns.get_loc(amplitude_column)] = 0.0
+    path = tmp_path_factory.mktemp("outliers") / "bragg_outliers.mtz"
+    dataset.write_mtz(str(path))
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -200,10 +245,10 @@ def test_prepare_without_an_atom_array_is_a_clear_error(
 
 
 class TestFreeReflections:
-    """exclude_free_reflections drops the test set from the Bragg term."""
+    """exclude_free_reflections leaves the test set out of the Bragg term."""
 
-    def test_test_set_is_dropped_from_the_bragg_list(self, diffuse_bragg_targets):
-        """The Bragg list shrinks by the flagged count; the diffuse list is untouched."""
+    def test_test_set_is_left_out_of_the_bragg_residual(self, diffuse_bragg_targets):
+        """The scored count shrinks by the flagged count; both lists stay whole."""
         from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
         targets = diffuse_bragg_targets
@@ -211,12 +256,13 @@ class TestFreeReflections:
         with_all = DiffuseBraggLossFunction(bragg_weight=0.5, **both)
         working = DiffuseBraggLossFunction(bragg_weight=0.5, exclude_free_reflections=True, **both)
 
-        assert len(with_all._bragg_hkl) == targets.n_reflections
-        assert len(working._bragg_hkl) == targets.n_reflections - targets.n_free
-        assert len(working._diffuse_hkl) == targets.n_reflections
+        assert int(with_all._bragg_mask.sum()) == targets.n_reflections
+        assert int(working._bragg_mask.sum()) == targets.n_reflections - targets.n_free
+        assert len(working._bragg.hkl) == targets.n_reflections
+        assert len(working._diffuse.hkl) == targets.n_reflections
 
     def test_wrong_convention_warns(self, diffuse_bragg_targets, caplog):
-        """test_set_value=0 on a Phenix-convention file keeps only the 10% test set."""
+        """test_set_value=0 on a Phenix-convention file scores only the 10% test set."""
         from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
         loss_function = DiffuseBraggLossFunction(
@@ -226,7 +272,7 @@ class TestFreeReflections:
             test_set_value=0,
         )
 
-        assert len(loss_function._bragg_hkl) == diffuse_bragg_targets.n_free
+        assert int(loss_function._bragg_mask.sum()) == diffuse_bragg_targets.n_free
         assert "CCP4-convention" in caplog.text
 
     def test_reflection_with_a_missing_flag_stays_in_the_working_set(
@@ -246,18 +292,77 @@ class TestFreeReflections:
         )
 
         n = diffuse_bragg_targets.n_reflections - diffuse_bragg_targets.n_free + 1
-        assert len(loss_function._bragg_hkl) == n
+        assert int(loss_function._bragg_mask.sum()) == n
 
     def test_missing_flag_column_is_a_clear_error(self, diffuse_bragg_targets):
         """A Bragg MTZ without an integer column cannot have its test set excluded."""
         from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
 
-        with pytest.raises(ValueError, match="No MTZInt column"):
+        with pytest.raises(ValueError, match="needs R-free flags"):
             DiffuseBraggLossFunction(
                 bragg_target=diffuse_bragg_targets.bragg_single,
                 bragg_weight=1.0,
                 exclude_free_reflections=True,
             )
+
+
+# ---------------------------------------------------------------------------
+# Outlier handling
+# ---------------------------------------------------------------------------
+
+
+class TestOutliers:
+    """exclude_outliers leaves non-positive amplitudes out of the Bragg term."""
+
+    @pytest.mark.parametrize(
+        ("exclude_outliers", "exclude_free_reflections"),
+        [(True, False), (False, False), (True, True)],
+    )
+    def test_scored_count_reflects_both_exclusions(
+        self,
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        bragg_with_outliers: Path,
+        exclude_outliers: bool,
+        exclude_free_reflections: bool,
+    ) -> None:
+        """Outliers are unscored by default, scored on request, and the target stays whole."""
+        from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
+
+        targets = diffuse_bragg_targets
+        loss_function = DiffuseBraggLossFunction(
+            bragg_target=bragg_with_outliers,
+            bragg_weight=1.0,
+            exclude_outliers=exclude_outliers,
+            exclude_free_reflections=exclude_free_reflections,
+        )
+
+        n_outliers_in_work = N_OUTLIERS_IN_WORK if exclude_outliers else 0
+        n_free = targets.n_free if exclude_free_reflections else 0
+        n_scored = targets.n_reflections - n_outliers_in_work - n_free
+        assert loss_function._bragg is not None and loss_function._bragg_mask is not None
+        assert int(loss_function._bragg_mask.sum()) == n_scored
+        assert len(loss_function._bragg.hkl) == targets.n_reflections
+
+    def test_outliers_do_not_reach_the_bragg_residual(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        bragg_with_outliers: Path,
+    ) -> None:
+        """Excluded, the zeroed amplitudes leave the loss at ~0; scored, they raise it."""
+        atom_array, coords = diffuse_bragg_ensemble
+        zeroed = replace(diffuse_bragg_targets, bragg=bragg_with_outliers)
+        loss = {
+            excluded: score(
+                prepared_loss(zeroed, atom_array, 1.0, exclude_outliers=excluded),
+                atom_array,
+                coords,
+            )[0].item()
+            for excluded in (True, False)
+        }
+
+        assert loss[True] < 1e-6
+        assert loss[False] > 1e3 * max(loss[True], 1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -289,8 +394,8 @@ class TestSeparateReflectionLists:
             bragg_target=diffuse_bragg_targets.bragg, diffuse_target=path, bragg_weight=0.5
         )
 
-        assert len(loss_function._bragg_hkl) == n_full
-        assert len(loss_function._diffuse_hkl) == n_thinned
+        assert len(loss_function._bragg.hkl) == n_full
+        assert len(loss_function._diffuse.hkl) == n_thinned
         assert len(loss_function._hkl) == n_full
 
         atom_array, coords = diffuse_bragg_ensemble
@@ -311,7 +416,7 @@ class TestSeparateReflectionLists:
         loss_function = DiffuseBraggLossFunction(
             bragg_target=odd_bragg, diffuse_target=diffuse_path, bragg_weight=0.5
         )
-        assert len(loss_function._bragg_hkl) == n_full - n_even
+        assert len(loss_function._bragg.hkl) == n_full - n_even
         assert len(loss_function._hkl) == n_full
 
         atom_array, coords = diffuse_bragg_ensemble
@@ -356,7 +461,7 @@ class TestSeparateReflectionLists:
 
 
 class TestBulkSolvent:
-    """The per-conformer solvent mask and how its cutoff is set."""
+    """The per-conformer solvent mask, built from the model's atoms."""
 
     def test_unknown_mode_is_rejected(self, diffuse_bragg_targets):
         """lunus has no single-mask mode, so ``"combined"`` is refused at construction."""
@@ -367,109 +472,139 @@ class TestBulkSolvent:
                 bragg_target=diffuse_bragg_targets.bragg, bragg_weight=0.5, bulk_solvent="combined"
             )
 
-    def test_default_cutoff_is_calibrated_in_prepare(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, caplog
-    ):
-        """With no explicit cutoff, prepare() calibrates one and sets the taper to half of it."""
-        from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
-
-        atom_array, _ = diffuse_bragg_ensemble
-        loss_function = DiffuseBraggLossFunction(
-            bragg_target=diffuse_bragg_targets.bragg, bragg_weight=1.0, bulk_solvent="per_conformer"
-        )
-        assert loss_function._solvent is None  # nothing to calibrate against until prepare()
-
-        loss_function.prepare(LossInputs.from_atom_array(atom_array, ensemble_size=1), device="cpu")
-
-        assert loss_function._solvent is not None and loss_function._solvent.cutoff > 0
-        assert loss_function._solvent.taper_width == pytest.approx(
-            0.5 * loss_function._solvent.cutoff
-        )
-        assert "Solvent cutoff calibrated" in caplog.text
-
     @pytest.mark.parametrize("chain", ["A", "B"])
-    def test_recalibration_matches_a_fresh_prepare(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, chain
-    ):
-        """Re-preparing on a new topology gives the cutoff a fresh loss would, not a stale one."""
-        atom_array, _ = diffuse_bragg_ensemble
-        subset = atom_array[np.asarray(atom_array.chain_id) == chain]
+    def test_repreparing_on_a_new_topology_matches_a_fresh_prepare(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        chain: str,
+    ) -> None:
+        """Re-preparing rebuilds the mask for the new atoms instead of keeping a stale one."""
+        atom_array, coords = diffuse_bragg_ensemble
+        in_chain = np.asarray(atom_array.chain_id) == chain
+        subset, subset_coords = atom_array[in_chain], coords[:, in_chain]
 
         loss_function = prepared_loss(
             diffuse_bragg_targets, atom_array, 1.0, bulk_solvent="per_conformer"
         )
-        full_cutoff = loss_function._solvent.cutoff
         loss_function.prepare(LossInputs.from_atom_array(subset, ensemble_size=1), device="cpu")
         fresh = prepared_loss(diffuse_bragg_targets, subset, 1.0, bulk_solvent="per_conformer")
 
-        assert loss_function._solvent.cutoff == pytest.approx(fresh._solvent.cutoff, rel=1e-6)
-        assert loss_function._solvent.cutoff != pytest.approx(full_cutoff, rel=1e-3)
-
-    @pytest.mark.parametrize("cutoff", [0.2, 0.35])
-    def test_explicit_cutoff_is_used_as_given(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, cutoff
-    ):
-        """An explicit cutoff bypasses calibration and takes ``solvent_taper_width``."""
-        from sampleworks.core.losses.diffuse_bragg import DEFAULT_SOLVENT_TAPER_WIDTH
-
-        atom_array, _ = diffuse_bragg_ensemble
-        loss_function = prepared_loss(
-            diffuse_bragg_targets,
-            atom_array,
-            1.0,
-            bulk_solvent="per_conformer",
-            solvent_cutoff=cutoff,
-        )
-
-        assert loss_function._solvent.cutoff == cutoff
-        assert loss_function._solvent.taper_width == DEFAULT_SOLVENT_TAPER_WIDTH
-
-    def test_per_conformer_solvent_changes_the_bragg_term(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, diffuse_bragg_losses
-    ):
-        """A solvent contribution changes |Ftotal| relative to |Fprotein| under gradient."""
-        atom_array, coords = diffuse_bragg_ensemble
-        with_solvent = prepared_loss(
-            diffuse_bragg_targets, atom_array, 1.0, bulk_solvent="per_conformer"
-        )
-
-        loss_off, _ = score(diffuse_bragg_losses[1.0], atom_array, coords)
-        loss_on, x = score(with_solvent, atom_array, coords, requires_grad=True)
-        loss_on.backward()
-
-        assert torch.isfinite(loss_on)
-        assert not torch.isclose(loss_on, loss_off)
-        assert x.grad is not None and torch.isfinite(x.grad).all()
+        reprepared_loss, _ = score(loss_function, subset, subset_coords)
+        fresh_loss, _ = score(fresh, subset, subset_coords)
+        assert reprepared_loss.item() == pytest.approx(fresh_loss.item(), rel=1e-6)
 
     @pytest.mark.parametrize("weight", [1.0, 0.0, 0.5])
-    def test_recovers_solvent_targets_with_the_calibrated_cutoff(
-        self, diffuse_bragg_ensemble, diffuse_bragg_targets, weight
-    ):
-        """Targets generated with bulk solvent are recovered by the loss's own calibration.
+    def test_recovers_solvent_targets(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        solvent_targets: DiffuseBraggTargets,
+        weight: float,
+    ) -> None:
+        """Targets generated with bulk solvent are recovered by the loss's own mask.
 
-        The generator and the loss calibrate the cutoff independently, each from
-        gemmi's geometric solvent fraction on the first configuration, so a ~0 loss
-        here shows the two agree, and the ``bulk_solvent="off"`` loss fits the
-        same targets far worse. The analogue of the SF loss's Ftotal round trip.
+        The generator and the loss each build the mask from the atoms they are
+        given, so a ~0 loss here shows the two agree, and the
+        ``bulk_solvent="off"`` loss fits the same targets far worse. The analogue
+        of ``test_combined_fits_ftotal_column`` for the SFC loss. The gradient
+        through the mask stays finite.
         """
-        from sampleworks.core.losses.diffuse_bragg import DiffuseBraggLossFunction
-
         atom_array, coords = diffuse_bragg_ensemble
-        inputs = LossInputs.from_atom_array(atom_array, ensemble_size=1)
+        losses = {
+            mode: prepared_loss(solvent_targets, atom_array, weight, bulk_solvent=mode)
+            for mode in ("per_conformer", "off")
+        }
 
-        def loss(bulk_solvent: str) -> float:
-            loss_function = DiffuseBraggLossFunction(
-                bragg_target=diffuse_bragg_targets.bragg_solvent,
-                diffuse_target=diffuse_bragg_targets.diffuse_solvent,
-                bragg_weight=weight,
-                bulk_solvent=bulk_solvent,
+        with_solvent, x = score(losses["per_conformer"], atom_array, coords, requires_grad=True)
+        with_solvent.backward()
+        without, _ = score(losses["off"], atom_array, coords)
+
+        assert with_solvent.item() < 1e-6
+        assert without.item() > 1e3 * max(with_solvent.item(), 1e-12)
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# Scale fitting
+# ---------------------------------------------------------------------------
+
+
+class TestScaleFit:
+    """``fit_scale`` puts each term's calc on its target's scale before the residual."""
+
+    TARGET_SCALE = 2.0  # overall factor applied to the target amplitudes and intensities
+
+    @pytest.mark.parametrize(
+        ("weight", "bulk_solvent"), [(1.0, "off"), (1.0, "per_conformer"), (0.0, "off")]
+    )
+    def test_fit_scale_absorbs_rescaled_targets(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        solvent_targets: DiffuseBraggTargets,
+        tmp_path: Path,
+        weight: float,
+        bulk_solvent: str,
+    ) -> None:
+        """The true ensemble scored against its own targets times ``TARGET_SCALE``.
+
+        Without the fit the whole scale mismatch stays in the loss; with it nearly
+        all of it is absorbed, for either term and with or without bulk solvent.
+        """
+        atom_array, coords = diffuse_bragg_ensemble
+        targets = solvent_targets if bulk_solvent == "per_conformer" else diffuse_bragg_targets
+        rescaled_paths = {}
+        for term in ("bragg", "diffuse"):
+            dataset = rs.read_mtz(str(getattr(targets, term)))
+            column = (
+                resolve_mtz_column(dataset, rs.StructureFactorAmplitudeDtype())
+                if term == "bragg"
+                else "ID"
             )
-            loss_function.prepare(inputs, device="cpu")
-            return score(loss_function, atom_array, coords)[0].item()
+            dataset[column] = dataset[column] * self.TARGET_SCALE
+            rescaled_paths[term] = tmp_path / f"{term}_rescaled.mtz"
+            dataset.write_mtz(str(rescaled_paths[term]))
+        rescaled_targets = replace(targets, **rescaled_paths)
 
-        with_solvent, without = loss("per_conformer"), loss("off")
-        assert with_solvent < 1e-6
-        assert without > 1e3 * max(with_solvent, 1e-12)
+        loss_by_fit_scale = {}
+        for fit_scale in (False, True):
+            loss_function = prepared_loss(
+                rescaled_targets, atom_array, weight, fit_scale=fit_scale, bulk_solvent=bulk_solvent
+            )
+            loss_by_fit_scale[fit_scale] = score(loss_function, atom_array, coords)[0].item()
+
+        assert loss_by_fit_scale[True] < 0.01 * loss_by_fit_scale[False], (
+            f"fitted scales should absorb the x{self.TARGET_SCALE} target scale, but the loss "
+            f"is {loss_by_fit_scale[True]:.3e} against {loss_by_fit_scale[False]:.3e} without"
+        )
+
+    def test_scale_fit_runs_when_first_call_is_under_no_grad(
+        self,
+        diffuse_bragg_ensemble: tuple[AtomArray, np.ndarray],
+        diffuse_bragg_targets: DiffuseBraggTargets,
+    ) -> None:
+        """The Bragg scale fit works when the first loss call is under ``torch.no_grad()``.
+
+        The first call fits the scaling model with an optimizer that backpropagates
+        through its own residual, so it needs autograd even when the caller has
+        turned gradients off. Guidance does make such a call: latent optimization
+        scores each denoised sample under ``no_grad``. If the fit stopped enabling
+        gradients for itself, that call would raise or leave the scales unfitted.
+
+        A later call with gradients on must still reach the coordinates, since the
+        fitted scales are held as constants and only the structure factors carry
+        the gradient.
+        """
+        atom_array, coords = diffuse_bragg_ensemble
+        loss_function = prepared_loss(diffuse_bragg_targets, atom_array, 1.0, fit_scale=True)
+
+        with torch.no_grad():
+            assert torch.isfinite(score(loss_function, atom_array, coords)[0])
+        loss, x = score(loss_function, atom_array, coords, requires_grad=True)
+        loss.backward()
+
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert x.grad.abs().max() > 0
 
 
 # ---------------------------------------------------------------------------
@@ -502,19 +637,23 @@ class TestBuilder:
         assert isinstance(loss_function, DiffuseBraggLossFunction)
         assert loss_function.bragg_weight == 0.3
 
-    def test_solvent_and_free_flag_options_reach_the_loss(self, diffuse_bragg_targets):
-        """Solvent and R-free options pass through the builder and take effect."""
+    def test_solvent_and_reflection_exclusion_options_reach_the_loss(
+        self,
+        diffuse_bragg_targets: DiffuseBraggTargets,
+        bragg_with_outliers: Path,
+    ) -> None:
+        """Solvent, R-free and outlier options pass through the builder and take effect."""
         loss_function = self.build(
             diffuse_bragg_targets,
+            bragg_target=str(bragg_with_outliers),
             bulk_solvent="per_conformer",
-            solvent_cutoff=0.3,
             exclude_free_reflections=True,
+            exclude_outliers=False,
         )
 
         assert loss_function.bulk_solvent == "per_conformer"
-        assert loss_function._solvent.cutoff == 0.3
         n = diffuse_bragg_targets.n_reflections - diffuse_bragg_targets.n_free
-        assert len(loss_function._bragg_hkl) == n
+        assert int(loss_function._bragg_mask.sum()) == n
 
     def test_is_registered(self):
         """The registry knows the loss under its CLI name."""
