@@ -81,9 +81,22 @@ class TestFKSteeringOutput:
         )
 
     def test_default_returns_lowest_loss_particle(self, mock_structure, mock_wrapper, edm_sampler):
-        steering = FKSteering(ensemble_size=2, num_steps=4)
-        out = self._sample(steering, mock_structure, mock_wrapper, edm_sampler)
-        assert torch.as_tensor(out.final_state).shape == (2, 50, 3)
+        """The returned ensemble is the particle with the lowest loss at the final step."""
+        num_steps = 4
+        # Lowest final loss (0.25) is particle 1: neither the first, the last, nor the most
+        # negative value, so picking any of those instead would be caught.
+        particle_values = torch.tensor([2.0, -0.5, 1.0, -3.0])
+        steering = FKSteering(ensemble_size=2, num_steps=num_steps)
+        out = steering.sample(
+            structure=mock_structure,
+            model=mock_wrapper,
+            sampler=_FixedParticleSampler(edm_sampler, particle_values, num_steps),
+            step_scaler=DataSpaceDPSScaler(step_size=0.0),
+            loss_function=MockGradientLossFunction(),
+            num_particles=len(particle_values),
+        )
+        final = torch.as_tensor(out.final_state)  # (ensemble, atoms, 3)
+        torch.testing.assert_close(final, torch.full((2, 50, 3), -0.5))
 
     @pytest.mark.parametrize("method", ["multinomial", "systematic"])
     def test_return_all_particles(self, mock_structure, mock_wrapper, edm_sampler, method):
@@ -182,3 +195,32 @@ def test_proposal_corrections_sum_over_the_interval(mock_structure, mock_wrapper
     )
     final = torch.as_tensor(out.final_state)  # (particles, atoms, 3)
     torch.testing.assert_close(final[0], final[1])
+
+
+class _FixedParticleSampler(_FixedCorrectionSampler):
+    """EDM schedule, but particle ``p`` steps to a state filled with ``values[p]``.
+
+    Its loss is ``values[p] ** 2`` on the final step and ``-values[p] ** 2`` before it, so the
+    particle ranking at the final step is the reverse of the ranking at earlier steps.
+    """
+
+    def __init__(self, schedule_sampler: AF3EDMSampler, values: torch.Tensor, num_steps: int):
+        super().__init__(schedule_sampler, corrections=torch.zeros(num_steps, len(values)))
+        self.values = values  # (particles,)
+        self.num_steps = num_steps
+
+    def step(
+        self,
+        state: torch.Tensor,
+        model_wrapper: FlowModelWrapper,
+        context: StepParams,
+        *,
+        scaler: StepScalerProtocol | None = None,
+        features: GenerativeModelInput | None = None,
+    ) -> SamplerStepOutput:
+        # FKSteering steps guided particles one at a time, in order.
+        step_index, particle = divmod(self.calls, len(self.values))
+        self.calls += 1
+        value = self.values[particle]
+        sign = 1.0 if step_index == self.num_steps - 1 else -1.0
+        return SamplerStepOutput(state=torch.full_like(state, value.item()), loss=sign * value**2)
