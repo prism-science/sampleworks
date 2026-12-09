@@ -34,6 +34,7 @@ ModelWrapperT = TypeVar(
     FlowModelWrapper,
     EnergyBasedModelWrapper,
     StructureModelWrapper,
+    contravariant=True,
 )
 
 
