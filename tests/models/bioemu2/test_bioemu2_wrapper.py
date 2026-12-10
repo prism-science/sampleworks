@@ -31,6 +31,7 @@ from sampleworks.models.bioemu2.wrapper import (
 )
 from sampleworks.models.protocol import FlowModelWrapper, GenerativeModelInput
 from sampleworks.utils.atom_reconciler import AtomReconciler
+from sampleworks.utils.msa import MSAManager
 from sampleworks.utils.sequence import apply_sequence_override, expected_heavy_atom_count
 from sampleworks.utils.structure_utils import process_structure_to_trajectory_input
 
@@ -166,22 +167,69 @@ class TestModelAtomArray:
         processed.to_loss_inputs()
 
 
+def _seed_msa_cache(msa_manager: MSAManager, data: dict[str, str], rows: list[list[str]]) -> None:
+    """Write the cache files ``msa_manager`` reads for ``data``, so no server is contacted.
+
+    ``rows[i]`` holds the aligned sequences for the i-th entry of ``data``, query first.
+    """
+    hash_key = MSAManager._hash_arguments(data, "greedy")
+    for index, sequences in enumerate(rows):
+        csv_lines = ["key,sequence"] + [f"-1,{sequence}" for sequence in sequences]
+        (msa_manager.msa_dir / f"{hash_key}_{index}.csv").write_text("\n".join(csv_lines))
+        a3m = "".join(f">{hash_key}_{index}_{row}\n{seq}\n" for row, seq in enumerate(sequences))
+        (msa_manager.msa_dir / f"{hash_key}_{index}.a3m").write_text(a3m)
+
+
+@pytest.fixture
+def offline_msa_manager(tmp_path: Path) -> MSAManager:
+    """An MSA manager whose server is unreachable, so only its cache can answer."""
+    return MSAManager(msa_cache_dir=tmp_path / "msa", msa_server_url="http://127.0.0.1:9")
+
+
 class TestResolveMSA:
-    def test_offline_uses_single_sequence(self, structure_2yl0_density: dict):
+    def test_offline_uses_single_sequence(
+        self, structure_2yl0_density: dict, offline_msa_manager: MSAManager
+    ):
         system = system_from_structure(structure_2yl0_density)
-        msa = resolve_msa(system, BioEmu2Config(use_msa_server=False))
+        msa = resolve_msa(system, BioEmu2Config(use_msa_server=False), offline_msa_manager)
         sequence = structure_2yl0_density["chain_info"]["A"]["processed_entity_canonical_sequence"]
         assert msa.a3m("A") == f">query\n{sequence}\n"
 
-    def test_a3m_path_is_loaded(self, structure_2yl0_density: dict, tmp_path: Path):
+    def test_a3m_path_is_loaded(
+        self, structure_2yl0_density: dict, offline_msa_manager: MSAManager, tmp_path: Path
+    ):
         system = system_from_structure(structure_2yl0_density)
         sequence = structure_2yl0_density["chain_info"]["A"]["processed_entity_canonical_sequence"]
         a3m = tmp_path / "query.a3m"
         a3m.write_text(f">query\n{sequence}\n>hit\n{sequence}\n")
 
         for msa_path in (a3m, {"A": str(a3m)}):
-            msa = resolve_msa(system, BioEmu2Config(msa_path=msa_path))
+            msa = resolve_msa(system, BioEmu2Config(msa_path=msa_path), offline_msa_manager)
             assert msa.a3m("A") == a3m.read_text()
+
+    def test_server_msa_comes_from_shared_cache(
+        self, structure_2yl0_density: dict, offline_msa_manager: MSAManager
+    ):
+        system = system_from_structure(structure_2yl0_density)
+        sequence = structure_2yl0_density["chain_info"]["A"]["processed_entity_canonical_sequence"]
+        homolog = "G" + sequence[1:]
+        _seed_msa_cache(offline_msa_manager, {"A": sequence}, [[sequence, homolog]])
+
+        msa = resolve_msa(system, BioEmu2Config(), offline_msa_manager)
+
+        assert msa.sequences == [sequence, homolog]
+
+    def test_identical_chains_share_one_cached_msa(self, offline_msa_manager: MSAManager):
+        sequence = "MKTAYIAKQR"
+        homolog = "MKTGYIAKQR"
+        system = System(entities=[Protein(sequence=sequence, asym_ids=["A", "B"])])
+        _seed_msa_cache(offline_msa_manager, {"A": sequence}, [[sequence, homolog]])
+
+        msa = resolve_msa(system, BioEmu2Config(), offline_msa_manager)
+
+        assert msa.chain_ids == ["A", "B"]
+        assert msa.a3m("A") == msa.a3m("B")
+        assert msa.sequences == [sequence, homolog]
 
 
 class TestFeaturize:

@@ -346,9 +346,11 @@ class MSAManager:
             StructurePredictor.BOLTZ_1,
             StructurePredictor.BOLTZ_2,
             StructurePredictor.RF3,
+            StructurePredictor.BIOEMU2,
         ]:
             # get standard MSAs
-            suffix = "a3m" if structure_predictor == StructurePredictor.RF3 else "csv"
+            a3m_predictors = (StructurePredictor.RF3, StructurePredictor.BIOEMU2)
+            suffix = "a3m" if structure_predictor in a3m_predictors else "csv"
             msa_path_dict = {
                 key: self.msa_dir / f"{hash_key}_{idx}.{suffix}" for idx, key in enumerate(data)
             }
