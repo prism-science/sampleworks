@@ -110,6 +110,7 @@ class StructureFactorLossFunction:
         bulk_solvent: str = "off",
         loss: AmplitudeLoss | None = None,
         normalize_amplitude: bool = False,
+        sigma_weighted: bool = False,
         exclude_free_reflections: bool = False,
         batch_partition: int = 10,
         scale_fit: str = "off",
@@ -202,6 +203,14 @@ class StructureFactorLossFunction:
             (L1, R-factor-style, resolution-weighted, ...) to customize.
         normalize_amplitude
             If True, score normalized structure factors (E-values) instead of ``|F|``.
+        sigma_weighted
+            If True, divide both amplitudes of each reflection by its measurement error
+            (``sigma(F)``, or ``sigma(E)`` with ``normalize_amplitude``) before ``loss``, so
+            reflections are weighted by how precisely they were measured. With the default
+            mean-squared error this is the reduced chi-squared
+            ``mean(((|Fcalc| - |Fobs|) / sigma)^2)``. Reflections with a non-positive or
+            non-finite sigma are left out of the loss. The ``scale_fit`` refinement is
+            unaffected and still fits against unweighted ``|Fobs|``.
         exclude_free_reflections
             If True, drop the R-free test-set reflections from the loss (use only
             the working set). Default False: use all non-outlier reflections.
@@ -243,6 +252,7 @@ class StructureFactorLossFunction:
         self.scale_fit = SFCScaleFitMode(scale_fit)
         self.loss: AmplitudeLoss = loss if loss is not None else torch.nn.MSELoss()
         self.normalize_amplitude = normalize_amplitude  # |F| vs resolution-bin normalized |E|
+        self.sigma_weighted = sigma_weighted
 
         # Resolve crystal metadata / column names against the MTZ.
         self._resolve_mtz_metadata(expcolumns)
@@ -270,6 +280,9 @@ class StructureFactorLossFunction:
         # Populated by prepare(); None until then.
         self.sfc: SFcalculator | None = None
         self._reflection_mask: torch.Tensor | None = None
+        # Measurement error of each scored amplitude [n_hkl], set by prepare() only when
+        # sigma_weighted is True.
+        self._sigma: torch.Tensor | None = None
         self._scales_initialized = False
 
     def _resolve_mtz_metadata(self, expcolumns: list[str] | None) -> None:
@@ -419,10 +432,21 @@ class StructureFactorLossFunction:
                 "will only flag non-positive amplitudes as outliers instead of also using Eo."
             )
 
-        # True where a reflection contributes to the loss (non-outlier, and not in the
-        # R-free test set if exclude_free_reflections is True). Shape is [n_hkl].
+        if self.sigma_weighted:
+            self._sigma = self.sfc.SigEo if self.normalize_amplitude else self.sfc.SigF
+            unusable_sigma = ~torch.isfinite(self._sigma) | (self._sigma <= 0)
+            unusable_sigma_np = unusable_sigma.cpu().numpy()
+        else:
+            self._sigma = None
+            unusable_sigma_np = np.zeros_like(self.sfc.Outlier, dtype=bool)
+
+        # True where a reflection contributes to the loss (non-outlier, usable sigma when
+        # sigma-weighted, and not in the R-free test set if exclude_free_reflections is
+        # True). Shape is [n_hkl].
         mask_np = self._build_reflection_mask(
-            outlier=self.sfc.Outlier, free_flag=self.sfc.free_flag
+            outlier=self.sfc.Outlier,
+            free_flag=self.sfc.free_flag,
+            unusable_sigma=unusable_sigma_np,
         )
         self._reflection_mask = torch.from_numpy(mask_np).to(self.device)
 
@@ -438,14 +462,15 @@ class StructureFactorLossFunction:
         *,
         outlier: Bool[np.ndarray, "n_hkl"],  # noqa: F821, UP037
         free_flag: Bool[np.ndarray, "n_hkl"],  # noqa: F821, UP037
+        unusable_sigma: Bool[np.ndarray, "n_hkl"],  # noqa: F821, UP037
     ) -> Bool[np.ndarray, "n_hkl"]:  # noqa: F821, UP037
         """Build a mask of valid training set reflections for loss computation and
         sanity check the mask size.
 
-        Outliers are always dropped; the R-free test set is also dropped when user sets
-        ``exclude_free_reflections``. Raise error when the number of reflections remain
-        is 0, and log warning when it is too small (below ``_MIN_RETAINED_REFLECTION_FRACTION``
-        or ``_MIN_RETAINED_REFLECTIONS``).
+        Outliers and reflections whose sigma cannot weight them are always dropped; the
+        R-free test set is also dropped when user sets ``exclude_free_reflections``. Raise
+        error when the number of reflections remain is 0, and log warning when it is too
+        small (below ``_MIN_RETAINED_REFLECTION_FRACTION`` or ``_MIN_RETAINED_REFLECTIONS``).
 
         Parameters
         ----------
@@ -455,6 +480,9 @@ class StructureFactorLossFunction:
         free_flag
             ``sfc.free_flag`` ``[n_hkl]``: True where the reflection is in the R-free
             test set.
+        unusable_sigma
+            ``[n_hkl]``: True where ``sigma_weighted`` is set and the reflection's sigma is
+            non-positive or non-finite. All False when ``sigma_weighted`` is not set.
 
         Returns
         -------
@@ -468,6 +496,7 @@ class StructureFactorLossFunction:
             If no reflection survives the mask.
         """
         mask_np = ~outlier  # allocates, so the &= below never touches SFC's own arrays
+        mask_np &= ~unusable_sigma
         if self.exclude_free_reflections:
             mask_np &= ~free_flag
 
@@ -475,6 +504,7 @@ class StructureFactorLossFunction:
         composition = (
             f"{n_total} observed reflections, "
             f"{int(outlier.sum())} outliers, "
+            f"{int(unusable_sigma.sum())} with unusable sigma, "
             f"{int(free_flag.sum())} flagged free "
             f"(exclude_free_reflections={self.exclude_free_reflections})"
         )
@@ -597,7 +627,11 @@ class StructureFactorLossFunction:
         else:
             calc = torch.abs(fcalc)
             obs = self.sfc.Fo
-        return self.loss(calc[mask], obs[mask])
+        calc, obs = calc[mask], obs[mask]
+        if self._sigma is not None:
+            sigma = self._sigma[mask]
+            calc, obs = calc / sigma, obs / sigma
+        return self.loss(calc, obs)
 
     def _compute_ensemble_ftotal(
         self,
@@ -786,6 +820,7 @@ def build_structure_factor_loss(
         scattering_factor_mode=options.scattering_factor_mode,
         bulk_solvent=options.bulk_solvent,
         normalize_amplitude=options.normalize_amplitude,
+        sigma_weighted=options.sigma_weighted,
         exclude_free_reflections=options.exclude_free_reflections,
         batch_partition=options.batch_partition,
         scale_fit=options.scale_fit,

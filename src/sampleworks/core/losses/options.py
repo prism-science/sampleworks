@@ -164,6 +164,11 @@ class StructureFactorOptions:
         choices=tuple(mode.value for mode in SFCBulkSolventMode),
     )
     normalize_amplitude: bool = opt(False, help="Score normalized amplitudes (|E|) instead of |F|")
+    sigma_weighted: bool = opt(
+        False,
+        help="Divide each amplitude residual by its measured sigma (chi-squared with the "
+        "default squared-error loss); drops reflections with non-positive sigma",
+    )
     exclude_free_reflections: bool = opt(False, help="Score the working set only, dropping R-free")
     batch_partition: int = opt(10, help="Ensemble chunk size for the SFcalculator batch")
     scale_fit: str = opt(
