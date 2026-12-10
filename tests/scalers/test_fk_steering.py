@@ -1,6 +1,7 @@
 """Tests for FK steering resampling and output options."""
 
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -108,8 +109,9 @@ def test_weights_telescope_from_the_previous_resample():
     # Particle 0's loss fell from 10 to 5 since the last resample, then held for a step.
     history = [torch.tensor([10.0, 0.0]), torch.tensor([5.0, 0.0]), torch.tensor([5.0, 0.0])]
 
-    resampled, loss_at_resample = steering._resample_particles(
+    resampled, resampled_shift, loss_at_resample = steering._resample_particles(
         coords=coords,
+        previous_proposal_shift=None,
         loss_curr=history[-1],
         loss_at_last_resample=history[0],
         loss_history=history,
@@ -117,6 +119,7 @@ def test_weights_telescope_from_the_previous_resample():
         num_particles=2,
     )
     assert resampled[:, 0, 0].tolist() == [0.0, 0.0]
+    assert resampled_shift is None
     assert loss_at_resample.tolist() == [5.0, 5.0]
 
 
@@ -182,3 +185,47 @@ def test_proposal_corrections_sum_over_the_interval(mock_structure, mock_wrapper
     )
     final = torch.as_tensor(out.final_state)  # (particles, atoms, 3)
     torch.testing.assert_close(final[0], final[1])
+
+
+class _ShiftEchoSampler(_FixedCorrectionSampler):
+    """Like ``_FixedCorrectionSampler``, but reports each particle's state as its guidance shift
+    and records the (state, previous guidance shift) pair every step receives."""
+
+    def __init__(self, schedule_sampler: AF3EDMSampler, corrections: torch.Tensor):
+        super().__init__(schedule_sampler, corrections)
+        self.received: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+
+    def step(
+        self,
+        state: torch.Tensor,
+        model_wrapper: FlowModelWrapper,
+        context: StepParams,
+        *,
+        scaler: StepScalerProtocol | None = None,
+        features: GenerativeModelInput | None = None,
+    ) -> SamplerStepOutput:
+        self.received.append((state.clone(), context.previous_proposal_shift))
+        output = super().step(state, model_wrapper, context, scaler=scaler, features=features)
+        return replace(output, proposal_shift=state.clone())
+
+
+def test_guidance_shift_follows_its_particle_through_resampling(
+    mock_structure, mock_wrapper, edm_sampler
+):
+    """Each step gets the previous step's guidance shift of its own particle's ancestor."""
+    # Resamples before steps 1, 2 and 3; step 0's correction makes particle 1 win the first.
+    corrections = torch.zeros(4, 2)
+    corrections[0, 1] = 50.0
+    sampler = _ShiftEchoSampler(edm_sampler, corrections)
+    FKSteering(num_steps=4, resampling_method="systematic").sample(
+        structure=mock_structure,
+        model=mock_wrapper,
+        sampler=sampler,
+        step_scaler=DataSpaceDPSScaler(step_size=0.0),
+        loss_function=MockGradientLossFunction(),
+        num_particles=2,
+    )
+
+    assert [shift is None for _, shift in sampler.received] == [True] * 2 + [False] * 6
+    for state, shift in sampler.received[2:]:
+        torch.testing.assert_close(shift, state)

@@ -392,7 +392,6 @@ class AF3EDMSampler:
         # work in augmented frame
         x_hat_0_working_frame = x_hat_0
         noisy_state_working_frame = noisy_state
-        eps_working_frame = eps
         align_transform = None
         alignment_reference = (
             torch.as_tensor(context.alignment_reference, device=x_hat_0.device, dtype=x_hat_0.dtype)
@@ -427,7 +426,7 @@ class AF3EDMSampler:
                     allow_gradients=allow_gradients,
                 )
 
-            _, eps_working_frame, noisy_state_working_frame = transform_coords_and_noise_to_frame(
+            _, _, noisy_state_working_frame = transform_coords_and_noise_to_frame(
                 torch.as_tensor(maybe_augmented_state), torch.as_tensor(eps), align_transform
             )
 
@@ -444,8 +443,12 @@ class AF3EDMSampler:
         noisy_state_working_frame_t = torch.as_tensor(noisy_state_working_frame)
         delta = torch.as_tensor((noisy_state_working_frame_t - x_hat_0_working_frame_t) / t_hat)
 
+        log_proposal_correction = _log_proposal_correction(
+            context.previous_proposal_shift, torch.as_tensor(eps), transform, eps_scale
+        )
+
         loss = None
-        log_proposal_correction = None
+        proposal_shift = None
         if scaler is not None:
             delta, loss, proposal_shift = self._apply_scaler_guidance(
                 scaler=scaler,
@@ -457,19 +460,8 @@ class AF3EDMSampler:
                 align_transform=align_transform,
                 allow_gradients=allow_gradients,
             )
-
-            # eps is the noise added. scaled_guidance_update is the shift.
-            # ll_diff = (eps^2 - (eps + shift)^2) / 2var
-            # Sum over dimensions to get total log likelihood difference for this particle.
-            # TODO: this will need to be altered if we figure out how to vmap over this step for
-            # multiple particles.
-            # Only compute when noise_var > 0 to avoid division by near-zero
-            # (matching Boltz behavior)
-            noise_var = eps_scale**2
-            if noise_var > 0:
-                log_proposal_correction = einx.sum(
-                    "... [b n c]", eps_working_frame**2 - (eps_working_frame + proposal_shift) ** 2
-                ) / (2 * noise_var)
+            # The next step only needs its value, not the graph of this step's guidance.
+            proposal_shift = proposal_shift.detach()
 
         # Euler step: x_{t-1} = x_t + step_scale * dt * delta
         # ty sees dt as float | None, but it will be float if check_context didn't raise
@@ -480,4 +472,46 @@ class AF3EDMSampler:
             denoised=x_hat_0_working_frame_t,
             loss=loss,
             log_proposal_correction=log_proposal_correction,
+            proposal_shift=proposal_shift,
         )
+
+
+def _log_proposal_correction(
+    previous_proposal_shift: Float[torch.Tensor, "*batch n 3"] | None,
+    eps: Float[torch.Tensor, "*batch n 3"],
+    augmentation: Mapping[str, torch.Tensor] | None,
+    eps_scale: float,
+) -> Float[torch.Tensor, ""] | None:
+    r"""Log-ratio of unguided to guided density of this step's noise draw (FK proposal correction).
+
+    The previous step's guidance shift :math:`s` moved the mean that this step's noise
+    :math:`\varepsilon \sim N(0, \sigma^2 I)` is added to, so the correction is the Girsanov
+    log-ratio :math:`(\lVert\varepsilon\rVert^2 - \lVert\varepsilon + s\rVert^2) / 2\sigma^2`,
+    with :math:`s` centered and rotated like the state before :math:`\varepsilon` was drawn.
+
+    Parameters
+    ----------
+    previous_proposal_shift
+        Shift guidance added to this step's input state, in that state's frame, or None.
+    eps
+        Noise drawn this step, in the centered and augmented frame it was added in.
+    augmentation
+        Random rigid transform applied to the centered state before the noise, or None.
+    eps_scale
+        Standard deviation :math:`\sigma` of each coordinate of ``eps``.
+
+    Returns
+    -------
+    torch.Tensor | None
+        Correction summed over structures, atoms and coordinates (scalar); None without a
+        previous shift or when no noise is drawn.
+    """
+    noise_variance = eps_scale**2
+    if previous_proposal_shift is None or noise_variance <= 0:
+        return None
+    shift = torch.as_tensor(previous_proposal_shift, device=eps.device, dtype=eps.dtype)
+    # Centering the state removes the shift's mean over atoms from the noised mean.
+    shift = einx.subtract("... n c, ... c -> ... n c", shift, einx.mean("... [n] c", shift))
+    if augmentation is not None:
+        shift = apply_forward_transform(shift, augmentation, rotation_only=True)
+    return (eps**2 - (eps + shift) ** 2).sum() / (2 * noise_variance)

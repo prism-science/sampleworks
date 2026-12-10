@@ -71,6 +71,11 @@ class StepParams:
     # in the model representation, not necessarily the structure). Used for rigid alignment.
     alignment_reference: Float[Array, "*batch atoms 3"] | None = None
 
+    # Shift that guidance added to the state this step starts from, in that state's frame
+    # (``SamplerStepOutput.proposal_shift`` of the previous step). Stochastic samplers weigh it
+    # against this step's noise draw for the FK proposal correction.
+    previous_proposal_shift: Float[Array, "*batch atoms 3"] | None = None
+
     # Optional other metadata (could include velocity for momentum, etc.)
     metadata: dict[str, Any] | None = None
 
@@ -138,6 +143,25 @@ class StepParams:
         """
         return replace(self, reconciler=reconciler, alignment_reference=alignment_reference)
 
+    def with_previous_proposal_shift(
+        self,
+        previous_proposal_shift: Float[Array, "*batch atoms 3"],
+    ) -> StepParams:
+        """Return a new ``StepParams`` carrying the previous step's guidance shift.
+
+        Parameters
+        ----------
+        previous_proposal_shift : Tensor or jax.Array
+            ``SamplerStepOutput.proposal_shift`` of the previous step, for the same structures
+            as this step's state. Shape ``(*batch, n_atoms, 3)``.
+
+        Returns
+        -------
+        StepParams
+            Shallow copy with *previous_proposal_shift* set.
+        """
+        return replace(self, previous_proposal_shift=previous_proposal_shift)
+
     def with_metadata(
         self,
         metadata: dict[str, Any],
@@ -191,10 +215,17 @@ class SamplerStepOutput(Generic[StateT]):  # noqa: UP046
     """Loss value from scaler, if guidance was applied."""
 
     log_proposal_correction: Float[Array, " batch"] | None = None
-    r"""Log-ratio of base to guided proposal densities for trajectory-based resampling:
-    :math:`\log q_{\text{base}}(x_{t+1}|x_t) - \log q_{\text{guided}}(x_{t+1}|x_t)`.
+    r"""Log-ratio of base to guided density of this step's noise draw, for trajectory-based
+    resampling. The previous step's guidance shift :math:`s`
+    (``StepParams.previous_proposal_shift``) moved the mean that the noise
+    :math:`\varepsilon \sim N(0, \sigma^2 I)` is drawn around, so this is
+    :math:`(\lVert\varepsilon\rVert^2 - \lVert\varepsilon + s\rVert^2) / 2\sigma^2`.
 
-    None if: deterministic step, no guidance applied, or correction not computable."""
+    None if: deterministic step, no previous guidance shift, or correction not computable."""
+
+    proposal_shift: StateT | None = None
+    """Change that guidance made to ``state``, in the frame of ``state``. Pass it to the next step
+    as ``StepParams.previous_proposal_shift``. None if no guidance was applied."""
 
 
 @runtime_checkable
