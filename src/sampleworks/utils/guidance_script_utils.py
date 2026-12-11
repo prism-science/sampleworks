@@ -109,6 +109,7 @@ except ImportError:
     logger.warning("Failed to import BioEmu2, hopefully you're running a different model")
 
 from sampleworks.utils.torch_utils import seed_all_rngs, try_gpu
+from sampleworks.utils.trial_tables import add_trial
 
 
 _RCSB_CACHE = Path("~/.sampleworks/rcsb").expanduser()
@@ -1148,8 +1149,23 @@ def get_job_result(
     return result
 
 
-def run_guidance_job_queue(job_queue_path: str) -> list[JobResult]:
-    """Load a pickled job queue, reuse one model wrapper, and run all jobs."""
+def run_guidance_job_queue(
+    job_queue_path: str, results_path: Path | None = None
+) -> list[JobResult]:
+    """Load a pickled job queue, reuse one model wrapper, and run all jobs.
+
+    Parameters
+    ----------
+    job_queue_path : str
+        Pickled list of the ``GuidanceConfig`` of each job.
+    results_path : Path | None
+        The grid search's ``results.json``. Each trial is added to it when the trial finishes.
+
+    Returns
+    -------
+    list[JobResult]
+        Result of each job, in the order of the queue.
+    """
     with open(job_queue_path, "rb") as fp:
         job_queue: list[GuidanceConfig] = pickle.load(fp)
 
@@ -1175,6 +1191,12 @@ def run_guidance_job_queue(job_queue_path: str) -> list[JobResult]:
         logger.info(f"Running job {i + 1}/{len(job_queue)}: {job}")
 
         job_result = run_guidance(job, model_wrapper, device)
+        if results_path is not None:
+            # A results.json that cannot be read or written must not stop the remaining trials.
+            try:
+                add_trial(results_path, Path(job.output_dir))
+            except Exception:
+                logger.exception(f"Could not add the trial in {job.output_dir} to {results_path}")
 
         job_results.append(job_result)
         torch.cuda.empty_cache()  # just in case
