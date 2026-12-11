@@ -813,8 +813,9 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
     Parameters
     ----------
     args : GuidanceConfig
-        Run configuration. Its ``guidance_type`` selects the scaler; pure guidance reads
-        ``step_size`` and ``step_scaler_type`` from it, FK steering reads ``guidance_weight``.
+        Run configuration. Its ``guidance_type`` selects the scaler, and its
+        ``guidance_weight`` is the scaler's step size. Pure guidance also reads
+        ``step_scaler_type`` from it.
 
     Returns
     -------
@@ -830,9 +831,8 @@ def _build_step_scaler(args: GuidanceConfig) -> StepScalerProtocol:
         ``"dataspace"``, ``"noisespace"`` or ``"none"``.
     """
     guidance_type = args.guidance_type
-    # TODO: unify step_size and guidance_weight, no need for both of them now
     if guidance_type == GuidanceType.PURE_GUIDANCE:
-        step_size, step_scaler_type = args.step_size, args.step_scaler_type
+        step_size, step_scaler_type = args.guidance_weight, args.step_scaler_type
     elif guidance_type == GuidanceType.FK_STEERING:
         step_size, step_scaler_type = args.guidance_weight, "noisespace"
     elif guidance_type == GuidanceType.LATENT_OPT:
@@ -1128,18 +1128,13 @@ def get_job_result(
     """Build the serializable result record for a completed guidance job."""
     start_time = epoch_seconds(started_at)
     end_time = epoch_seconds(ended_at)
-    # Only Boltz2 has a sampling method, and only FK steering a guidance weight and
-    # gradient-descent steps; other runs record None and -1 in their place.
+    # Only Boltz2 has a sampling method; other runs record None in its place.
     is_boltz2 = args.model_name == StructurePredictor.BOLTZ_2
-    is_fk_steering = args.guidance_type == GuidanceType.FK_STEERING
     result = JobResult(
         protein=args.protein,
         model_name=args.model_name,
         method=args.method if is_boltz2 else None,
-        scaler=args.guidance_type,
         ensemble_size=args.ensemble_size,
-        gradient_weight=args.guidance_weight if is_fk_steering else -1.0,
-        gd_steps=args.num_gd_steps if is_fk_steering else -1,
         status=status,
         exit_code=exit_code,
         runtime_seconds=round(end_time - start_time, 2),

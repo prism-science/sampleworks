@@ -404,14 +404,14 @@ def run_grid_search(
                 if r.status == "success":
                     successful += 1
                     log.info(
-                        f"SUCCESS ({r.protein}, {r.model_name}, {r.method}, {r.scaler}, "
+                        f"SUCCESS ({r.protein}, {r.model_name}, {r.method}, "
                         f"{r.loss_type} "
                         f"{r.runtime_seconds:.1f}s): {r.log_path}"
                     )
                 else:
                     failed += 1
                     log.error(
-                        f"FAILED ({r.protein}, {r.model_name}, {r.method}, {r.scaler}, "
+                        f"FAILED ({r.protein}, {r.model_name}, {r.method}, "
                         f"{r.loss_type} "
                         f"exit={r.exit_code}): {r.log_path}"
                     )
@@ -753,19 +753,8 @@ def save_results(
         except Exception as e:
             log.warning(f"Could not load existing results: {e}")
 
-    new_run_keys = {
-        (
-            r.protein,
-            r.model_name,
-            r.method,
-            r.scaler,
-            r.ensemble_size,
-            r.gradient_weight,
-            r.gd_steps,
-            r.loss_type,
-        )
-        for r in results
-    }
+    # A trial is known by its output folder, so a rerun replaces the earlier entry.
+    new_output_dirs = {r.output_dir for r in results}
 
     merged_runs = [asdict(r) for r in results]
     for existing_run in existing_runs:
@@ -773,17 +762,7 @@ def save_results(
         if "model" in normalized_run:
             normalized_run.setdefault("model_name", normalized_run.pop("model"))
         normalized_run.setdefault("loss_type", DEFAULT_LOSS_TYPE.value)
-        key = (
-            normalized_run.get("protein"),
-            normalized_run.get("model_name"),
-            normalized_run.get("method"),
-            normalized_run.get("scaler"),
-            normalized_run.get("ensemble_size"),
-            normalized_run.get("gradient_weight"),
-            normalized_run.get("gd_steps"),
-            normalized_run.get("loss_type"),
-        )
-        if key not in new_run_keys:
+        if normalized_run.get("output_dir") not in new_output_dirs:
             merged_runs.append(normalized_run)
 
     output = {
