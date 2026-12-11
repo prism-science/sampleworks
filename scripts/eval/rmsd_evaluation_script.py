@@ -159,6 +159,14 @@ def main(args: argparse.Namespace):
     reference_atom_arrays: dict[tuple[str, tuple], dict[str, AtomArrayStack]] = {}
     for protein_key, protein_config in protein_configs.items():
         for occ, sel in itertools.product(args.occupancies, protein_config.selection):
+            # FIXME(bad-test-fixer): occ_key uses the raw float 1.0 - occ (0.30000000000000004 for
+            # occ=0.7) but is compared exactly with Trial.occ_key, parsed from a directory name
+            # rounded to 2 decimals, so such trials never find their reference and get NaN rows —
+            # canonicalize the reference occupancies the same way, e.g. round(1.0 - occ, 2).
+            # Surfaced by
+            # tests/eval/test_rmsd_evaluation_script.py::test_main_end_to_end_produces_csv,
+            # which now asserts the correct behavior and fails against this implementation.
+            # The test is correct; this code is not.
             altloc_occ = {"A": occ, "B": 1.0 - occ}
             occ_key = tuple(sorted((k, v) for k, v in altloc_occ.items() if abs(v) > 1e-6))
             ref_path, reference_proteins = get_reference_atomarraystack(protein_config, altloc_occ)

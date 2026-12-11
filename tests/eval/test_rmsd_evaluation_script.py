@@ -41,19 +41,41 @@ def _read_results(fx) -> pd.DataFrame:
     return pd.read_csv(fx.grid_search_results_path / "min_altloc_rmsd_results.csv")
 
 
-def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script):
+@pytest.mark.parametrize(
+    "occupancy_a",
+    [
+        0.5,
+        pytest.param(
+            0.7,
+            marks=pytest.mark.xfail(
+                reason="bad-test-fixer: production code is incorrect, see FIXME in "
+                "scripts/eval/rmsd_evaluation_script.py",
+                strict=True,
+            ),
+        ),
+        1.0,
+    ],
+)
+def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script, occupancy_a):
     """1 group x 1 trial x 1 selection produces one row with the expected columns.
 
     The fixture is the same CIF as both the reference and
     the trial's ``refined.cif``. ``load_any`` defaults pick a single altloc, so the trial is
     effectively the altloc-A reference. That is, ``min_rmsd_to_A`` must be ~0 while
     ``min_rmsd_to_B`` must be strictly positive.
+
+    The trial's occupancies come from its directory name (``0.7occA_0.3occB``) and the
+    reference's from ``--occupancies``; the two must find each other whether or not
+    ``1 - occupancy_a`` is exact in floating point (0.7 is not), and when altloc B has
+    zero occupancy and is absent from the directory name (1.0).
     """
     fx = rscc_fixture_factory(
-        n_groups=1, trials_per_group=1, selections=("chain A and resi 326-339",)
+        group_occupancies=[(occupancy_a, 1.0 - occupancy_a)],
+        trials_per_group=1,
+        selections=("chain A and resi 326-339",),
     )
 
-    rmsd_script.main(_make_args(fx))
+    rmsd_script.main(_make_args(fx, occupancies=[occupancy_a]))
 
     df = _read_results(fx)
     expected_cols = {

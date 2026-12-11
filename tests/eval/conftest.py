@@ -40,17 +40,17 @@ def _link(src: Path, dst: Path) -> None:
 
 def _populate(
     root: Path,
-    n_groups: int,
+    group_occupancies: Sequence[tuple[float, float]],
     trials_per_group: int,
     selections: Sequence[str],
     base_map: Path,
 ) -> argparse.Namespace:
     assert _REAL_CIF.exists(), _REAL_CIF
-    assert 1 <= n_groups <= len(_GROUP_OCCUPANCIES)
+    assert len(group_occupancies) >= 1
     assert trials_per_group >= 1
     assert len(selections) >= 1
 
-    group_strs = [occupancy_to_str(A=a, B=b) for a, b in _GROUP_OCCUPANCIES[:n_groups]]
+    group_strs = [occupancy_to_str(A=a, B=b) for a, b in group_occupancies]
 
     inputs = root / "inputs"
     base_map_dir_rel = Path("1vme_fixture_dir")
@@ -158,7 +158,10 @@ def rscc_fixture_factory(
 
     Parameters:
 
-    - ``n_groups`` (default 2): number of occupancy groups to create.
+    - ``n_groups`` (default 2): number of occupancy groups to create, taken from
+      :data:`_GROUP_OCCUPANCIES`.
+    - ``group_occupancies`` (default ``None``): explicit ``(occ_A, occ_B)`` pairs, one
+      group each; overrides ``n_groups``.
     - ``trials_per_group`` (default 2): trial subdirectories per group.
     - ``selections`` (default :data:`DEFAULT_SELECTIONS`): selection strings.
 
@@ -169,9 +172,15 @@ def rscc_fixture_factory(
     def _factory(
         *,
         n_groups: int = 2,
+        group_occupancies: Sequence[tuple[float, float]] | None = None,
         trials_per_group: int = 2,
         selections: Sequence[str] = DEFAULT_SELECTIONS,
     ) -> argparse.Namespace:
-        return _populate(tmp_path, n_groups, trials_per_group, selections, synthetic_base_map)
+        if group_occupancies is None:
+            assert 1 <= n_groups <= len(_GROUP_OCCUPANCIES)
+            group_occupancies = _GROUP_OCCUPANCIES[:n_groups]
+        return _populate(
+            tmp_path, group_occupancies, trials_per_group, selections, synthetic_base_map
+        )
 
     return _factory
