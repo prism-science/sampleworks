@@ -17,8 +17,10 @@ from functools import cached_property
 from typing import Any, Self, TypeVar
 
 import numpy as np
+from atomworks.constants import STANDARD_AA
 from atomworks.io.transforms.categories import category_to_dict
 from atomworks.io.utils.chain import create_chain_id_generator
+from biotite.sequence import ProteinSequence
 from biotite.structure import (
     AtomArray,
     AtomArrayStack,
@@ -225,6 +227,156 @@ def _scheme_positions(block: CIFBlock) -> tuple[_PolySeqSchemePosition, ...]:
     return tuple(positions.values())
 
 
+def _fit_chain_to_sequence(
+    positions: tuple[_PolySeqSchemePosition, ...], names: list[str]
+) -> np.ndarray:
+    """Find where each deposited position of one chain lies in a longer sequence.
+
+    The deposited author numbers place the gaps (``align_to_sequence``).
+
+    Parameters
+    ----------
+    positions : tuple[_PolySeqSchemePosition, ...]
+        Deposited positions of the chain, in scheme order.
+    names : list[str]
+        Full sequence as residue names.
+
+    Returns
+    -------
+    np.ndarray
+        0-based index in ``names`` of each position, increasing, shape ``(len(positions),)``.
+
+    Raises
+    ------
+    DepositMismatchError
+        If a position matches no residue of the sequence, or the chain fits in several
+        equally good ways.
+    """
+    indices, ambiguous_at = align_to_sequence(
+        [position.monomers for position in positions],
+        names,
+        np.array([int(position.pdb_seq_num) for position in positions]),
+        np.array([position.pdb_ins_code for position in positions]),
+    )
+    asym_id = positions[0].asym_id
+    if np.any(indices < 0):
+        raise DepositMismatchError(f"Deposited chain {asym_id} does not fit the full sequence")
+    if ambiguous_at is not None:
+        raise DepositMismatchError(
+            f"Deposited chain {asym_id} fits the full sequence in several ways around "
+            f"position {ambiguous_at + 1}"
+        )
+    return indices
+
+
+def _added_scheme_rows(
+    positions: tuple[_PolySeqSchemePosition, ...], indices: np.ndarray, names: list[str]
+) -> list[dict[str, str]]:
+    """Build ``pdbx_poly_seq_scheme`` rows for the residues a deposited chain does not list.
+
+    An added residue takes the author number counted from the deposited residue before it,
+    or from the first deposited residue when none precedes it. So residues inside a loop that
+    the author numbering skips take the skipped numbers.
+
+    Parameters
+    ----------
+    positions : tuple[_PolySeqSchemePosition, ...]
+        Deposited positions of the chain, in scheme order.
+    indices : np.ndarray
+        0-based index of each position in the full sequence (``_fit_chain_to_sequence``).
+    names : list[str]
+        Full sequence as residue names.
+
+    Returns
+    -------
+    list[dict[str, str]]
+        One row per sequence index that no position has, as column -> value.
+
+    Raises
+    ------
+    DepositMismatchError
+        If an added residue would take the author number of another residue of the chain.
+    """
+    first = positions[0]
+    taken = {position.author_key for position in positions}
+    rows = []
+    for index in sorted(set(range(len(names))) - set(indices.tolist())):
+        neighbor = max(int(np.searchsorted(indices, index)) - 1, 0)
+        number = str(int(positions[neighbor].pdb_seq_num) + index - int(indices[neighbor]))
+        author_key = (first.pdb_strand_id, number, "")
+        if author_key in taken:
+            raise DepositMismatchError(
+                f"Deposited chain {first.asym_id} has no free author number for {names[index]} "
+                f"at sequence position {index + 1}"
+            )
+        taken.add(author_key)
+        rows.append(
+            {
+                "asym_id": first.asym_id,
+                "entity_id": first.entity_id,
+                "seq_id": str(index + 1),
+                "ndb_seq_num": str(index + 1),
+                "mon_id": names[index],
+                "pdb_strand_id": first.pdb_strand_id,
+                "pdb_seq_num": number,
+                "pdb_ins_code": _INAPPLICABLE,
+                _HETERO: _HETERO_NO,
+            }
+        )
+    return rows
+
+
+def _resequenced_rows(
+    columns: dict[str, list[str]],
+    in_group: np.ndarray,
+    number_columns: tuple[str, ...],
+    new_number: dict[str, str],
+    added_rows: list[dict[str, str]],
+) -> dict[str, list[str]]:
+    """Renumber the rows of one chain or entity and add rows to it, in sequence order.
+
+    Parameters
+    ----------
+    columns : dict[str, list[str]]
+        Columns of an mmCIF category.
+    in_group : np.ndarray
+        Rows of the chain or entity, shape ``(n_rows,)``. Other rows are returned unchanged.
+    number_columns : tuple[str, ...]
+        Columns holding the sequence number; the first is read, and all present are written.
+    new_number : dict[str, str]
+        Old sequence number -> new sequence number.
+    added_rows : list[dict[str, str]]
+        Rows to add, as column -> value. Columns the category lacks are dropped, and columns a
+        row lacks are ``?``.
+
+    Returns
+    -------
+    dict[str, list[str]]
+        The columns, with the group's rows where its first row was.
+    """
+    rows = [dict(zip(columns, values, strict=True)) for values in zip(*columns.values())]
+    group = []
+    for row, is_member in zip(rows, in_group, strict=True):
+        if is_member:
+            number = new_number[row[number_columns[0]]]
+            group.append({**row, **{name: number for name in number_columns if name in columns}})
+    group += [
+        {**dict.fromkeys(columns, "?"), **{k: v for k, v in row.items() if k in columns}}
+        for row in added_rows
+    ]
+    group.sort(
+        key=lambda row: int(row[number_columns[0]])
+    )  # rows sharing a number keep their order
+    first = int(np.argmax(in_group))
+    others = [None if is_member else row for row, is_member in zip(rows, in_group, strict=True)]
+    resequenced = [
+        *(row for row in others[:first] if row is not None),
+        *group,
+        *(row for row in others[first:] if row is not None),
+    ]
+    return {name: [row[name] for row in resequenced] for name in columns}
+
+
 @dataclass(frozen=True)
 class Deposit:
     """A deposited mmCIF, read once and reused to label many output structures.
@@ -296,6 +448,119 @@ class Deposit:
         return cls(
             block, monomers, _scheme_positions(block), category_to_dict(block, _PDBX_NONPOLY_SCHEME)
         )
+
+    def with_sequences(self, sequences: dict[str, str]) -> Self:
+        """Return the deposit with its protein sequences extended to the given full sequences.
+
+        A refinement output (phenix.refine, PDB-REDO) lists only the modelled residues in
+        ``entity_poly_seq`` and ``pdbx_poly_seq_scheme``, so it has no position for a residue
+        that a model builds from the full sequence. For each chain given a sequence longer
+        than its deposited one, the deposited residues are placed in that sequence by their
+        author numbers (``_fit_chain_to_sequence``), rows are added for the rest
+        (``_added_scheme_rows``), and the label sequence numbers are renumbered. Deposited
+        residues keep their author ids. Every chain of the entity is extended.
+
+        Parameters
+        ----------
+        sequences : dict[str, str]
+            Label chain (``asym_id``) -> full one-letter sequence. Chains the deposit lacks,
+            and sequences no longer than the deposited one, are ignored.
+
+        Returns
+        -------
+        Self
+            The extended deposit, or this deposit when no chain needs extending.
+
+        Raises
+        ------
+        DepositMismatchError
+            If chains of one entity are given different sequences, a deposited chain does not
+            fit its sequence in exactly one way, chains of one entity fit it differently, or
+            an added residue has no free author number.
+        """
+        chains = self.chain_positions
+        entity_of = {asym_id: positions[0].entity_id for asym_id, positions in chains.items()}
+        full_sequences: dict[str, str] = {}  # entity_id -> one-letter sequence
+        for asym_id, sequence in sequences.items():
+            if asym_id in chains and len(sequence) > len(chains[asym_id]):
+                if full_sequences.setdefault(entity_of[asym_id], sequence) != sequence:
+                    raise DepositMismatchError(
+                        f"Chains of deposited entity {entity_of[asym_id]} are given different "
+                        "sequences"
+                    )
+        if not full_sequences:
+            return self
+
+        block = CIFBlock({name: self.block[name] for name in self.block})
+        scheme, poly_seq, entity_poly = (
+            {column: list(values) for column, values in category_to_dict(block, name).items()}
+            for name in (_PDBX_POLY_SEQ_SCHEME, _ENTITY_POLY_SEQ, _ENTITY_POLY)
+        )
+        for entity_id, sequence in full_sequences.items():
+            names = [ProteinSequence.convert_letter_1to3(letter) for letter in sequence]
+            new_number: dict[str, str] = {}  # deposited seq_id -> seq_id in the full sequence
+            for asym_id in (asym_id for asym_id in chains if entity_of[asym_id] == entity_id):
+                indices = _fit_chain_to_sequence(chains[asym_id], names)
+                chain_number = {
+                    position.seq_id: str(index + 1)
+                    for position, index in zip(chains[asym_id], indices, strict=True)
+                }
+                if new_number and chain_number != new_number:
+                    raise DepositMismatchError(
+                        f"Chains of deposited entity {entity_id} fit the full sequence differently"
+                    )
+                new_number = chain_number
+                scheme = _resequenced_rows(
+                    scheme,
+                    np.array(scheme["asym_id"]) == asym_id,
+                    ("seq_id", "ndb_seq_num"),
+                    new_number,
+                    _added_scheme_rows(chains[asym_id], indices, names),
+                )
+            in_entity = np.array(poly_seq["entity_id"]) == entity_id
+            # new seq_id -> deposited monomer (the first listed, where a position has several)
+            deposited_name = {
+                new_number[number]: name
+                for number, name in zip(
+                    np.array(poly_seq["num"])[in_entity][::-1],
+                    np.array(poly_seq["mon_id"])[in_entity][::-1],
+                    strict=True,
+                )
+            }
+            numbers = [str(index + 1) for index in range(len(names))]
+            poly_seq = _resequenced_rows(
+                poly_seq,
+                in_entity,
+                ("num",),
+                new_number,
+                [
+                    {"entity_id": entity_id, "num": number, "mon_id": name, _HETERO: _HETERO_NO}
+                    for number, name in zip(numbers, names, strict=True)
+                    if number not in deposited_name
+                ],
+            )
+            # Non-standard monomers are spelled out in the one-letter code, e.g. "(MSE)".
+            spelled = "".join(
+                f"({deposited_name[number]})"
+                if deposited_name.get(number, name) not in STANDARD_AA
+                else letter
+                for number, name, letter in zip(numbers, names, sequence, strict=True)
+            )
+            row = entity_poly["entity_id"].index(entity_id)
+            for column, value in (
+                ("pdbx_seq_one_letter_code", spelled),
+                ("pdbx_seq_one_letter_code_can", sequence),
+            ):
+                if column in entity_poly:
+                    entity_poly[column][row] = value
+        for name, columns in (
+            (_PDBX_POLY_SEQ_SCHEME, scheme),
+            (_ENTITY_POLY_SEQ, poly_seq),
+            (_ENTITY_POLY, entity_poly),
+        ):
+            block[name] = CIFCategory(columns)
+        monomers = frozenset(_canonical_monomer(name) for name in poly_seq["mon_id"])
+        return replace(self, block=block, monomers=monomers, scheme=_scheme_positions(block))
 
 
 def _residue_atoms(atom_array: AtomArray | AtomArrayStack) -> AtomArray | AtomArrayStack:
