@@ -2,26 +2,37 @@ import os
 from collections.abc import Mapping
 from hashlib import sha3_256
 from pathlib import Path
+from typing import NamedTuple
 
 from loguru import logger
 
 from sampleworks.utils.guidance_constants import StructurePredictor
-from sampleworks.utils.imports import PROTENIX_AVAILABLE
 from sampleworks.utils.mmseqs2 import run_mmseqs2
-
-
-if PROTENIX_AVAILABLE:
-    from runner.msa_search import msa_search as protenix_msa_search
-
-    logger.debug("Protenix MSA tools are available at top of msa.py")
-else:
-    logger.error("Protenix is not installed, cannot use Protenix MSA tools.")
 
 
 MAX_PAIRED_SEQS = 8192
 MAX_MSA_SEQS = 16384
 MSA_CACHE_DIR_ENV_VAR = "MSA_CACHE_DIR"
 MSAData = Mapping[str, str] | Mapping[int, str] | Mapping[str | int, str]
+# Files Protenix reads from each chain's ``precomputed_msa_dir``.
+PROTENIX_MSA_FILES = ("non_pairing.a3m", "pairing.a3m")
+
+
+class ServerMSAs(NamedTuple):
+    """A3M text returned by the MSA server, one string per query sequence.
+
+    Attributes
+    ----------
+    paired : list[str]
+        MSAs whose rows are aligned across chains (row ``i`` of every chain comes from
+        the same organism); empty strings for a single chain, which has nothing to pair.
+    unpaired : list[str]
+        Per-chain MSAs from every searched database, each database block opening with
+        the query.
+    """
+
+    paired: list[str]
+    unpaired: list[str]
 
 
 def _resolve_msa_cache_dir(msa_cache_dir: Path | str | None) -> Path:
@@ -43,13 +54,6 @@ def _resolve_msa_cache_dir(msa_cache_dir: Path | str | None) -> Path:
     if msa_cache_dir is None:
         return Path.home() / ".sampleworks" / "msa"
     return Path(msa_cache_dir).expanduser()
-
-
-def _msa_data_key_sort_key(key: str | int) -> tuple[int, int | str]:
-    """Return a deterministic sort key for supported MSA sequence keys."""
-    if isinstance(key, int):
-        return (0, key)
-    return (1, key)
 
 
 def _validate_msa_cache_contents(msa_hash: str, msa_dir: Path) -> None:
@@ -131,11 +135,7 @@ def _validate_msa_cache_contents(msa_hash: str, msa_dir: Path) -> None:
         logger.debug(f"Validated {len(csv_sequences)} sequences for hash {msa_hash}, index {idx}")
 
 
-# From https://github.com/jwohlwend/boltz/blob/main/src/boltz/main.py#L415
-# FIXME: this function is a big, long mess. We should clean it up.
-#   For the love of decent code, don't copy this and use it somewhere else and respect the
-#   leading underscore!
-def _compute_msa(
+def _search_msa_server(
     data: MSAData,
     target_id: str,
     msa_dir: Path,
@@ -145,21 +145,21 @@ def _compute_msa(
     msa_server_password: str | None = None,
     api_key_header: str | None = None,
     api_key_value: str | None = None,
-) -> dict[str | int, Path]:
-    """Compute the MSA for the input data.
+) -> ServerMSAs:
+    """Search a ColabFold-compatible MMseqs2 server for paired and unpaired MSAs.
 
     Parameters
     ----------
     data : MSAData
-        The input protein sequences.
+        The input protein sequences, one per chain.
     target_id : str
-        The target id.
+        Name used for the server's download directories under ``msa_dir``.
     msa_dir : Path
-        The msa directory.
+        Directory the server's result archives are downloaded to.
     msa_server_url : str
         The MSA server URL.
     msa_pairing_strategy : str
-        The MSA pairing strategy.
+        The MSA pairing strategy (``"greedy"`` or ``"complete"``).
     msa_server_username : str, optional
         Username for basic authentication with MSA server.
     msa_server_password : str, optional
@@ -171,9 +171,8 @@ def _compute_msa(
 
     Returns
     -------
-    dict[str | int, Path]
-        A dictionary mapping target names (keys of input data dict) to MSA file paths.
-
+    ServerMSAs
+        Paired and unpaired A3M text, each in the order of ``data``.
     """
     logger.info(f"Calling MSA server for target {target_id} with {len(data)} sequences")
     logger.info(f"MSA server URL: {msa_server_url}")
@@ -219,6 +218,64 @@ def _compute_msa(
         msa_server_password=msa_server_password,
         auth_headers=auth_headers,
     )
+    return ServerMSAs(paired=paired_msas, unpaired=unpaired_msa)
+
+
+# From https://github.com/jwohlwend/boltz/blob/main/src/boltz/main.py#L415
+# FIXME: this function is a big, long mess. We should clean it up.
+#   For the love of decent code, don't copy this and use it somewhere else and respect the
+#   leading underscore!
+def _compute_msa(
+    data: MSAData,
+    target_id: str,
+    msa_dir: Path,
+    msa_server_url: str,
+    msa_pairing_strategy: str,
+    msa_server_username: str | None = None,
+    msa_server_password: str | None = None,
+    api_key_header: str | None = None,
+    api_key_value: str | None = None,
+) -> dict[str | int, Path]:
+    """Compute the MSA for the input data.
+
+    Parameters
+    ----------
+    data : MSAData
+        The input protein sequences.
+    target_id : str
+        The target id.
+    msa_dir : Path
+        The msa directory.
+    msa_server_url : str
+        The MSA server URL.
+    msa_pairing_strategy : str
+        The MSA pairing strategy.
+    msa_server_username : str, optional
+        Username for basic authentication with MSA server.
+    msa_server_password : str, optional
+        Password for basic authentication with MSA server.
+    api_key_header : str, optional
+        Custom header key for API key authentication (default: X-API-Key).
+    api_key_value : str, optional
+        Custom header value for API key authentication (overrides --api_key if set).
+
+    Returns
+    -------
+    dict[str | int, Path]
+        A dictionary mapping target names (keys of input data dict) to MSA file paths.
+
+    """
+    paired_msas, unpaired_msa = _search_msa_server(
+        data,
+        target_id,
+        msa_dir,
+        msa_server_url,
+        msa_pairing_strategy,
+        msa_server_username=msa_server_username,
+        msa_server_password=msa_server_password,
+        api_key_header=api_key_header,
+        api_key_value=api_key_value,
+    )
 
     # FIXME: this code relies on the fact that run_mmseqs2 returns sequence alignments in the same
     #  order as they are in `data`, and furthermore just returns a list of strings, the content
@@ -262,6 +319,65 @@ def _compute_msa(
         outputs[name] = msa_path
 
     return outputs
+
+
+def _read_a3m_records(a3m: str) -> list[tuple[str, str]]:
+    """Split A3M text with one line per sequence into ``(header, aligned sequence)`` records.
+
+    Parameters
+    ----------
+    a3m : str
+        A3M text with alternating ``>header`` and sequence lines; may be empty.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Records in file order, headers without the leading ``>``.
+    """
+    lines = a3m.strip().splitlines()
+    return list(zip((line[1:] for line in lines[0::2]), lines[1::2], strict=True))
+
+
+def _write_a3m(path: Path, records: list[tuple[str, str]]) -> None:
+    """Write ``(header, sequence)`` records to ``path`` as A3M."""
+    path.write_text("".join(f">{header}\n{sequence}\n" for header, sequence in records))
+
+
+def _write_protenix_msa(query: str, paired_a3m: str, unpaired_a3m: str, chain_dir: Path) -> None:
+    """Write one protein chain's MSAs where Protenix's ``precomputed_msa_dir`` expects them.
+
+    Protenix pairs chains by the species it parses from ``UniRef100_<id>_<species>/``
+    headers in ``pairing.a3m``. ColabFold has already paired the chains row by row, so each
+    paired hit is labelled with its row number as the species, which makes Protenix pair
+    exactly the rows ColabFold paired (as Protenix's own ColabFold mode does).
+
+    Parameters
+    ----------
+    query : str
+        The chain's protein sequence.
+    paired_a3m : str
+        The chain's MSA from a paired search, row-aligned with the other chains' paired
+        MSAs and opening with the query; empty for a single chain.
+    unpaired_a3m : str
+        The chain's MSA from an unpaired search, each database block opening with the query.
+    chain_dir : Path
+        Directory to write ``non_pairing.a3m`` and ``pairing.a3m`` to; created if missing.
+    """
+    chain_dir.mkdir(parents=True, exist_ok=True)
+    query_record = [("query", query)]
+    unpaired_hits = [
+        (header, sequence)
+        for header, sequence in _read_a3m_records(unpaired_a3m)
+        if sequence != query
+    ]
+    # Row 0 is the query; rows that are all gaps found no partner for this chain.
+    paired_hits = [
+        (f"UniRef100_paired_{row}/ {header}", sequence)
+        for row, (header, sequence) in enumerate(_read_a3m_records(paired_a3m))
+        if row > 0 and set(sequence) != {"-"}
+    ]
+    _write_a3m(chain_dir / "non_pairing.a3m", query_record + unpaired_hits)
+    _write_a3m(chain_dir / "pairing.a3m", query_record + paired_hits)
 
 
 class MSAManager:
@@ -374,38 +490,32 @@ class MSAManager:
 
             _validate_msa_cache_contents(hash_key, self.msa_dir)
 
-        # Protenix needs special MSAs
-        # This is a kind of hacky way to handle Protenix; I'm not sure what to do easily but
-        # use their pipeline and just have it put everything in our cache directory.
         elif structure_predictor == StructurePredictor.PROTENIX:
-            if not PROTENIX_AVAILABLE:
-                raise RuntimeError("Protenix is not installed, cannot use Protenix MSA tools.")
-
-            logger.info("Running Protenix MSA tools.")
-            # Make sure we have a protenix subdirectory
             protenix_dir = self.msa_dir / "protenix"
-            protenix_dir.mkdir(parents=True, exist_ok=True)
-            # Protenix adds extra information, easiest just to use their pipeline.
-            # make sure sort order stays the same:
-            data_items = sorted(data.items(), key=lambda item: _msa_data_key_sort_key(item[0]))
-            data_keys = [key for key, _ in data_items]
-            sequences = [sequence for _, sequence in data_items]
-            out_dir = self.msa_dir / "protenix" / hash_key
-
-            msa_directories = [out_dir / str(idx) for idx in data_keys]
-            reqd_files = ["non_pairing.a3m", "pairing.a3m"]
-            need_msas = not all(
-                (out_dir / str(idx) / fn).exists() for idx in data_keys for fn in reqd_files
-            )
-            if need_msas:
-                msa_directories = protenix_msa_search(sequences, str(out_dir), mode="protenix")
+            msa_path_dict = {key: protenix_dir / hash_key / str(key) for key in data}
+            if not all(
+                (chain_dir / name).exists()
+                for chain_dir in msa_path_dict.values()
+                for name in PROTENIX_MSA_FILES
+            ):
+                server_msas = _search_msa_server(
+                    data,
+                    hash_key,
+                    protenix_dir,
+                    self.msa_server_url,
+                    msa_pairing_strategy,
+                    msa_server_username=self.msa_server_username,
+                    msa_server_password=self.msa_server_password,
+                    api_key_header=self.api_key_header,
+                    api_key_value=self.api_key_value,
+                )
+                for (key, query), paired_a3m, unpaired_a3m in zip(
+                    data.items(), server_msas.paired, server_msas.unpaired, strict=True
+                ):
+                    _write_protenix_msa(query, paired_a3m, unpaired_a3m, msa_path_dict[key])
                 self._api_calls += 1
             else:
                 self._cache_hits += 1
-
-            # protenix_msa_search returns string-style paths; normalize to Path so the
-            # return type matches the declared dict[str | int, Path] (idempotent on Paths).
-            msa_path_dict = {key: Path(path) for key, path in zip(data_keys, msa_directories)}
 
         else:
             raise ValueError(f"Unknown structure predictor: {structure_predictor}")
