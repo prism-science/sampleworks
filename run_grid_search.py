@@ -248,6 +248,7 @@ def build_args_for_process_pool(
         sequence=job.sequence,
         deposit_cif=job.deposit_cif,
         altloc_occupancies=job.altloc_occupancies,
+        seed=args.seed,
     )
     # given model_type and guidance_type, the GuidanceConfig class will set itself up
     # with defaults for remaining required args, but we want to set them further here.
@@ -852,6 +853,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="X-RAY DIFFRACTION",
         choices=["X-RAY DIFFRACTION", "MD"],
         help="Method for Boltz2 ('X-RAY DIFFRACTION', 'MD')",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed. Without it, each trial picks a random seed and records it in "
+        "job_metadata.json. Pass a recorded seed to repeat a trial.",
     )
     parser.add_argument(
         "--recycling-steps",

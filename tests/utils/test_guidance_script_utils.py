@@ -1,5 +1,6 @@
 """Tests for guidance_script_utils saving helpers."""
 
+import dataclasses
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.io_utils import load_any
 from biotite.database import RequestError
 from biotite.structure import AtomArrayStack
+from biotite.structure.io.pdbx import set_structure
 from biotite.structure.io.pdbx.cif import CIFFile
 from sampleworks.core.scalers.step_scalers import (
     DataSpaceDPSScaler,
@@ -23,13 +25,13 @@ from sampleworks.utils.guidance_script_arguments import GuidanceConfig, JobResul
 from sampleworks.utils.guidance_script_utils import (
     _build_step_scaler,
     _three_state_resolver,
-    _write_job_metadata,
     get_job_result,
     get_model_and_device,
     load_guidance_structure,
     save_everything,
     saving_template,
 )
+from sampleworks.utils.tracking import file_md5, source_md5, write_job_metadata
 
 from tests.utils.atom_array_builders import build_test_atom_array
 
@@ -462,7 +464,7 @@ def test_write_job_metadata_with_job_result_appends_timing_and_status(
         output_dir=str(tmp_path),
     )
 
-    _write_job_metadata(tmp_path, args, guidance_job_result)
+    write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     # GuidanceConfig keys are preserved
@@ -493,7 +495,7 @@ def test_write_job_metadata_creates_missing_output_dir(
         output_dir=str(nested),
     )
 
-    _write_job_metadata(nested, args, guidance_job_result)
+    write_job_metadata(nested, args, guidance_job_result)
 
     assert (nested / "job_metadata.json").exists()
 
@@ -514,7 +516,7 @@ def test_write_job_metadata_records_altloc_occupancies_from_the_input(
         altloc_occupancies={"A": 0.25, "B": 0.75},
     )
 
-    _write_job_metadata(tmp_path, args, guidance_job_result)
+    write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     assert metadata["altloc_occupancies"] == {"A": 0.25, "B": 0.75}
@@ -534,7 +536,7 @@ def test_write_job_metadata_does_not_read_occupancies_from_the_protein_name(
         output_dir=str(tmp_path),
     )
 
-    _write_job_metadata(tmp_path, args, guidance_job_result)
+    write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     assert metadata["altloc_occupancies"] is None
@@ -567,7 +569,7 @@ def test_write_job_metadata_records_rcsb_id_as_protein(
     # get_job_result copies the full name into JobResult, whose fields are merged last.
     guidance_job_result.protein = protein_name
 
-    _write_job_metadata(tmp_path, args, guidance_job_result)
+    write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     assert metadata["protein"] == expected_protein
@@ -616,7 +618,7 @@ def test_write_job_metadata_remaps_job_result_paths_to_host(
         output_dir=container_output,
     )
 
-    _write_job_metadata(tmp_path, args, job_result)
+    write_job_metadata(tmp_path, args, job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     assert metadata["output_dir"] == expected_output
@@ -794,3 +796,157 @@ def test_build_step_scaler_raises_for_a_missing_argument(
 
     with pytest.raises(AttributeError, match=attribute):
         _build_step_scaler(args)
+
+
+def _trial_config(folder: Path, resources_dir: Path, **settings) -> GuidanceConfig:
+    """Build a pure-guidance trial whose structure and map are files in ``folder``."""
+    folder.mkdir(parents=True, exist_ok=True)
+    structure = folder / "input.cif"
+    structure.write_bytes(
+        (resources_dir / "1vme" / "1VME_single_001_density_input.cif").read_bytes()
+    )
+    density = folder / "map.ccp4"
+    density.write_bytes(b"a density map")
+    return GuidanceConfig(
+        **{
+            "protein": "1vme",
+            "structure": structure,
+            "density": density,
+            "model_name": "boltz2",
+            "guidance_type": "pure_guidance",
+            "log_path": str(folder / "run.log"),
+            "output_dir": str(folder / "trial"),
+            "resolution": 1.8,
+            "seed": 17,
+            **settings,
+        }
+    )
+
+
+def _written_metadata(args: GuidanceConfig, job_result: JobResult, **kwargs) -> dict:
+    """Write ``job_metadata.json`` for a trial and read it back."""
+    write_job_metadata(args.output_dir, args, job_result, **kwargs)
+    return json.loads((Path(args.output_dir) / "job_metadata.json").read_text())
+
+
+def test_write_job_metadata_records_seed_code_and_input_files_by_md5(
+    tmp_path: Path, resources_dir: Path, guidance_job_result: JobResult
+):
+    """A trial records its seed, the code that ran it and each input file with its MD5."""
+    args = _trial_config(tmp_path, resources_dir)
+
+    metadata = _written_metadata(args, guidance_job_result)
+
+    assert metadata["seed"] == 17
+    assert metadata["source_md5"] == source_md5()
+    assert {"sampleworks_version", "sampleworks_commit", "pixi_lock_md5"} <= set(metadata)
+    assert metadata["inputs"] == [
+        {
+            "role": "structure",
+            "path": str(args.structure),
+            "md5": file_md5(args.structure),
+        },
+        {"role": "density", "path": str(args.density), "md5": file_md5(Path(str(args.density)))},
+    ]
+    assert len(metadata["trial_id"]) == 32
+
+
+def test_trial_id_follows_what_the_trial_is_and_not_where_it_ran(
+    tmp_path: Path, resources_dir: Path, guidance_job_result: JobResult
+):
+    """A copied trial keeps its ID; another seed or another input file gives a new one."""
+    trial_id = _written_metadata(_trial_config(tmp_path / "a", resources_dir), guidance_job_result)[
+        "trial_id"
+    ]
+
+    moved = _trial_config(tmp_path / "b", resources_dir, device="cuda:1")
+    assert _written_metadata(moved, guidance_job_result)["trial_id"] == trial_id
+
+    reseeded = _trial_config(tmp_path / "c", resources_dir, seed=18)
+    assert _written_metadata(reseeded, guidance_job_result)["trial_id"] != trial_id
+
+    other_map = _trial_config(tmp_path / "d", resources_dir)
+    Path(str(other_map.density)).write_bytes(b"another density map")
+    assert _written_metadata(other_map, guidance_job_result)["trial_id"] != trial_id
+
+
+def test_write_job_metadata_records_the_msa_files_the_trial_used(
+    tmp_path: Path, resources_dir: Path, guidance_job_result: JobResult
+):
+    """A folder that the MSA manager served is recorded by its files, each with an MD5."""
+    msa_folder = tmp_path / "msa_cache" / "0"
+    msa_folder.mkdir(parents=True)
+    for name in ("pairing.a3m", "non_pairing.a3m"):
+        (msa_folder / name).write_text(f">query {name}\nMKV\n")
+    args = _trial_config(tmp_path, resources_dir)
+
+    metadata = _written_metadata(args, guidance_job_result, served_msa_paths=[msa_folder])
+
+    msa_inputs = [entry for entry in metadata["inputs"] if entry["role"] == "msa"]
+    assert [Path(entry["path"]).name for entry in msa_inputs] == ["non_pairing.a3m", "pairing.a3m"]
+    assert all(entry["md5"] == file_md5(entry["path"]) for entry in msa_inputs)
+
+
+def test_write_job_metadata_records_the_refined_cif_of_a_successful_trial_only(
+    tmp_path: Path, resources_dir: Path, guidance_job_result: JobResult
+):
+    """A successful trial lists refined.cif with its ensemble members; a failed trial lists none."""
+    args = _trial_config(tmp_path, resources_dir)
+    ensemble = AtomArrayStack(2, 3)
+    for name, values in build_test_atom_array(n_atoms=3)._annot.items():
+        ensemble.set_annotation(name, values)
+    refined_cif = Path(args.output_dir) / "refined.cif"
+    refined_cif.parent.mkdir(parents=True)
+    cif_file = CIFFile()
+    set_structure(cif_file, ensemble)
+    cif_file.write(refined_cif)
+
+    metadata = _written_metadata(args, guidance_job_result)
+    assert metadata["outputs"] == [
+        {"path": "refined.cif", "md5": file_md5(refined_cif), "ensemble_members": [1, 2]}
+    ]
+
+    failed = dataclasses.replace(guidance_job_result, status="failed", exit_code=1)
+    assert _written_metadata(args, failed)["outputs"] == []
+
+
+def test_run_guidance_picks_and_records_a_seed_when_none_is_given(
+    tmp_path: Path, resources_dir: Path
+):
+    """A trial without a seed records the one it picked, and a given seed is kept."""
+    unseeded = _trial_config(tmp_path / "a", resources_dir, seed=None)
+    unseeded.structure = tmp_path / "missing.cif"  # the trial fails before it needs a model
+    unseeded.ensemble_size = 2  # ty:ignore[unresolved-attribute]
+    guidance_script_utils.run_guidance(unseeded, model_wrapper=None, device=torch.device("cpu"))
+    metadata = json.loads((Path(unseeded.output_dir) / "job_metadata.json").read_text())
+    assert metadata["status"] == "failed"
+    assert isinstance(metadata["seed"], int)
+
+    seeded = _trial_config(tmp_path / "b", resources_dir)
+    seeded.structure = tmp_path / "missing.cif"
+    seeded.ensemble_size = 2  # ty:ignore[unresolved-attribute]
+    guidance_script_utils.run_guidance(seeded, model_wrapper=None, device=torch.device("cpu"))
+    metadata = json.loads((Path(seeded.output_dir) / "job_metadata.json").read_text())
+    assert metadata["seed"] == 17
+
+
+def test_trial_id_follows_the_config_beside_a_bioemu2_checkpoint(
+    tmp_path: Path, resources_dir: Path, guidance_job_result: JobResult
+):
+    """BioEmu2 reads config.yaml beside its checkpoint, so a changed config is another trial."""
+    checkpoint = tmp_path / "bioemu2" / "checkpoint.ckpt"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"weights")
+    config = checkpoint.with_name("config.yaml")
+    config.write_text("sigma_max: 80\n")
+    args = _trial_config(tmp_path, resources_dir, model_name="bioemu2")
+    args.model_checkpoint = str(checkpoint)  # ty:ignore[unresolved-attribute]
+
+    metadata = _written_metadata(args, guidance_job_result)
+    assert metadata["checkpoint_md5"] == file_md5(checkpoint)
+    assert {"role": "model_config", "path": str(config), "md5": file_md5(config)} in metadata[
+        "inputs"
+    ]
+
+    config.write_text("sigma_max: 160\n")
+    assert _written_metadata(args, guidance_job_result)["trial_id"] != metadata["trial_id"]

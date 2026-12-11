@@ -20,7 +20,6 @@ to by ID, and ``manifest.json``. An analysis script uses this module in three st
 """
 
 import functools
-import hashlib
 import json
 import math
 from collections.abc import Collection, Mapping, Sequence
@@ -37,6 +36,7 @@ from loguru import logger
 from sampleworks.eval.grid_search_eval_utils import translate_selection
 from sampleworks.eval.occupancy_utils import altloc_occupancies
 from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
+from sampleworks.utils.tracking import file_md5, hash_id, source_md5
 
 
 CONTRACT_VERSION = 1
@@ -159,32 +159,6 @@ def write_table(export_dir: Path, table: str, rows: Rows, columns: Sequence[str]
     return path
 
 
-@functools.cache
-def file_id(path: Path) -> str:
-    """Return the ID of a file in an export, which is the MD5 of the file's bytes.
-
-    A reference map is large and is used by many trials. The result is cached so that each
-    file is read once per process.
-
-    Parameters
-    ----------
-    path
-        File to hash.
-
-    Returns
-    -------
-    str
-        Hexadecimal MD5 digest.
-    """
-    with open(path, "rb") as handle:
-        return hashlib.file_digest(handle, "md5").hexdigest()
-
-
-def _hash_id(*described: object) -> str:
-    """Return a row ID: the MD5 of the JSON text of the things that the row describes."""
-    return hashlib.md5(json.dumps(described, sort_keys=True).encode()).hexdigest()
-
-
 @dataclass(frozen=True)
 class Selection:
     """A selection of a structure file, which is one row of the ``selections`` table.
@@ -209,14 +183,14 @@ class Selection:
     @property
     def selection_id(self) -> str:
         """ID of the selection: a hash of the structure's file ID and the selection text."""
-        return _hash_id(file_id(self.structure), self.selection_text)
+        return hash_id(file_md5(self.structure), self.selection_text)
 
     @property
     def row(self) -> dict[str, object]:
         """The selection as a row of the ``selections`` table."""
         return {
             "selection_id": self.selection_id,
-            "file_id": file_id(self.structure),
+            "file_id": file_md5(self.structure),
             "selection_text": self.selection_text,
             "numbering": self.numbering,
             "altloc_ids": list(self.altloc_ids),
@@ -256,11 +230,11 @@ class Reference:
     def row(self) -> dict[str, object]:
         """The reference as a row of the ``references`` table."""
         described = {
-            "experiment_file_ids": sorted(file_id(path) for path in self.experiment_files),
-            "structure_file_id": file_id(self.structure) if self.structure else None,
+            "experiment_file_ids": sorted(file_md5(path) for path in self.experiment_files),
+            "structure_file_id": file_md5(self.structure) if self.structure else None,
             "settings": dict(self.settings),
         }
-        return {"reference_id": _hash_id(*described.values()), **described}
+        return {"reference_id": hash_id(*described.values()), **described}
 
 
 @dataclass(frozen=True)
@@ -543,6 +517,7 @@ def _write_manifest(
             "job": job,
             "version": version,
             "sampleworks_version": package_version("sampleworks"),
+            "source_md5": source_md5(),
         },
         "tables": list(tables),
         "metrics": {
@@ -608,7 +583,7 @@ def write_export(
     ValueError
         If ``strict`` is True and the export breaks the contract.
     """
-    evaluation_id = _hash_id(job, version, settings)
+    evaluation_id = hash_id(job, version, settings)
     metrics = [
         replace(
             metric,
@@ -625,7 +600,7 @@ def write_export(
     described_paths = [selection.structure for selection in selections]
     described_paths += [path for reference in references for path in reference.paths]
     file_rows = {row["file_id"]: row for row in tables["files"]}
-    file_rows |= {file_id(p): {"file_id": file_id(p), "path": str(p)} for p in described_paths}
+    file_rows |= {file_md5(p): {"file_id": file_md5(p), "path": str(p)} for p in described_paths}
     tables |= {
         "files": list(file_rows.values()),
         "selections": [selection.row for selection in selections],
