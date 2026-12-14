@@ -227,7 +227,7 @@ def main(args: argparse.Namespace):
                     f"Skipping {trial.protein_name}: no reference structure available "
                     f"for selection '{sel}'."
                 )
-                trial_copy = trial.__dict__.copy()
+                trial_copy = trial.to_row()
                 trial_copy["selection"] = sel
                 null_results.append(trial_copy)
                 continue
@@ -278,7 +278,7 @@ def process_trial_with_selection(
             assigned reference altloc.
     """
     logger.debug(f"Evaluating selection {selection_string} for protein {protein_config}")
-    result = trial.__dict__.copy()
+    result = trial.to_row()
     result["error"] = None
     result["selection"] = selection_string
 

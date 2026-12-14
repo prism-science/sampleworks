@@ -2,6 +2,7 @@ import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 from loguru import logger
@@ -59,22 +60,15 @@ class Trial:
     """One successful trial of a grid search, and the reference data it is evaluated against.
 
     The settings of the trial (model, scaler, ensemble size, ...) are read from
-    ``results.json``. The reference data is read from the row of the trial's protein in
-    ``references.csv``:
-
-    - ``reference_structure_path``: the structure to compare the refined CIF with
-    - ``experiment_files``: the experimental data files, such as a density map or an MTZ file
-    - ``density_path``: the density map among ``experiment_files``, which RSCC is computed on
-    - ``resolution``: the resolution of the map in Å
-    - ``altloc_occupancies``: the occupancies used to generate a synthetic map
-
-    These are empty if ``references.csv`` has no row for the protein.
+    ``results.json``. ``reference`` is read from the ``protein_name`` in ``references.csv``.
+    Every analysis job uses it, so that a trial has the same ``reference_id`` in every export.
     """
 
     trial_id: str
+    # ID of the refined CIF in the ``trial_outputs`` table.
+    output_id: str
     protein: str
     protein_name: str
-    altloc_occupancies: dict[str, float]
     model: str
     method: str | None
     scaler: str
@@ -83,12 +77,46 @@ class Trial:
     gd_steps: int | None
     trial_dir: Path
     refined_cif_path: Path
-    reference_structure_path: Path | None = None
-    experiment_files: list[Path] = field(default_factory=list)
-    density_path: Path | None = None
-    resolution: float | None = None
+    reference: Reference = field(default_factory=lambda: Reference(structure=None))
     # Comma-separated loss names the trial was guided with.
     loss_type: str = Losses.REAL_SPACE_DENSITY.value
+
+    @property
+    def reference_structure_path(self) -> Path | None:
+        """The structure to compare the refined CIF with."""
+        return self.reference.structure
+
+    @property
+    def experiment_files(self) -> list[Path]:
+        """The experimental data files, such as a density map or an MTZ file."""
+        return list(self.reference.experiment_files)
+
+    @property
+    def resolution(self) -> float | None:
+        """The resolution of the map in Å."""
+        return cast("float | None", self.reference.settings.get("resolution"))
+
+    @property
+    def altloc_occupancies(self) -> dict[str, float]:
+        """The occupancies used to generate a synthetic map, by altloc label."""
+        return cast("dict[str, float]", self.reference.settings.get("occupancies", {}))
+
+    def to_row(self) -> dict[str, Any]:
+        """Return the trial as the columns of a results CSV.
+
+        Returns
+        -------
+        dict[str, Any]
+            The fields of the trial, with ``reference_structure_path``, ``experiment_files``,
+            ``resolution`` and ``altloc_occupancies`` in place of ``reference``.
+        """
+        row = {name: value for name, value in self.__dict__.items() if name != "reference"}
+        return row | {
+            "reference_structure_path": self.reference_structure_path,
+            "experiment_files": self.experiment_files,
+            "resolution": self.resolution,
+            "altloc_occupancies": self.altloc_occupancies,
+        }
 
 
 class TrialList(list[Trial]):
@@ -179,7 +207,7 @@ def load_map(
     """Load a density map, optionally cut down to the region around some coordinates.
 
     The evaluation scripts pass the map and the resolution of a trial's row in
-    ``references.csv`` (``Trial.density_path`` and ``Trial.resolution``).
+    ``references.csv`` (a density map in ``Trial.experiment_files``, and ``Trial.resolution``).
 
     Parameters
     ----------

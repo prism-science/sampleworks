@@ -25,8 +25,7 @@ def test_trials_carry_their_settings_and_the_reference_listed_for_their_protein(
     assert trial.refined_cif_path == trial.trial_dir / "refined.cif"
     assert trial.refined_cif_path.exists()
     assert trial.reference_structure_path == fx.protein_configs_csv.parent / "0.5occA_0.5occB.cif"
-    assert trial.density_path == fx.protein_configs_csv.parent / "0.5occA_0.5occB.ccp4"
-    assert trial.experiment_files == [trial.density_path]
+    assert trial.experiment_files == [fx.protein_configs_csv.parent / "0.5occA_0.5occB.ccp4"]
     assert trial.resolution == 2.0
     assert trial.altloc_occupancies == {"A": 0.5, "B": 0.5}
 
@@ -49,7 +48,6 @@ def test_trials_are_scored_against_an_edited_copy_of_the_references_file(
         "/held_out/1vme.mtz",
         "/held_out/1vme.ccp4",
     ]
-    assert str(trial.density_path) == "/held_out/1vme.ccp4"
 
 
 def test_a_failed_trial_is_not_evaluated(rscc_fixture_factory) -> None:

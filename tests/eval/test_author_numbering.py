@@ -32,6 +32,7 @@ from sampleworks.utils.cif_utils import find_altloc_selections
 from sampleworks.utils.structure_utils import get_reference_atomarraystack
 
 from tests.eval.conftest import _REAL_CIF
+from tests.eval.export_reading import read_table
 from tests.script_loader import load_script
 
 
@@ -356,7 +357,7 @@ def test_rscc_script_scores_label_moved_output(rscc_fixture_factory, rscc_script
 
     rscc_script.main(fx)
 
-    df = pd.read_csv(fx.output_dir / "rscc_results.csv")
+    df = read_table(fx.output_dir, "rscc").astype({"rscc": float})
     assert len(df) == len(fx.selections)
-    assert df["error"].isna().all(), f"unexpected errors: {df['error'].tolist()}"
+    assert (df["status"] == "success").all(), f"unexpected errors: {df['reason'].tolist()}"
     assert (df["rscc"] > 0.89).all(), f"expected strong self-correlation, got {df['rscc'].tolist()}"

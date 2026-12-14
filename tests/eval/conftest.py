@@ -101,6 +101,7 @@ def _populate(
         protein_configs_csv=configs_csv,
         n_jobs=1,  # keep joblib in-process so test monkeypatches reach the work
         selected_residues_only=False,  # matches the --selected-residues-only store_true default
+        strict=True,
         selections=tuple(selections),
         grid_search_results_path=results_root,
     )

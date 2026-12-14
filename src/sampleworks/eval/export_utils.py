@@ -36,7 +36,7 @@ from loguru import logger
 from sampleworks.eval.eval_dataclasses import Reference
 from sampleworks.eval.grid_search_eval_utils import translate_selection
 from sampleworks.eval.occupancy_utils import altloc_occupancies
-from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
+from sampleworks.utils.atom_array_utils import find_all_altloc_ids, load_structure_with_altlocs
 from sampleworks.utils.tracking import file_md5, hash_id, source_md5
 
 
@@ -180,6 +180,32 @@ class Selection:
     selection_text: str
     numbering: str
     altloc_ids: Sequence[str] = ()
+
+    @classmethod
+    def of_structure(cls, structure: Path, selection: str) -> "Selection":
+        """Describe a selection of a structure file, for the ``selections`` table.
+
+        Every analysis job builds its selections here, so that two jobs give the same
+        selection the same ``selection_id``.
+
+        Parameters
+        ----------
+        structure
+            Structure file that the selection is made on. It is read in author numbering.
+        selection
+            The selection, in the ``chain A and resi 10-20`` or the atomworks syntax.
+
+        Returns
+        -------
+        Selection
+            The selection in the atomworks syntax, with the labels of the alternate
+            conformations (altlocs) that its atoms have in ``structure``.
+        """
+        atomworks_selection = translate_selection(selection)
+        atoms = _reference_atoms(structure)
+        selected_atoms = atoms[atoms.mask(atomworks_selection)]
+        altloc_ids = sorted(find_all_altloc_ids(selected_atoms))
+        return cls(structure, atomworks_selection, "author", altloc_ids)
 
     @property
     def selection_id(self) -> str:
@@ -564,8 +590,9 @@ def write_export(
     file_rows |= {file_md5(p): {"file_id": file_md5(p), "path": str(p)} for p in described_paths}
     tables |= {
         "files": list(file_rows.values()),
-        "selections": [selection.row for selection in selections],
-        "references": [reference.row for reference in references],
+        # Two copies of a file have the same file ID, so two objects can describe one row.
+        "selections": list({s.selection_id: s.row for s in selections}.values()),
+        "references": list({r.reference_id: r.row for r in references}.values()),
         "evaluations": [
             {
                 "evaluation_id": evaluation_id,

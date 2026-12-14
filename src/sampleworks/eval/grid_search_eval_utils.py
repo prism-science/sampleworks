@@ -13,13 +13,13 @@ from collections.abc import Iterable
 from glob import glob
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from biotite.structure import AtomArray, AtomArrayStack
 from loguru import logger
 
-from sampleworks.eval.constants import DENSITY_MAP_SUFFIXES
 from sampleworks.eval.eval_dataclasses import ProteinConfig, Reference, Trial, TrialList
 from sampleworks.utils.atom_array_utils import BLANK_ALTLOC_IDS, map_altlocs_to_stack
 from sampleworks.utils.guidance_constants import Losses
@@ -232,25 +232,20 @@ def load_trials(results_paths: Iterable[Path], references_path: Path | None = No
     for results_path in results_paths:
         results = json.loads(results_path.read_text())
         file_paths = {row["file_id"]: row["path"] for row in results["files"]}
-        refined_cifs = {
-            row["trial_id"]: file_paths[row["file_id"]] for row in results["trial_outputs"]
-        }
+        refined_cifs = {row["trial_id"]: row for row in results["trial_outputs"]}
         references = load_references(references_path or results_path.with_name("references.csv"))
         for row in results["trials"]:
             if row["trial_id"] not in refined_cifs:
                 continue
             protein_name = row.get("protein_name", row["protein"])
             reference = references.get(protein_name, Reference(structure=None))
-            # TODO(#679): only the first density map is scored. Score every listed map.
-            density_maps = [
-                path for path in reference.experiment_files if path.suffix in DENSITY_MAP_SUFFIXES
-            ]
+            refined_cif = refined_cifs[row["trial_id"]]
             trials.append(
                 Trial(
                     trial_id=row["trial_id"],
+                    output_id=refined_cif["output_id"],
                     protein=row["protein"],
                     protein_name=protein_name,
-                    altloc_occupancies=reference.settings.get("occupancies", {}),
                     model=row["model_name"],
                     method=row.get("method"),
                     scaler=row["guidance_type"],
@@ -258,11 +253,8 @@ def load_trials(results_paths: Iterable[Path], references_path: Path | None = No
                     guidance_weight=row.get("guidance_weight"),
                     gd_steps=row.get("num_gd_steps"),
                     trial_dir=results_path.parent / row["output_dir"],
-                    refined_cif_path=results_path.parent / refined_cifs[row["trial_id"]],
-                    reference_structure_path=reference.structure,
-                    experiment_files=list(reference.experiment_files),
-                    density_path=density_maps[0] if density_maps else None,
-                    resolution=reference.settings.get("resolution"),
+                    refined_cif_path=results_path.parent / file_paths[refined_cif["file_id"]],
+                    reference=reference,
                     loss_type=row.get("loss_type", Losses.REAL_SPACE_DENSITY.value),
                 )
             )
@@ -329,6 +321,37 @@ def parse_eval_args(description: str | None = None):
     return parser.parse_args()
 
 
+def results_json_paths(args: argparse.Namespace) -> list[Path]:
+    """Return every ``results.json`` file that ``--results-json`` matches."""
+    return sorted({Path(path) for pattern in args.results_json for path in glob(pattern)})
+
+
+def load_trial_tables(results_paths: Iterable[Path]) -> dict[str, list[dict[str, Any]]]:
+    """Read the trial tables of ``results.json`` files, for ``write_export``.
+
+    Parameters
+    ----------
+    results_paths
+        ``results.json`` files, one per grid search.
+
+    Returns
+    -------
+    dict[str, list[dict[str, Any]]]
+        The rows of ``trials``, ``trial_inputs``, ``trial_outputs`` and ``files`` of all the
+        grid searches. A file path that is relative to its ``results.json`` is made absolute.
+    """
+    tables: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in ("trials", "trial_inputs", "trial_outputs", "files")
+    }
+    for results_path in results_paths:
+        results = json.loads(results_path.read_text())
+        for name, rows in tables.items():
+            rows += results[name]
+        for row in results["files"]:
+            row["path"] = str(results_path.parent / row["path"])
+    return tables
+
+
 def setup_evaluation_parameters(
     args: argparse.Namespace,
 ) -> tuple[TrialList, dict[str, ProteinConfig]]:
@@ -348,7 +371,7 @@ def setup_evaluation_parameters(
     protein_configs = ProteinConfig.from_csv(args.protein_configs_csv)
     logger.info(f"Proteins configured: {list(protein_configs.keys())}")
 
-    results_paths = sorted({Path(path) for pattern in args.results_json for path in glob(pattern)})
+    results_paths = results_json_paths(args)
     all_trials = load_trials(results_paths, args.references_csv)
     logger.info(f"Found {len(all_trials)} trials in {len(results_paths)} results.json files")
 
