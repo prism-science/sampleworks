@@ -1,2 +1,3 @@
-OCCUPANCY_LEVELS = [0.0, 0.25, 0.5, 0.75, 1.0]
 DEFAULT_SELECTION_PADDING = 2.0
+# File suffixes of a real-space density map.
+DENSITY_MAP_SUFFIXES = (".ccp4", ".mrc", ".map")

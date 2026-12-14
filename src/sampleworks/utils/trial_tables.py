@@ -5,8 +5,13 @@ of the grid search under ``config``, a ``summary``, and four tables that the eva
 jobs read: ``trials`` (one entry per ``job_metadata.json``), ``trial_inputs``,
 ``trial_outputs`` and ``files``. Each worker adds a trial when the trial finishes, so a
 grid search that stops partway still has a ``results.json`` for the trials that ran.
+
+``references.csv`` is another file written to the output folder. It is filled by default with
+the structures and experimental data files used to guide, which makes it easy to run evaluation
+jobs straight away. It should be inspected by hand, and a copy edited as needed.
 """
 
+import csv
 import fcntl
 import json
 import os
@@ -14,6 +19,8 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from loguru import logger
 
 from sampleworks.utils.tracking import hash_id, TRIAL_FILE_PATH_KEYS
 
@@ -118,6 +125,102 @@ def trial_rows(metadata: Mapping[str, Any], trial_folder: str) -> dict[str, list
     }
 
 
+# Columns of references.csv. ``protein_name`` is the name of the protein in the grid search,
+# and ``protein`` is the RCSB ID. ``experiment_files`` is a JSON list of paths.
+REFERENCE_COLUMNS = (
+    "protein_name",
+    "protein",
+    "structure",
+    "experiment_files",
+    "resolution",
+    "altloc_occupancies",
+)
+# Roles in the ``inputs`` of job_metadata.json that are not experimental data.
+_ROLES_WITHOUT_EXPERIMENTAL_DATA = frozenset({"structure", "msa", "model_config", "deposit"})
+
+
+def _add_reference(references_path: Path, metadata: Mapping[str, Any]) -> None:
+    """Add a row for the ``protein_name`` to ``references.csv``.
+
+    The row lists the files the trial was produced with:
+
+    - the input structure
+    - every experimental data file, such as a density map or an MTZ file
+    - the resolution of the map
+    - the occupancies used to generate a synthetic map
+
+    If the file already has a row for the protein, the row is kept. A warning is logged if
+    that row lists other files than this trial was produced with.
+
+    Parameters
+    ----------
+    references_path
+        The ``references.csv`` file. Side effect: it is created, or one row is added.
+    metadata
+        ``job_metadata.json`` contents for this trial.
+    """
+    protein_name = metadata.get("protein_name", metadata["protein"])
+    reference = {column: metadata.get(column) for column in REFERENCE_COLUMNS}
+    reference["protein_name"] = protein_name
+    reference["experiment_files"] = [
+        entry["path"]
+        for entry in metadata.get("inputs", ())
+        if entry["role"] not in _ROLES_WITHOUT_EXPERIMENTAL_DATA
+    ]
+    is_new_file = not references_path.exists()
+    listed_reference = None if is_new_file else read_references(references_path).get(protein_name)
+    if listed_reference is not None:
+        differing_columns = [
+            column
+            for column in REFERENCE_COLUMNS
+            if listed_reference.get(column) != reference[column]
+        ]
+        if differing_columns:
+            logger.warning(
+                f"Trial {metadata.get('trial_id')} was guided with a different "
+                f"{', '.join(differing_columns)} than {references_path} lists for {protein_name}. "
+                "The listed row is kept, and the evaluation scripts will use it."
+            )
+        return
+    cells = dict(reference, experiment_files=json.dumps(reference["experiment_files"]))
+    if reference["altloc_occupancies"] is not None:
+        cells["altloc_occupancies"] = json.dumps(reference["altloc_occupancies"])
+    with open(references_path, "a", newline="") as references_file:
+        writer = csv.DictWriter(references_file, REFERENCE_COLUMNS)
+        if is_new_file:
+            writer.writeheader()
+        writer.writerow(cells)
+
+
+def read_references(references_path: Path) -> dict[str, dict[str, Any]]:
+    """Read a ``references.csv`` file.
+
+    Parameters
+    ----------
+    references_path
+        The file, as written by ``add_trial`` or a copy edited by hand.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        The row of each ``protein_name``, keyed by the column names. ``experiment_files`` is
+        a list of paths, ``resolution`` is a number and ``altloc_occupancies`` is a
+        dictionary. An empty cell is ``None``, or an empty list for ``experiment_files``.
+    """
+    with open(references_path, newline="") as references_file:
+        rows = list(csv.DictReader(references_file))
+    references = {}
+    for row in rows:
+        reference: dict[str, Any] = {column: value or None for column, value in row.items()}
+        reference["experiment_files"] = json.loads(row.get("experiment_files") or "[]")
+        if reference.get("resolution"):
+            reference["resolution"] = float(reference["resolution"])
+        if reference.get("altloc_occupancies"):
+            reference["altloc_occupancies"] = json.loads(reference["altloc_occupancies"])
+        references[row["protein_name"]] = reference
+    return references
+
+
 def _summary(trials: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Count the trials of a grid search, and how many succeeded and failed."""
     statuses = [trial.get("status") for trial in trials]
@@ -187,6 +290,8 @@ def _locked_results(results_path: Path) -> Generator[dict[str, Any]]:
 def add_trial(results_path: Path, trial_dir: Path) -> None:
     """Add a finished trial to ``results.json``, in place of an earlier run of the trial.
 
+    A row for the trial's protein is added to ``references.csv`` in the same folder.
+
     Parameters
     ----------
     results_path
@@ -199,6 +304,7 @@ def add_trial(results_path: Path, trial_dir: Path) -> None:
     new_rows = trial_rows(metadata, trial_folder)
     with _locked_results(results_path) as results:
         _replace_trial(results, new_rows)
+        _add_reference(results_path.with_name("references.csv"), metadata)
 
 
 def write_config(results_path: Path, config: Mapping[str, Any]) -> None:

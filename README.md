@@ -482,9 +482,8 @@ rebuilt image instead (a new `sampleworks` pin in the actl catalog).
 
 `run_analysis` uses the same TOML runner as `run_experiments`, but loads presets
 from `analyses/*.toml` and runs the scripts under `scripts/eval/`.
-The `analyze_grid_search`, `all`, and `external_tools` presets first run a sequential
-`patch_outputs` pre-job, which creates `refined-patched.cif` files from each
-`refined.cif` before the evaluation jobs start.
+The jobs read the trials from the `results.json` of each grid search under
+`GRID_SEARCH_RESULTS_DIR`.
 
 ```bash
 export GRID_SEARCH_RESULTS_DIR=/mnt/diffuse-shared/results/sampleworks/<pod>/full_8gpu
@@ -500,12 +499,7 @@ run_analysis all  # includes tortoize and phenix.clashscore jobs
 ```
 
 Use `--set` for one-off changes, for example
-`run_analysis analyze_grid_search --jobs rscc --set jobs.rscc.gpus=0`. If your
-input layout differs from the default
-`processed/{pdb_id}/{pdb_id}_single_001_density_input.cif`, override the patch
-pre-job with `--set defaults.PATCH_INPUT_PDB_PATTERN='{pdb_id}/{pdb_id}_original.cif'`.
-When patched CIFs already exist, add `--skip-pre-jobs` to rerun analyses without
-repeating the patching step.
+`run_analysis analyze_grid_search --jobs rscc --set jobs.rscc.gpus=0`.
 The `altloc_find` and `altloc_classify` presets are independent of grid-search
 outputs; override `ALTLOC_ANALYSIS_DIR` and `ALTLOC_INPUTS_DIR` when their input
 or output roots differ from the defaults.

@@ -26,7 +26,7 @@ def rscc_script():
 
 
 def _read_results(fx) -> pd.DataFrame:
-    return pd.read_csv(fx.grid_search_results_path / "rscc_results.csv")
+    return pd.read_csv(fx.output_dir / "rscc_results.csv")
 
 
 @pytest.mark.slow
@@ -52,7 +52,7 @@ def test_main_end_to_end_produces_csv(rscc_fixture_factory, rscc_script):
         "ensemble_size",
         "trial_dir",
         "refined_cif_path",
-        "protein_dir_name",
+        "protein_name",
         "selection",
         "error",
         "rscc",

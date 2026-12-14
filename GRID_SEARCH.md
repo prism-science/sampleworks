@@ -52,10 +52,10 @@ amino-acid string or a path to a single-record FASTA file (relative paths resolv
 The optional `altloc_occupancies` column gives the occupancy of each altloc (alternate
 conformation) in that protein's experimental data, written as `0.25occA_0.75occB`; for a synthetic
 map, these are the occupancies it was made with. It is recorded as `altloc_occupancies` in each
-run's `job_metadata.json`, and evaluation uses it as the reference occupancy. The protein name is
-not parsed for occupancies, so `name` can be anything. Leave the
-cell empty, or omit the column, to record none. A single `sampleworks-guidance` run takes the same
-value as `--altloc-occupancies 0.25occA_0.75occB`.
+run's `job_metadata.json` and in the protein's row of `references.csv`, and evaluation uses it
+as the reference occupancy. The protein name is not parsed for occupancies, so `name` can be
+anything. Leave the cell empty, or omit the column, to record none. A single
+`sampleworks-guidance` run takes the same value as `--altloc-occupancies 0.25occA_0.75occB`.
 
 Every other column is named after a loss option and holds that protein's value for it. Any
 option a loss declares can be a column (`--help` with a `--loss-type` lists them); paths resolve
@@ -143,6 +143,8 @@ The top of the output directory holds `results.json`, which lists everything the
 - `summary`: the number of trials, how many succeeded and failed, and how long the latest `run_grid_search` call took.
 
 A trial that is run again in the same directory overwrites the previous one.
+
+The output directory also holds `references.csv`. It lists the structure and the experimental data files used in a given guidance run. The evaluation scripts evaluate the outputs against these files (treating them as the "ground truth") by default. See [scripts/eval/EVALUATION.md](scripts/eval/EVALUATION.md) to evaluate against other data.
 
 `job_metadata.json` also records what is needed to identify and repeat the trial:
 

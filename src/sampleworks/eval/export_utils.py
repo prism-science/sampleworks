@@ -23,7 +23,7 @@ import functools
 import json
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -33,6 +33,7 @@ import pandas as pd
 from biotite.structure import AtomArray
 from loguru import logger
 
+from sampleworks.eval.eval_dataclasses import Reference
 from sampleworks.eval.grid_search_eval_utils import translate_selection
 from sampleworks.eval.occupancy_utils import altloc_occupancies
 from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
@@ -195,46 +196,6 @@ class Selection:
             "numbering": self.numbering,
             "altloc_ids": list(self.altloc_ids),
         }
-
-
-@dataclass(frozen=True)
-class Reference:
-    """The data a metric is computed against, which is one row of the ``references`` table.
-
-    Attributes
-    ----------
-    structure
-        Reference structure, or ``None`` when the reference is experimental data alone.
-    experiment_files
-        Experimental data files, such as a map or structure factors.
-    settings
-        Options used to prepare the reference, such as a map's resolution. For a synthetic
-        map, ``settings["occupancies"]`` maps each altloc label to its generation occupancy.
-    """
-
-    structure: Path | None
-    experiment_files: Sequence[Path] = ()
-    settings: Mapping[str, object] = field(default_factory=dict)
-
-    @property
-    def paths(self) -> list[Path]:
-        """Every file of the reference."""
-        return [*self.experiment_files, *([self.structure] if self.structure else [])]
-
-    @property
-    def reference_id(self) -> str:
-        """ID of the reference: a hash of its file IDs and its settings."""
-        return str(self.row["reference_id"])
-
-    @property
-    def row(self) -> dict[str, object]:
-        """The reference as a row of the ``references`` table."""
-        described = {
-            "experiment_file_ids": sorted(file_md5(path) for path in self.experiment_files),
-            "structure_file_id": file_md5(self.structure) if self.structure else None,
-            "settings": dict(self.settings),
-        }
-        return {"reference_id": hash_id(*described.values()), **described}
 
 
 @dataclass(frozen=True)

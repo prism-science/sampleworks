@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pandas as pd
 from sampleworks.eval.export_utils import MetricTable, write_export
 from sampleworks.utils.trial_tables import add_trial, write_config, write_total_runtime
 
@@ -16,6 +17,9 @@ def write_trial(trial_dir: Path, trial_id: str, status: str = "success") -> Path
     metadata = {
         "trial_id": trial_id,
         "protein": "1VME",
+        "protein_name": "1VME_0.5occA_0.5occB",
+        "altloc_occupancies": {"A": 0.5, "B": 0.5},
+        "resolution": 1.8,
         "model_name": "boltz2",
         "guidance_weight": 0.1,
         "seed": 17,
@@ -157,3 +161,45 @@ def test_total_runtime_is_kept_when_a_later_trial_is_added(tmp_path: Path) -> No
     summary = json.loads(results_path.read_text())["summary"]
 
     assert summary == {"total": 2, "successful": 2, "failed": 0, "total_runtime_seconds": 12.35}
+
+
+def test_each_protein_gets_one_reference_and_a_hand_edit_is_kept(tmp_path: Path) -> None:
+    """A user points a protein at other data; later trials must not undo that."""
+    results_path = tmp_path / "results.json"
+    references_path = tmp_path / "references.csv"
+    add_trial(results_path, write_trial(tmp_path / "ens2_gw0.1", "t9"))
+
+    references = pd.read_csv(references_path)
+    assert references.to_dict("records") == [
+        {
+            "protein_name": "1VME_0.5occA_0.5occB",
+            "protein": "1VME",
+            "structure": "/inputs/1vme.cif",
+            "experiment_files": '["/inputs/1vme.ccp4"]',
+            "resolution": 1.8,
+            "altloc_occupancies": '{"A": 0.5, "B": 0.5}',
+        }
+    ]
+
+    references["experiment_files"] = '["/held_out/1vme.ccp4"]'
+    references.to_csv(references_path, index=False)
+    add_trial(results_path, write_trial(tmp_path / "ens2_gw0.5", "t10"))
+
+    assert pd.read_csv(references_path)["experiment_files"].tolist() == ['["/held_out/1vme.ccp4"]']
+
+
+def test_a_trial_guided_with_other_files_than_the_listed_ones_is_reported(
+    tmp_path: Path, caplog
+) -> None:
+    """A user reruns a protein with another map into the same output folder."""
+    results_path = tmp_path / "results.json"
+    add_trial(results_path, write_trial(tmp_path / "ens2_gw0.1", "t11"))
+    rerun_dir = write_trial(tmp_path / "ens2_gw0.5", "t12")
+    metadata = json.loads((rerun_dir / "job_metadata.json").read_text())
+    metadata["resolution"] = 2.5
+    (rerun_dir / "job_metadata.json").write_text(json.dumps(metadata))
+
+    add_trial(results_path, rerun_dir)
+
+    assert "different resolution" in caplog.text
+    assert pd.read_csv(tmp_path / "references.csv")["resolution"].tolist() == [1.8]

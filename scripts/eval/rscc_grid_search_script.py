@@ -35,7 +35,7 @@ from biotite.structure import AtomArray, AtomArrayStack
 from joblib import delayed, Parallel
 from loguru import logger
 from sampleworks.eval.constants import DEFAULT_SELECTION_PADDING
-from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
+from sampleworks.eval.eval_dataclasses import load_map, ProteinConfig, Trial
 from sampleworks.eval.grid_search_eval_utils import parse_eval_args, setup_evaluation_parameters
 from sampleworks.eval.metrics import rscc
 from sampleworks.utils.atom_array_utils import (
@@ -59,9 +59,6 @@ from sampleworks.utils.structure_utils import (
     get_asym_unit_from_structure,
     get_reference_structure_coords,
 )
-
-
-OccKey = tuple[tuple[str, float], ...]
 
 
 def parse_on_author_numbering(path: str | Path) -> AtomArray | AtomArrayStack:
@@ -96,7 +93,8 @@ def process_group(
     selected_residues_only: bool = False,
 ) -> list[dict]:
     """
-    Process all trials sharing one (protein, occ_key) group.
+    Process all trials of one protein that are evaluated against the same reference structure
+    and density map (one row of ``references.csv``).
 
     Loads the base map, builds the transformer, and parses the reference
     structure exactly once. Returns one row per (trial, valid selection),
@@ -145,12 +143,9 @@ def process_group(
     try:
         # Load base map for canonical unit cell,
         # don't overwrite the base map with selection map--we'll use the full map later too.
-        base_xmap = protein_config.load_map(
-            base_map_path,
-            resolution=trials[0].resolution,
-        )
-        if base_xmap is None:
-            raise ValueError(f"Failed to load base map from {base_map_path}")
+        if trials[0].resolution is None:
+            raise ValueError(f"No resolution is listed for the reference map of {protein}")
+        base_xmap = load_map(base_map_path, trials[0].resolution)
 
         # The transformer is the differentiable forward model that turns atomic coordinates
         # into an electron-density map on this base map's grid, built once per group and reused.
@@ -158,13 +153,9 @@ def process_group(
 
         # Load the reference structure (used to align refined structures so the calculated
         # maps line up with the base map, for a correct RSCC calculation).
-        ref_path = trials[0].input_structure_path or protein_config.get_reference_structure_path(
-            trials[0].altloc_occupancies
-        )
+        ref_path = trials[0].reference_structure_path
         if ref_path is None:
-            raise ValueError(
-                f"Could not find reference structure for occupancy {trials[0].altloc_occupancies}"
-            )
+            raise ValueError(f"No reference structure is listed for {trials[0].protein_name}")
         # parse_structure() returns only the first altloc. A multi-model ensemble reference
         # holds one conformer per model; keep the first, the same conformer.
         ref_atom_array = parse_on_author_numbering(ref_path)
@@ -335,8 +326,19 @@ def main(args: argparse.Namespace):
     ref_coords: dict[tuple[str, str], np.ndarray] = {}
     for protein_key, protein_config in protein_configs.items():
         # NOTE THAT THIS will be by default include all altlocs, as we use them to create a mask
-        # for where to judge the maps' correlation.
-        protein_ref_coords = get_reference_structure_coords(protein_config, protein_key)
+        # for where to judge the maps' correlation. The mask covers every reference structure
+        # listed for the protein. All occupancies of a protein share one mask.
+        reference_structure_paths = sorted(
+            {
+                trial.reference_structure_path
+                for trial in all_trials
+                if trial.reference_structure_path is not None
+                and trial.protein.upper() == protein_key.upper()
+            }
+        )
+        protein_ref_coords = get_reference_structure_coords(
+            reference_structure_paths, protein_config.selection, protein_key
+        )
         if protein_ref_coords is not None:
             for selection in protein_ref_coords.keys():
                 ref_coords[(protein_key, selection)] = protein_ref_coords[selection]
@@ -347,11 +349,11 @@ def main(args: argparse.Namespace):
         "Note: RSCC is computed on the region around altloc residues (defined by selection)"
     )
 
-    # Sort so all trials sharing a (protein, occ_key) are contiguous, then build groups.
+    # Sort so all trials sharing a protein and a reference are contiguous, then build groups.
     # Resolve protein name once per group and slice ref_coords for each protein.
     groups: list[tuple[str, list[Trial], Path, dict[str, np.ndarray]]] = []
-    group_index: dict[tuple[str, OccKey, Path | None], int] = {}
-    for trial in sorted(all_trials, key=lambda t: (t.protein, t.occ_key)):
+    group_index: dict[tuple[str, Path | None, Path | None], int] = {}
+    for trial in sorted(all_trials, key=lambda t: (t.protein, t.protein_name)):
         if trial.protein in protein_configs:
             protein = trial.protein
         elif trial.protein.upper() in protein_configs:
@@ -359,17 +361,13 @@ def main(args: argparse.Namespace):
         else:
             logger.warning(f"Skipping protein with no configuration: {trial.protein}")
             continue
-        key = (protein, trial.occ_key, trial.density_path)
+        key = (protein, trial.reference_structure_path, trial.density_path)
         idx = group_index.get(key)
         if idx is None:
             protein_config = protein_configs[protein]
-            base_map_path = trial.density_path or protein_config.get_base_map_path_for_occupancy(
-                trial.altloc_occupancies
-            )
+            base_map_path = trial.density_path
             if base_map_path is None:
-                logger.warning(
-                    f"Skipping group {protein}/{trial.altloc_occupancies}: base map not found"
-                )
+                logger.warning(f"Skipping group {trial.protein_name}: no map listed")
                 group_index[key] = -1
                 continue
             group_ref_coords = {
@@ -415,7 +413,7 @@ def main(args: argparse.Namespace):
 
     # Create DataFrame from results
     df = pd.DataFrame(results)
-    df.to_csv(args.grid_search_results_path / "rscc_results.csv", index=False)
+    df.to_csv(args.output_dir / "rscc_results.csv", index=False)
 
     if not df.empty:
         # Remove error column for display if present
@@ -424,7 +422,7 @@ def main(args: argparse.Namespace):
             "refined_cif_path",
             "base_map_path",
             "error",
-            "protein_dir_name",
+            "protein_name",
         ]
 
         logger.info("Results Summary:")

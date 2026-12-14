@@ -4,7 +4,6 @@ Integration tests for ``scripts/eval/rmsd_evaluation_script.py``.
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
 import numpy as np
@@ -25,35 +24,29 @@ def rmsd_script():
     return load_script(_SCRIPT_PATH)
 
 
-def _make_args(fx, occupancies: list[float] | None = None) -> argparse.Namespace:
-    return argparse.Namespace(
-        grid_search_results_path=fx.grid_search_results_path,
-        grid_search_inputs_path=fx.grid_search_inputs_path,
-        protein_configs_csv=fx.protein_configs_csv,
-        occupancies=occupancies if occupancies is not None else [0.5],
-        target_filename="refined.cif",
-        depth=4,
-        n_jobs=1,
-    )
-
-
 def _read_results(fx) -> pd.DataFrame:
-    return pd.read_csv(fx.grid_search_results_path / "min_altloc_rmsd_results.csv")
+    return pd.read_csv(fx.output_dir / "min_altloc_rmsd_results.csv")
 
 
-def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script):
+@pytest.mark.parametrize("occupancy_a", [0.5, 0.7, 1.0])
+def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script, occupancy_a):
     """1 group x 1 trial x 1 selection produces one row with the expected columns.
 
     The fixture is the same CIF as both the reference and
     the trial's ``refined.cif``. ``load_any`` defaults pick a single altloc, so the trial is
     effectively the altloc-A reference. That is, ``min_rmsd_to_A`` must be ~0 while
     ``min_rmsd_to_B`` must be strictly positive.
+
+    The trial finds its reference by its protein name at every occupancy, whether or not
+    ``1 - occupancy_a`` is exact in floating point (0.7 is not).
     """
     fx = rscc_fixture_factory(
-        n_groups=1, trials_per_group=1, selections=("chain A and resi 326-339",)
+        group_occupancies=[(occupancy_a, 1.0 - occupancy_a)],
+        trials_per_group=1,
+        selections=("chain A and resi 326-339",),
     )
 
-    rmsd_script.main(_make_args(fx))
+    rmsd_script.main(fx)
 
     df = _read_results(fx)
     expected_cols = {
@@ -64,7 +57,7 @@ def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script):
         "ensemble_size",
         "trial_dir",
         "refined_cif_path",
-        "protein_dir_name",
+        "protein_name",
         "selection",
         "min_rmsd_to_A",
         "min_rmsd_to_B",
@@ -78,18 +71,19 @@ def test_main_end_to_end_produces_csv(rscc_fixture_factory, rmsd_script):
 
 
 def test_missing_reference_produces_nan_rows(rscc_fixture_factory, rmsd_script):
-    """Trials whose ``(protein, occ_key)`` has no reference produce NaN rows.
+    """Trials whose protein has no listed reference produce NaN rows.
 
-    Requesting occupancies that the fixture has no reference structure for
-    causes the skip on every trial. The script must still emit
-    one row per (trial, selection), with ``min_rmsd_to_A`` /
+    The script must still emit one row per (trial, selection), with ``min_rmsd_to_A`` /
     ``min_rmsd_to_B`` = NaN, rather than aborting.
     """
     fx = rscc_fixture_factory(
         n_groups=1, trials_per_group=1, selections=("chain A and resi 326-339",)
     )
 
-    rmsd_script.main(_make_args(fx, occupancies=[0.9]))
+    references_path = fx.grid_search_results_path / "references.csv"
+    pd.read_csv(references_path).iloc[:0].to_csv(references_path, index=False)
+
+    rmsd_script.main(fx)
 
     df = _read_results(fx)
     assert len(df) == 1
