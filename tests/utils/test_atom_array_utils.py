@@ -22,7 +22,6 @@ from sampleworks.utils.atom_array_utils import (
     use_author_numbering,
 )
 
-from tests.conftest import STRUCTURES
 from tests.utils.atom_array_builders import build_test_atom_array
 
 
@@ -430,46 +429,51 @@ def _get_atom_array_stack(structure: dict) -> AtomArrayStack:
     return cast(AtomArrayStack, arr)
 
 
+def _residue_with_hydrogen_and_deuterium() -> AtomArray:
+    """Return one residue whose atoms are N, H, CA, D and O, in that order.
+
+    Atom ``i`` sits at ``(i, 0, 0)``, so each atom kept by a filter can be identified by
+    its x coordinate as well as its name.
+
+    Returns
+    -------
+    AtomArray
+        Five atoms with elements N, H, C, D, O and coordinates of shape ``(5, 3)``.
+    """
+    residue = build_test_atom_array(
+        chain_ids=["A"] * 5,
+        res_ids=[1] * 5,
+        atom_names=["N", "H", "CA", "D", "O"],
+        coords=np.array([[i, 0.0, 0.0] for i in range(5)], dtype=np.float32),
+    )
+    residue.element = np.array(["N", "H", "C", "D", "O"])
+    return residue
+
+
 class TestRemoveHydrogens:
     """Tests for remove_hydrogens function."""
 
-    @pytest.mark.parametrize(
-        "structure_fixture", STRUCTURES, ids=lambda s: s.replace("structure_", "")
-    )
-    def test_no_hydrogen_or_deuterium_in_output(self, structure_fixture, request):
-        """Output must contain zero H or D and preserve all heavy atoms."""
-        structure = request.getfixturevalue(structure_fixture)
-        arr = _get_atom_array(structure)
-        result = remove_hydrogens(arr)
-        elements = cast(np.ndarray, result.element)
-        assert "H" not in elements
-        assert "D" not in elements
-        input_elements = cast(np.ndarray, arr.element)
-        expected_count = int(np.sum((input_elements != "H") & (input_elements != "D")))
-        assert len(result) == expected_count
+    def test_keeps_exactly_the_heavy_atoms_of_an_atom_array(self):
+        """H and D are dropped; N, CA and O remain, in order, at their own coordinates."""
+        result = remove_hydrogens(_residue_with_hydrogen_and_deuterium())
 
-    @pytest.mark.parametrize(
-        "structure_fixture", STRUCTURES, ids=lambda s: s.replace("structure_", "")
-    )
-    def test_atom_array_and_stack_give_same_atom_count(self, structure_fixture, request):
-        """AtomArray and AtomArrayStack paths must select the same atoms."""
-        structure = request.getfixturevalue(structure_fixture)
-        arr_result = remove_hydrogens(_get_atom_array(structure))
-        stack_result = remove_hydrogens(_get_atom_array_stack(structure))
+        assert isinstance(result, AtomArray)
+        assert list(cast(np.ndarray, result.atom_name)) == ["N", "CA", "O"]
+        assert list(cast(np.ndarray, result.element)) == ["N", "C", "O"]
+        np.testing.assert_array_equal(result.coord[:, 0], [0.0, 2.0, 4.0])
 
-        assert isinstance(stack_result, AtomArrayStack)
-        assert len(arr_result) == stack_result.array_length()
-        assert "H" not in cast(np.ndarray, stack_result.element)
+    def test_keeps_exactly_the_heavy_atoms_in_every_model_of_a_stack(self):
+        """Every model of a stack loses the same H and D atoms and keeps its own coordinates."""
+        first_model = _residue_with_hydrogen_and_deuterium()
+        second_model = first_model.copy()
+        second_model.coord = second_model.coord + np.float32(10.0)
 
-    @pytest.mark.parametrize(
-        "structure_fixture", STRUCTURES, ids=lambda s: s.replace("structure_", "")
-    )
-    def test_is_idempotent(self, structure_fixture, request):
-        """Property: applying remove_hydrogens twice == applying once."""
-        structure = request.getfixturevalue(structure_fixture)
-        once = remove_hydrogens(_get_atom_array(structure))
-        twice = remove_hydrogens(once)
-        assert len(once) == len(twice)
+        result = remove_hydrogens(stack([first_model, second_model]))
+
+        assert isinstance(result, AtomArrayStack)
+        assert list(cast(np.ndarray, result.atom_name)) == ["N", "CA", "O"]
+        # result.coord: (2 models, 3 heavy atoms, 3); x of each kept atom per model
+        np.testing.assert_array_equal(result.coord[:, :, 0], [[0, 2, 4], [10, 12, 14]])
 
     def test_invalid_type_raises_error(self):
         with pytest.raises(TypeError, match="can only accept AtomArray or AtomArrayStack"):
