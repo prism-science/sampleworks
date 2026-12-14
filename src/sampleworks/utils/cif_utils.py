@@ -15,6 +15,7 @@ from sampleworks.utils.atom_array_utils import (
     BLANK_ALTLOC_IDS,
     find_all_altloc_ids,
     load_with_author_numbering,
+    model_conformer_ids,
     save_structure_to_cif,
     select_altloc,
 )
@@ -87,8 +88,8 @@ def find_altloc_selections(
         residues = sorted(
             set(zip(structure.chain_id[altk_mask], structure.res_id[altk_mask].tolist()))
         )
-        for model_index in range(structure.stack_depth()):
-            altlocs[f"model_{model_index}"] = residues
+        for model_id in model_conformer_ids(structure.stack_depth()):
+            altlocs[model_id] = residues
     else:
         for altloc_id in find_all_altloc_ids(structure):
             altk = select_altloc(structure, altloc_id=altloc_id)

@@ -14,7 +14,10 @@ from tests.script_loader import load_script
 
 _EVAL_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "eval"
 # Script file of each ported analysis job, and the metric tables that it writes.
-PORTED_SCRIPTS = {"rscc_grid_search_script.py": {"rscc"}}
+PORTED_SCRIPTS = {
+    "rscc_grid_search_script.py": {"rscc"},
+    "lddt_evaluation_script.py": {"silhouette", "predicted_occupancy"},
+}
 # Tables that every export of a job with trials, selections and references holds.
 SHARED_TABLES = {
     "trials",
@@ -29,8 +32,9 @@ SHARED_TABLES = {
 
 
 def documented_columns() -> dict[str, set[str]]:
-    """Read the columns of each table from the column types table of the contract."""
+    """Read the columns of each table from the "Column types" section of the contract."""
     contract = (_EVAL_SCRIPTS / "DATA_CONTRACT.md").read_text()
+    contract = contract[contract.index("\n## Column types\n") :]
     columns: dict[str, set[str]] = {}
     for table, column in re.findall(r"^\| `(\w+)` \| `?(\w+)`? \| ", contract, re.MULTILINE):
         columns.setdefault(table, set()).add(column)
@@ -40,6 +44,8 @@ def documented_columns() -> dict[str, set[str]]:
 @pytest.mark.slow
 @pytest.mark.parametrize("script_name", sorted(PORTED_SCRIPTS))
 def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_factory):
+    if script_name == "lddt_evaluation_script.py":
+        pytest.importorskip("sklearn", reason="scikit-learn not installed")
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1)
 
     load_script(_EVAL_SCRIPTS / script_name).main(fx)

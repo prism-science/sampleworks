@@ -30,13 +30,18 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from biotite.structure import AtomArray
+from biotite.structure import AtomArray, AtomArrayStack
 from loguru import logger
 
 from sampleworks.eval.eval_dataclasses import Reference
 from sampleworks.eval.grid_search_eval_utils import translate_selection
 from sampleworks.eval.occupancy_utils import altloc_occupancies
-from sampleworks.utils.atom_array_utils import find_all_altloc_ids, load_structure_with_altlocs
+from sampleworks.utils.atom_array_utils import (
+    find_all_altloc_ids,
+    load_structure_with_altlocs,
+    load_with_author_numbering,
+    model_conformer_ids,
+)
 from sampleworks.utils.tracking import file_md5, hash_id, source_md5
 
 
@@ -199,12 +204,13 @@ class Selection:
         -------
         Selection
             The selection in the atomworks syntax, with the labels of the alternate
-            conformations (altlocs) that its atoms have in ``structure``.
+            conformations (altlocs) that its atoms have in ``structure``. If the file has
+            several models, each model is one conformer and the labels are ``model_<i>``.
         """
         atomworks_selection = translate_selection(selection)
         atoms = _reference_atoms(structure)
         selected_atoms = atoms[atoms.mask(atomworks_selection)]
-        altloc_ids = sorted(find_all_altloc_ids(selected_atoms))
+        altloc_ids = _reference_model_ids(structure) or sorted(find_all_altloc_ids(selected_atoms))
         return cls(structure, atomworks_selection, "author", altloc_ids)
 
     @property
@@ -278,13 +284,34 @@ def _reference_atoms(structure: Path) -> AtomArray:
     return load_structure_with_altlocs(structure)
 
 
+@functools.lru_cache(maxsize=1)
+def _reference_model_ids(structure: Path) -> tuple[str, ...]:
+    """Label the models of a multi-model reference structure, where each model is a conformer.
+
+    Parameters
+    ----------
+    structure
+        Reference structure file.
+
+    Returns
+    -------
+    tuple[str, ...]
+        ``model_<i>`` for each model, or an empty tuple if the file has one model.
+    """
+    models = load_with_author_numbering(structure)
+    n_models = models.stack_depth() if isinstance(models, AtomArrayStack) else 1
+    return tuple(model_conformer_ids(n_models)) if n_models > 1 else ()
+
+
 def _reference_occupancy_rows(
     reference: Reference, selection: Selection
 ) -> list[dict[str, object]]:
     """Build the ``reference_occupancy`` rows of one reference and selection.
 
     A synthetic map has the occupancies it was generated with in its settings. For
-    experimental data the occupancies are read from the reference structure.
+    experimental data the occupancies are read from the reference structure. The models of
+    a multi-model reference structure typically have no weights, so each model gets the same
+    occupancy unless the settings record one per ``model_<i>``.
 
     Parameters
     ----------
@@ -301,17 +328,29 @@ def _reference_occupancy_rows(
     """
     row = {"reference_id": reference.reference_id, "selection_id": selection.selection_id}
     occupancies = reference.settings.get("occupancies")
-    if not isinstance(occupancies, Mapping):
-        if reference.structure is None:
-            reason = "the reference has no structure"
-            return [{**row, "status": MetricStatus.SKIPPED, "reason": reason}]
-        try:
+    if reference.structure is None and not isinstance(occupancies, Mapping):
+        reason = "the reference has no structure"
+        return [{**row, "status": MetricStatus.SKIPPED, "reason": reason}]
+    try:
+        model_ids = _reference_model_ids(reference.structure) if reference.structure else ()
+        if model_ids and isinstance(occupancies, Mapping):
+            if set(occupancies) != set(model_ids):
+                reason = (
+                    f"the recorded occupancy keys {sorted(occupancies)} do not match the "
+                    f"conformers {list(model_ids)} of the multi-model reference structure. Edit "
+                    "altloc_occupancies for this reference in references.csv."
+                )
+                logger.error(f"No reference occupancy for {reference.structure}: {reason}")
+                return [{**row, "status": MetricStatus.SKIPPED, "reason": reason}]
+        elif model_ids:
+            occupancies = dict.fromkeys(model_ids, 1 / len(model_ids))
+        elif not isinstance(occupancies, Mapping):
             atoms = _reference_atoms(reference.structure)
             selected = atoms.mask(translate_selection(selection.selection_text))
             occupancies = altloc_occupancies(atoms[selected])
-        # We don't want an unreadable reference to stop the job from writing its other tables.
-        except Exception as error:
-            return [{**row, "status": MetricStatus.ERROR, "reason": str(error)}]
+    # We don't want an unreadable reference to stop the job from writing its other tables.
+    except Exception as error:
+        return [{**row, "status": MetricStatus.ERROR, "reason": str(error)}]
     return [
         {**row, "altloc_id": altloc_id, "status": MetricStatus.SUCCESS, "occupancy": occupancy}
         for altloc_id, occupancy in occupancies.items()

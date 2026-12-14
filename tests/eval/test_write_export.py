@@ -11,12 +11,14 @@ from pathlib import Path
 import gemmi
 import pandas as pd
 import pytest
+from atomworks.io.utils.io_utils import to_cif_file
 from sampleworks.eval.export_utils import (
     MetricTable,
     Reference,
     Selection,
     write_export,
 )
+from sampleworks.eval.grid_search_eval_utils import load_reference_conformers
 from sampleworks.eval.occupancy_utils import altloc_occupancies
 from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
 from sampleworks.utils.tracking import source_md5
@@ -292,6 +294,67 @@ def test_a_job_without_selections_and_references_does_not_write_their_tables(
     written = {path.stem for path in export.iterdir()}
     assert written.isdisjoint({"selections", "references", "reference_occupancy"})
     assert "clashscore" in written
+
+
+def _write_multi_model_export(tmp_path: Path, settings: dict) -> Path:
+    """Write an rscc export against a two-model reference: altlocs A and B as two models."""
+    selection_text = "chain A and resi 326-339"
+    conformers = load_reference_conformers(REFERENCE_STRUCTURE, (selection_text,))
+    multi_model_structure = tmp_path / "two_models.cif"
+    # to_cif_file writes one model per member of a stack, but is annotated for one model
+    to_cif_file(conformers[selection_text].stack, multi_model_structure)  # ty:ignore[invalid-argument-type]
+    selection = Selection.of_structure(multi_model_structure, selection_text)
+    assert list(selection.altloc_ids) == ["model_0", "model_1"]
+    reference = Reference(structure=multi_model_structure, settings=settings)
+    ids = {
+        "output_id": "o17",
+        "selection_id": selection.selection_id,
+        "reference_id": reference.reference_id,
+    }
+    rscc = MetricTable(
+        name="rscc",
+        version=1,
+        ids=("output_id", "selection_id", "reference_id"),
+        values={"rscc": "float64"},
+        rows=[{**ids, "status": "success", "rscc": 0.4}],
+    )
+    return write_rscc_export(tmp_path / "rscc", reference, metrics=[rscc], selections=[selection])
+
+
+def test_models_of_a_multi_model_reference_get_equal_occupancies(tmp_path: Path) -> None:
+    """A user joins predicted occupancies to the reference on the ``model_<i>`` labels."""
+    export = _write_multi_model_export(tmp_path, settings={})
+
+    occupancy = read_table(export, "reference_occupancy").astype({"occupancy": float})
+
+    assert dict(zip(occupancy["altloc_id"], occupancy["occupancy"], strict=True)) == {
+        "model_0": 0.5,
+        "model_1": 0.5,
+    }
+
+
+def test_recorded_occupancies_of_a_multi_model_reference_are_used(tmp_path: Path) -> None:
+    """Occupancies recorded per model replace the equal ones."""
+    recorded = {"model_0": 0.3, "model_1": 0.7}
+    export = _write_multi_model_export(tmp_path, settings={"occupancies": recorded})
+
+    occupancy = read_table(export, "reference_occupancy").astype({"occupancy": float})
+
+    assert dict(zip(occupancy["altloc_id"], occupancy["occupancy"], strict=True)) == recorded
+
+
+def test_altloc_keyed_occupancies_of_a_multi_model_reference_are_skipped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Occupancies recorded for altlocs A and B match no model, so the user is told to edit them."""
+    with caplog.at_level(logging.ERROR):
+        export = _write_multi_model_export(tmp_path, settings={"occupancies": {"A": 0.5, "B": 0.5}})
+
+    occupancy = read_table(export, "reference_occupancy")
+
+    assert occupancy["status"].tolist() == ["skipped"]
+    assert "Edit altloc_occupancies" in occupancy.loc[0, "reason"]
+    assert "do not match the conformers" in caplog.text
 
 
 def test_two_jobs_that_describe_the_same_thing_write_the_same_ids(

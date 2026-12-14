@@ -321,14 +321,16 @@ def test_lddt_script_scores_label_moved_output(rscc_fixture_factory, lddt_script
 
     lddt_script.main(fx)
 
-    df = pd.read_csv(fx.output_dir / "lddt_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert pd.isna(row["error"]), row["error"]
-    # Fraction of output models closest to altloc A, then to altloc B, as numpy prints them.
-    occupancies = np.array(row["occupancies"].strip("[]").split(), dtype=float)
-    np.testing.assert_allclose(occupancies, [1.0, 0.0])
-    assert row["avg_silhouette_to_ref"] == pytest.approx(1.0)
+    # Fraction of output models closest to altloc A, then to altloc B.
+    occupancies = read_table(fx.output_dir, "predicted_occupancy").set_index("altloc_id")
+    assert (occupancies["status"] == "success").all(), occupancies["reason"].tolist()
+    assert occupancies["predicted_occupancy"].astype(float).to_dict() == {"A": 1.0, "B": 0.0}
+    # Every model is closest to altloc A, so there is one cluster and no silhouette.
+    (silhouette,) = read_table(fx.output_dir, "silhouette").to_dict("records")
+    assert silhouette["status"] == "success"
+    assert pd.isna(silhouette["avg_silhouette"])
+    assert float(silhouette["avg_silhouette_to_ref"]) == pytest.approx(1.0)
+    assert silhouette["altloc_ids"] == '["A", "B"]'
 
 
 def test_lddt_script_cannot_score_author_moved_output(rscc_fixture_factory, lddt_script):
@@ -342,11 +344,13 @@ def test_lddt_script_cannot_score_author_moved_output(rscc_fixture_factory, lddt
 
     lddt_script.main(fx)
 
-    df = pd.read_csv(fx.output_dir / "lddt_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert pd.notna(row["error"])
-    assert np.isnan(row["avg_silhouette_to_ref"])
+    (silhouette,) = read_table(fx.output_dir, "silhouette").to_dict("records")
+    assert silhouette["status"] == "error"
+    assert pd.notna(silhouette["reason"])
+    assert pd.isna(silhouette["avg_silhouette_to_ref"])
+    occupancies = read_table(fx.output_dir, "predicted_occupancy")
+    assert (occupancies["status"] == "error").all()
+    assert set(occupancies["altloc_id"]) == {"A", "B"}
 
 
 @pytest.mark.slow

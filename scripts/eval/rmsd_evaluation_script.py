@@ -4,9 +4,7 @@
 For each (trial, selection), compute the minimum
 all-atom RMSD over the ensemble to each reference altloc (A and B).
 
-Writes ``min_altloc_rmsd_results.csv`` under ``--output-dir``,
-mirroring the output layout of ``lddt_evaluation_script.py`` and
-``rscc_grid_search_script.py``.
+Writes ``min_altloc_rmsd_results.csv`` under ``--output-dir``.
 """
 
 import argparse
@@ -22,6 +20,7 @@ from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
 from sampleworks.eval.grid_search_eval_utils import (
     load_reference_conformers,
     parse_eval_args,
+    protein_config_for,
     setup_evaluation_parameters,
     translate_selection,
 )
@@ -157,22 +156,9 @@ def main(args: argparse.Namespace):
     filtered_trials: list[tuple[Trial, ProteinConfig, AtomArrayStack, str]] = []
     null_results: list[dict] = []
     for trial in all_trials:
-        if trial.protein in protein_configs:
-            protein = trial.protein
-        elif trial.protein.upper() in protein_configs:
-            protein = trial.protein.upper()
-        elif trial.protein.lower() in protein_configs:
-            protein = trial.protein.lower()
-        else:
-            logger.warning(f"Skipping protein with no configuration: {trial.protein}")
+        protein_config = protein_config_for(trial, protein_configs)
+        if protein_config is None:
             continue
-
-        protein_config = protein_configs[protein]
-        if protein_config.protein != protein:
-            raise ValueError(
-                f"Protein name mismatch: expected {protein_config.protein}, got {protein}, make"
-                f"sure you loaded your protein configs with ProteinConfig.from_csv()."
-            )
 
         reference_structure_path = trial.reference_structure_path
         protein_reference_atom_arrays = (
@@ -194,7 +180,9 @@ def main(args: argparse.Namespace):
                 null_results.append(trial_copy)
                 continue
 
-            filtered_trials.append((trial, protein_config, protein_reference_atom_arrays[sel], sel))
+            filtered_trials.append(
+                (trial, protein_config, protein_reference_atom_arrays[sel].stack, sel)
+            )
 
     logger.debug("Starting minimum-altloc-RMSD evaluation loop. This may take a while...")
     all_results = Parallel(n_jobs=args.n_jobs)(
