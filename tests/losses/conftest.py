@@ -17,7 +17,7 @@ three times: with its altlocs expanded into a two-configuration ensemble (Bragg,
 diffuse and R-free flags), as a single model, and as the ensemble with bulk solvent.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -232,9 +232,6 @@ class DiffuseBraggTargets:
         ``|F|`` of 1vme loaded as one model (altlocs as partial-occupancy atoms), no
         flag column. The target for the single-conformer contract bundle, and the
         Bragg file without an integer column.
-    bragg_solvent, diffuse_solvent
-        The ensemble targets again, with a per-configuration bulk-solvent
-        contribution at the generator's calibrated cutoff.
     cell, spacegroup
         Crystal frame all of them were computed in.
     n_reflections, n_free
@@ -244,8 +241,6 @@ class DiffuseBraggTargets:
     bragg: Path
     diffuse: Path
     bragg_single: Path
-    bragg_solvent: Path
-    diffuse_solvent: Path
     cell: gemmi.UnitCell
     spacegroup: gemmi.SpaceGroup
     n_reflections: int
@@ -342,19 +337,10 @@ def diffuse_bragg_targets(
         altlocs_as_models=True,
     )
     single = _generate_lunus_targets(resources_dir, out / "single", device, test_fraction=0.0)
-    solvent = _generate_lunus_targets(
-        resources_dir,
-        out / "solvent",
-        device,
-        test_fraction=0.0,
-        write_diffuse=True,
-        altlocs_as_models=True,
-        bulk_solvent=True,
-    )
 
     bragg = gemmi.read_mtz_file(ensemble["output_path"])
-    # Same cell and resolution every time, so one reflection list serves all five files.
-    for record in (ensemble, single, solvent):
+    # Same cell and resolution every time, so one reflection list serves all three files.
+    for record in (ensemble, single):
         for key in ("output_path", "diffuse_output_path"):
             if key in record:
                 assert gemmi.read_mtz_file(record[key]).nreflections == bragg.nreflections
@@ -362,12 +348,42 @@ def diffuse_bragg_targets(
         bragg=Path(ensemble["output_path"]),
         diffuse=Path(ensemble["diffuse_output_path"]),
         bragg_single=Path(single["output_path"]),
-        bragg_solvent=Path(solvent["output_path"]),
-        diffuse_solvent=Path(solvent["diffuse_output_path"]),
         cell=bragg.cell,
         spacegroup=bragg.spacegroup,
         n_reflections=bragg.nreflections,
         n_free=int(np.sum(bragg.column_with_label("R-free-flags").array == 1.0)),
+    )
+
+
+@pytest.fixture(scope="session")
+def solvent_targets(
+    resources_dir: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    diffuse_bragg_targets: DiffuseBraggTargets,
+) -> DiffuseBraggTargets:
+    """The ensemble targets again, with a per-configuration bulk-solvent contribution.
+
+    The solvent files are in ``bragg`` and ``diffuse`` and have no R-free set
+    (``n_free`` is 0); the other fields are ``diffuse_bragg_targets``'s, which the
+    solvent files share a reflection list with.
+    """
+    solvent = _generate_lunus_targets(
+        resources_dir,
+        tmp_path_factory.mktemp("solvent_targets"),
+        torch.device("cpu"),
+        test_fraction=0.0,
+        write_diffuse=True,
+        altlocs_as_models=True,
+        bulk_solvent=True,
+    )
+    for key in ("output_path", "diffuse_output_path"):
+        n_reflections = gemmi.read_mtz_file(solvent[key]).nreflections
+        assert n_reflections == diffuse_bragg_targets.n_reflections
+    return replace(
+        diffuse_bragg_targets,
+        bragg=Path(solvent["output_path"]),
+        diffuse=Path(solvent["diffuse_output_path"]),
+        n_free=0,
     )
 
 

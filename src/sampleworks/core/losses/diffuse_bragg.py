@@ -113,45 +113,6 @@ class BraggTarget(NamedTuple):
     space_group: gemmi.SpaceGroup
 
 
-def _within_resolution(
-    cell: gemmi.UnitCell,
-    hkl: Int[np.ndarray, "n_refl 3"],
-    resolution: float,
-    name: str,
-) -> Bool[np.ndarray, " n_refl"]:
-    """Mask of one target's reflections at or below a high-resolution cutoff.
-
-    Parameters
-    ----------
-    cell
-        Cell the d-spacings are computed in.
-    hkl
-        int64 Miller indices ``[n_refl, 3]``.
-    resolution
-        High-resolution cutoff in Å.
-    name
-        ``"Bragg"`` or ``"diffuse"``, for the error message.
-
-    Returns
-    -------
-    Bool[np.ndarray, " n_refl"]
-        True where ``d >= resolution``.
-
-    Raises
-    ------
-    ValueError
-        If no reflection survives the cutoff.
-    """
-    d_spacing = np.asarray(cell.calculate_d_array(hkl), dtype=np.float64)
-    keep = d_spacing >= resolution
-    if not keep.any():
-        raise ValueError(
-            f"No {name} reflections survive a {resolution} A cutoff; the "
-            f"target reaches {d_spacing.min():.2f} A."
-        )
-    return keep
-
-
 def load_bragg_target(
     mtz_path: str | Path,
     *,
@@ -192,8 +153,8 @@ def load_bragg_target(
     Raises
     ------
     ValueError
-        If the amplitude column cannot be resolved, or no reflection survives the
-        resolution cutoff.
+        If the amplitude column cannot be resolved, or no reflection is left: none
+        is finite, non-absent and inside the resolution cutoff.
     """
     dataset = rs.read_mtz(str(mtz_path))
     amplitude_column = resolve_mtz_column(
@@ -205,7 +166,11 @@ def load_bragg_target(
     # nothing about the structure; SFcalculator drops them from its targets too.
     keep = np.isfinite(f_obs) & ~rs.utils.is_absent(hkl, dataset.spacegroup)
     if resolution is not None:
-        keep[keep] = _within_resolution(dataset.cell, hkl[keep], resolution, "Bragg")
+        keep &= dataset.cell.calculate_d_array(hkl) >= resolution
+    if not keep.any():
+        raise ValueError(
+            f"No usable Bragg reflection in {mtz_path} (resolution cutoff: {resolution})."
+        )
 
     try:
         flag_column = resolve_mtz_column(dataset, rs.MTZIntDtype(), column=free_flag_column)
@@ -275,8 +240,8 @@ def load_diffuse_target(
     Raises
     ------
     ValueError
-        If the intensity column cannot be resolved, or no reflection survives the
-        resolution cutoff.
+        If the intensity column cannot be resolved, or no reflection is left: none
+        is finite and inside the resolution cutoff.
     """
     dataset = rs.read_mtz(str(mtz_path))
     intensity_column = resolve_mtz_column(dataset, rs.IntensityDtype(), column=intensity_column)
@@ -284,7 +249,11 @@ def load_diffuse_target(
     hkl = dataset.get_hkls().astype(np.int64)
     keep = np.isfinite(intensity)
     if resolution is not None:
-        keep[keep] = _within_resolution(dataset.cell, hkl[keep], resolution, "diffuse")
+        keep &= dataset.cell.calculate_d_array(hkl) >= resolution
+    if not keep.any():
+        raise ValueError(
+            f"No usable diffuse reflection in {mtz_path} (resolution cutoff: {resolution})."
+        )
     return DiffuseTarget(hkl[keep], intensity[keep], dataset.cell, dataset.spacegroup)
 
 
@@ -332,11 +301,12 @@ class DiffuseBraggLossFunction:
 
         The diffuse term fits one least-squares scalar at every evaluation. The
         Bragg term is scaled by a ``lunus.sf.BraggScaler`` over log resolution
-        bins. On the first evaluation it fits one scale per bin, an isotropic
-        overall B and, with ``bulk_solvent`` on, a solvent scale per bin; on
-        every evaluation after that it refits the bin scales in closed form and
-        holds the rest. The scales are fitted on the reflections the residual
-        scores, so both exclusion options apply to the fit too.
+        bins. On the first evaluation it fits one overall scale per bin, an
+        isotropic overall B and, with ``bulk_solvent`` on, a solvent scale per
+        bin. Every later evaluation refits only the per-bin overall scales, in
+        closed form; the overall B and the solvent scales keep their
+        first-evaluation values. The scales are fitted on the reflections the
+        residual scores, so both exclusion options apply to the fit too.
 
         Every fitted scale is detached: the gradient flows through the structure
         factors only.
@@ -379,7 +349,9 @@ class DiffuseBraggLossFunction:
         cells are incompatible, user chooses to exclude test set reflections but
         the Bragg target carries no R-free flags or no Bragg reflection left.
     NotImplementedError
-        If the diffuse target is indexed on a supercell of the Bragg cell.
+        If the diffuse target is indexed on a supercell of the Bragg cell, i.e.
+        sampled between the Bragg peaks; only a diffuse target on the Bragg cell
+        itself is supported for now (#493).
     RuntimeError
         If no target was read.
     """
@@ -454,19 +426,23 @@ class DiffuseBraggLossFunction:
         # evaluated exactly where there is data. lunus extracts F(hkl) by indexing
         # the FFT grid modulo its shape, so any integer hkl works and no ASU
         # convention has to be reconciled.
-        self._bragg, self._diffuse = self._load_targets(
+        self._bragg_target, self._diffuse_target = self._load_targets(
             bragg_target, diffuse_target, bragg_column, diffuse_column
         )
         # _load_targets has checked that two targets share a cell
-        if self._bragg is not None:
-            self.unit_cell, self.space_group = self._bragg.unit_cell, self._bragg.space_group
-        elif self._diffuse is not None:
-            self.unit_cell, self.space_group = self._diffuse.unit_cell, self._diffuse.space_group
+        if self._bragg_target is not None:
+            self.unit_cell = self._bragg_target.unit_cell
+            self.space_group = self._bragg_target.space_group
+        elif self._diffuse_target is not None:
+            self.unit_cell = self._diffuse_target.unit_cell
+            self.space_group = self._diffuse_target.space_group
         else:
             raise RuntimeError("No target was read; __init__ requires at least one.")
         # The whole Bragg target is evaluated, so the grid is sized for all of it;
         # this mask picks the reflections the Bragg residual scores.
-        self._bragg_mask = None if self._bragg is None else self._scored_mask(self._bragg)
+        self._bragg_mask = (
+            None if self._bragg_target is None else self._scored_mask(self._bragg_target)
+        )
         # Both lists are integer hkl of one cell today, so one grid evaluation
         # serves both terms and each gathers its own reflections from it.
         self._hkl, self._bragg_index, self._diffuse_index = self._union_hkl()
@@ -503,7 +479,9 @@ class DiffuseBraggLossFunction:
             If the diffuse target's cell is not an integer supercell of the Bragg
             target's, or a resolution cutoff leaves a term with no reflections.
         NotImplementedError
-            If the diffuse target is indexed on a supercell of the Bragg cell.
+            If the diffuse target is indexed on a supercell of the Bragg cell, i.e.
+            sampled between the Bragg peaks; only a diffuse target on the Bragg
+            cell itself is supported for now (#493).
         """
         bragg = diffuse = None
         if self._scores_bragg and bragg_path is not None:
@@ -560,8 +538,8 @@ class DiffuseBraggLossFunction:
             reflections within ``hkl``, one per row of its target; ``None`` for a
             term that is not scored.
         """
-        bragg_hkl = None if self._bragg is None else self._bragg.hkl
-        diffuse_hkl = None if self._diffuse is None else self._diffuse.hkl
+        bragg_hkl = None if self._bragg_target is None else self._bragg_target.hkl
+        diffuse_hkl = None if self._diffuse_target is None else self._diffuse_target.hkl
         lists = [h for h in (bragg_hkl, diffuse_hkl) if h is not None]
         stacked = np.concatenate(lists)
         hkl, inverse = np.unique(stacked, axis=0, return_inverse=True)
@@ -665,6 +643,7 @@ class DiffuseBraggLossFunction:
         ValueError
             If ``loss_inputs`` carries no atom array.
         """
+        self.setup = None  # remains unset until all steps in prepare() succeed
         device = torch.device(device)
         if loss_inputs.atom_array is None:
             raise ValueError(
@@ -682,7 +661,7 @@ class DiffuseBraggLossFunction:
                 "Bragg alone."
             )
         reference_atom_array = loss_inputs.to_atom_array()
-        self.setup = lunus_sf.build_setup(
+        setup = lunus_sf.build_setup(
             reference_atom_array,
             self.unit_cell,
             self.space_group.hm,
@@ -709,29 +688,29 @@ class DiffuseBraggLossFunction:
 
         # Rebuilt on every prepare()
         self._bragg_scaler = None
-        if self._bragg is not None and self._bragg_mask is not None:
+        if self._bragg_target is not None and self._bragg_mask is not None:
             self._bragg_fobs_t = torch.as_tensor(
-                self._bragg.f_obs, dtype=torch.float32, device=device
+                self._bragg_target.f_obs, dtype=torch.float32, device=device
             )
             self._bragg_mask_t = torch.as_tensor(self._bragg_mask, device=device)
             if self.fit_scale:
                 self._bragg_scaler = BraggScaler(
-                    self._bragg.hkl,
-                    self.setup.orth_matrix,
-                    self._bragg.f_obs,
+                    self._bragg_target.hkl,
+                    setup.orth_matrix,
+                    self._bragg_target.f_obs,
                     self._bragg_mask,
                     fit_solvent=self._solvent is not None,
                     device=device,
                 )
 
-        if self._diffuse is not None:
+        if self._diffuse_target is not None:
             # Inline: lunus.sf loads submodules on first access (PEP 562), so this
             # loads aniso_torch only when the diffuse term is scored.
             from lunus.sf import IsotropicBackground
 
             # Shell thickness is d* of (1,1,1), the convention to_aniso uses.
             shell_thickness = float(np.sqrt(self.unit_cell.calculate_1_d2((1, 1, 1))))
-            d_star = np.sqrt(self.unit_cell.calculate_1_d2_array(self._diffuse.hkl))
+            d_star = np.sqrt(self.unit_cell.calculate_1_d2_array(self._diffuse_target.hkl))
             isotropic_background = IsotropicBackground(
                 d_star, shell_thickness, device=device, dtype=torch.float32
             )
@@ -740,7 +719,7 @@ class DiffuseBraggLossFunction:
             # finally occupies. A diffuse map of a few million reflections puts
             # that in the hundreds of MB -- worth reporting rather than
             # discovering as an allocation failure.
-            basis_mb = len(self._diffuse.hkl) * isotropic_background.n_bins * 4 / 1e6
+            basis_mb = len(self._diffuse_target.hkl) * isotropic_background.n_bins * 4 / 1e6
             logger.info(
                 f"Anisotropic transform: {isotropic_background.n_bins} shells of "
                 f"{shell_thickness:.5f} 1/A, basis {basis_mb:.0f} MB on {device}"
@@ -748,10 +727,13 @@ class DiffuseBraggLossFunction:
             # The target is constant, so transform it once. Done in torch rather
             # than through the numpy one-shot so both sides pass through exactly
             # the same operator, leaving no room for the two to disagree.
-            target = torch.as_tensor(self._diffuse.intensity, dtype=torch.float32, device=device)
+            target = torch.as_tensor(
+                self._diffuse_target.intensity, dtype=torch.float32, device=device
+            )
             self._diffuse_iobs_aniso_t = isotropic_background(target)
             self._isotropic_background_subtractor = isotropic_background
 
+        self.setup = setup
         logger.info(
             f"Prepared DiffuseBraggLossFunction: {len(self._hkl)} reflections evaluated, "
             f"bragg_weight={self.bragg_weight}, normalize={self.normalize}, "

@@ -27,7 +27,7 @@ import json
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, TYPE_CHECKING
 
 import gemmi
 import numpy as np
@@ -53,6 +53,10 @@ from sampleworks.utils.atom_array_utils import (
     map_altlocs_to_stack,
 )
 from sampleworks.utils.torch_utils import try_gpu
+
+
+if TYPE_CHECKING:
+    from lunus.sf import SolventModel
 
 
 def generate_asu_hkl(
@@ -293,7 +297,7 @@ def compute_ensemble_amplitudes(
     coords_t = torch.as_tensor(configurations.coord, dtype=torch.float32, device=device)
     occupancies = torch.as_tensor(np.asarray(atom_array.occupancy, dtype=np.float32), device=device)
 
-    solvent = lunus_sf.build_solvent(atom_array) if bulk_solvent else None
+    solvent: SolventModel | None = lunus_sf.build_solvent(atom_array) if bulk_solvent else None
 
     with torch.no_grad():  # generation only; nothing here needs gradients
         f_configs = lunus_sf.structure_factors(setup, coords_t, occupancies, hkl, solvent=solvent)
@@ -302,19 +306,24 @@ def compute_ensemble_amplitudes(
     if solvent is not None:
         # SolventModel warns only for a degenerate mask (all solvent or none), so
         # the solvent occupancy and taper shell it measured on the first
-        # configuration are logged. Occupancy near 0 or 1, or a shell of almost no
-        # voxels, means the mask is not working as intended. last_occupancy is set
-        # only when check_occupancy is on, SolventModel's default.
+        # configuration are logged, with a warning when either is implausible.
+        # last_occupancy is set only when check_occupancy is on, SolventModel's default.
         if solvent.last_occupancy is None:
             logger.info("Solvent mask applied; occupancy not measured (check_occupancy off)")
         else:
             n_voxels = int(np.prod(setup.grid_shape))
             shell_fraction = solvent.last_shell_voxels / n_voxels
-            logger.info(
+            message = (
                 f"Solvent mask: occupancy {solvent.last_occupancy:.3f}, "
                 f"taper shell {solvent.last_shell_voxels} voxels = "
                 f"{shell_fraction:.1%} of the {n_voxels} in the grid"
             )
+            # Protein crystals hold roughly 25-80% solvent (Matthews); a shell this
+            # thin means the taper is not resolved on the grid.
+            if not 0.25 <= solvent.last_occupancy <= 0.80 or shell_fraction < 0.001:
+                logger.warning(f"{message}; the mask may not be working as intended")
+            else:
+                logger.info(message)
 
     return hkl_np, mean_f.cpu().numpy(), diffuse.cpu().numpy()
 
