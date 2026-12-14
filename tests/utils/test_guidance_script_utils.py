@@ -632,7 +632,9 @@ def _guidance_config(model_name: str, guidance_type: str) -> GuidanceConfig:
 
 
 def _job_result_for(args: GuidanceConfig) -> JobResult:
-    """Return the result record of a successful 12-second run configured by ``args``.
+    """Return the result record of a successful 12.3456-second run configured by ``args``.
+
+    The run starts at 2026-05-05 10:00:00 and exits with code 0.
 
     Parameters
     ----------
@@ -645,13 +647,12 @@ def _job_result_for(args: GuidanceConfig) -> JobResult:
         The run's result record.
     """
     started_at = datetime(2026, 5, 5, 10, 0, 0)
-    return get_job_result(
-        args, torch.device("cpu"), started_at, started_at + timedelta(seconds=12), 0, "success"
-    )
+    finished_at = started_at + timedelta(seconds=12, microseconds=345_600)
+    return get_job_result(args, torch.device("cpu"), started_at, finished_at, 0, "success")
 
 
-def test_get_job_result_records_boltz2_method_and_fk_steering_settings():
-    """A Boltz2 FK-steering run records its method, gradient weight and descent steps."""
+def test_get_job_result_records_the_run_and_its_boltz2_fk_steering_settings():
+    """A Boltz2 FK-steering run records its timing, outcome, paths and FK-steering settings."""
     args = _guidance_config("boltz2", "fk_steering")
     args.method = "MD"
     args.guidance_weight = 0.05
@@ -659,18 +660,41 @@ def test_get_job_result_records_boltz2_method_and_fk_steering_settings():
 
     result = _job_result_for(args)
 
+    assert result.protein == "1l63"
+    assert result.model_name == "boltz2"
+    assert result.scaler == "fk_steering"
+    assert result.ensemble_size == 4
     assert result.method == "MD"
     assert result.gradient_weight == 0.05
     assert result.gd_steps == 3
+    assert result.status == "success"
+    assert result.exit_code == 0
+    # Runtime is rounded to hundredths of a second.
+    assert result.runtime_seconds == 12.35
+    assert result.started_at == "2026-05-05T10:00:00"
+    assert result.finished_at == "2026-05-05T10:00:12.345600"
+    assert result.log_path == "dummy"
+    assert result.output_dir == "output"
 
 
 def test_get_job_result_marks_settings_the_run_does_not_have():
-    """A run with no Boltz2 method and no FK-steering settings records None and -1 for them."""
-    result = _job_result_for(_guidance_config("protenix", "pure_guidance"))
+    """A run with no Boltz2 method, FK-steering settings or log path records defaults for them.
+
+    The method is None, the FK-steering settings are -1, and the log is ``run.log`` in the
+    output directory.
+    """
+    args = _guidance_config("protenix", "pure_guidance")
+    # The --log-path CLI default: no log path given.
+    args.log_path = ""
+    args.output_dir = "runs/1l63"
+
+    result = _job_result_for(args)
 
     assert result.method is None
     assert result.gradient_weight == -1.0
     assert result.gd_steps == -1
+    assert result.scaler == "pure_guidance"
+    assert result.log_path == str(Path("runs/1l63") / "run.log")
 
 
 @pytest.mark.parametrize(
