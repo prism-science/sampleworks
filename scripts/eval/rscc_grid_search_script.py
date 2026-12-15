@@ -48,10 +48,10 @@ from sampleworks.eval.export_utils import (
 from sampleworks.eval.grid_search_eval_utils import (
     load_trial_tables,
     parse_eval_args,
-    protein_config_for,
     results_json_paths,
     setup_evaluation_parameters,
 )
+from sampleworks.eval.loaders import load_evaluation_trials
 from sampleworks.eval.metrics import rscc
 from sampleworks.utils.atom_array_utils import (
     apply_selection,
@@ -198,16 +198,16 @@ class RsccPlan:
     groups
         The trials to evaluate, grouped by protein, reference and density map.
     selections
-        The selections of the export, by reference structure and selection text.
+        The selections of the export.
     references
-        The references of the export, by ID.
+        The references of the export.
     skipped_rows
         The ``rscc`` rows of the measurements that cannot be attempted.
     """
 
     groups: dict[tuple[str, str, str], RsccGroup] = field(default_factory=dict)
-    selections: dict[tuple[Path, str], Selection] = field(default_factory=dict)
-    references: dict[str, Reference] = field(default_factory=dict)
+    selections: list[Selection] = field(default_factory=list)
+    references: list[Reference] = field(default_factory=list)
     skipped_rows: list[dict] = field(default_factory=list)
 
 
@@ -235,41 +235,29 @@ def plan_rscc(
         that is missing a required input. Side effect: an error is logged for each trial
         that is skipped.
     """
-    plan = RsccPlan()
-    for trial in sorted(all_trials, key=lambda t: (t.protein, t.protein_name)):
-        protein_config = protein_config_for(trial, protein_configs)
-        if protein_config is None:
-            continue
-        protein = protein_config.protein
-        reference_structure_path = trial.reference_structure_path
-        if reference_structure_path is None or not reference_structure_path.exists():
-            reason = f"no reference structure: {reference_structure_path}"
-            logger.error(f"Skipping {trial.trial_dir}: {reason}")
-            plan.skipped_rows.append(_unscored_row(trial, None, None, MetricStatus.SKIPPED, reason))
-            continue
-        configured_selections = protein_config.selection
-        for selection in configured_selections:
-            if (reference_structure_path, selection) not in plan.selections:
-                plan.selections[(reference_structure_path, selection)] = Selection.of_structure(
-                    reference_structure_path, selection
-                )
+    evaluation_trials = load_evaluation_trials(
+        sorted(all_trials, key=lambda t: (t.protein, t.protein_name)), protein_configs
+    )
+    plan = RsccPlan(
+        selections=evaluation_trials.selections, references=evaluation_trials.references
+    )
+    plan.skipped_rows = [
+        {**skipped.ids, "status": MetricStatus.SKIPPED, "reason": skipped.reason}
+        for skipped in evaluation_trials.skipped
+    ]
+    for trial_with_references in evaluation_trials.trials:
+        trial, reference_id = trial_with_references.trial, trial_with_references.reference_id
+        protein = trial_with_references.protein_config.protein
+        configured_selections = trial_with_references.protein_config.selection
         selection_ids = {
-            selection: plan.selections[(reference_structure_path, selection)].selection_id
+            selection: trial_with_references.selections[selection].selection_id
             for selection in configured_selections
         }
-        missing_files = [str(path) for path in trial.experiment_files if not path.exists()]
-        # The reference ids are file hashes, so every file of the reference is needed.
-        reference_id = None if missing_files else trial.reference.reference_id
         density_maps = [
             path for path in trial.experiment_files if path.suffix in DENSITY_MAP_SUFFIXES
         ]
-        if reference_id is not None:
-            plan.references[reference_id] = trial.reference
-        if reference_id is None or not density_maps:
-            if reference_id is None:
-                reason = f"experimental data file not found: {', '.join(missing_files)}"
-            else:
-                reason = "no density map is listed for the trial"
+        if not density_maps:
+            reason = "no density map is listed for the trial"
             logger.error(f"Skipping {trial.trial_dir}: {reason}")
             plan.skipped_rows += [
                 _unscored_row(trial, selection_id, reference_id, MetricStatus.SKIPPED, reason)
@@ -613,8 +601,8 @@ def main(args: argparse.Namespace):
                 rows=rows,
             )
         ],
-        selections=list(plan.selections.values()),
-        references=list(plan.references.values()),
+        selections=plan.selections,
+        references=plan.references,
         strict=args.strict,
     )
 

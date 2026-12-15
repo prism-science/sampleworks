@@ -1,7 +1,5 @@
 import argparse
 import traceback
-from dataclasses import dataclass
-from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -10,16 +8,18 @@ from atomworks.io.utils.io_utils import load_any
 from biotite.structure import AtomArray, AtomArrayStack
 from joblib import delayed, Parallel
 from loguru import logger
-from sampleworks.eval.eval_dataclasses import Reference, Trial
-from sampleworks.eval.export_utils import MetricStatus, MetricTable, Selection, write_export
+from sampleworks.eval.export_utils import MetricStatus, MetricTable, write_export
 from sampleworks.eval.grid_search_eval_utils import (
-    load_reference_conformers,
     load_trial_tables,
     parse_eval_args,
-    protein_config_for,
     results_json_paths,
     setup_evaluation_parameters,
     translate_selection,
+)
+from sampleworks.eval.loaders import (
+    EvaluationSelection,
+    load_evaluation_selections,
+    load_evaluation_trials,
 )
 from sampleworks.metrics.lddt import AllAtomLDDT
 from sampleworks.utils.atom_array_utils import filter_to_common_atoms, use_author_numbering
@@ -195,33 +195,6 @@ def nn_lddt_clustering(
     }
 
 
-@dataclass
-class LddtTask:
-    """One trial and selection to evaluate against the altloc conformations of a
-    reference structure.
-
-    Attributes
-    ----------
-    trial
-        The trial to evaluate.
-    selection
-        The selection, as it is written in the protein configuration.
-    reference_conformers
-        The reference structure as a stack with one member per conformer, from
-        ``build_reference_frames``.
-    conformer_ids
-        The label of each member of ``reference_conformers``.
-    ids
-        ``output_id``, ``selection_id`` and ``reference_id`` of the rows of this task.
-    """
-
-    trial: Trial
-    selection: str
-    reference_conformers: AtomArrayStack
-    conformer_ids: list[str]
-    ids: dict[str, str | None]
-
-
 def unscored_rows(
     ids: dict[str, str | None],
     conformer_ids: list[str] | None,
@@ -257,67 +230,19 @@ def unscored_rows(
 def main(args: argparse.Namespace):
     all_trials, protein_configs = setup_evaluation_parameters(args)
 
-    # Do the quick pass through all the "rows" of our output table to filter in those we can run.
-    tasks: list[LddtTask] = []
-    selections: dict[tuple[Path, str], Selection] = {}
-    references: dict[str, Reference] = {}
+    evaluation_trials = load_evaluation_trials(all_trials, protein_configs)
+    evaluation_selections, skipped_selections = load_evaluation_selections(evaluation_trials.trials)
     # The silhouette row and the predicted_occupancy rows of each trial and selection.
-    results: list[tuple[dict, list[dict]]] = []
-    for trial in all_trials:
-        protein_config = protein_config_for(trial, protein_configs)
-        if protein_config is None:
-            continue
-
-        ids: dict[str, str | None] = {
-            "output_id": trial.output_id,
-            "selection_id": None,
-            "reference_id": None,
-        }
-        reference_structure_path = trial.reference_structure_path
-        if reference_structure_path is None or not reference_structure_path.exists():
-            reason = f"no reference structure: {reference_structure_path}"
-            logger.error(f"Skipping {trial.trial_dir}: {reason}")
-            results.append(unscored_rows(ids, None, MetricStatus.SKIPPED, reason))
-            continue
-        missing_files = [str(path) for path in trial.experiment_files if not path.exists()]
-        # The reference ids are file hashes, so every file of the reference is needed.
-        reference_id = None if missing_files else trial.reference.reference_id
-        if reference_id is not None:
-            references[reference_id] = trial.reference
-        protein_reference_atom_arrays = load_reference_conformers(
-            reference_structure_path, tuple(protein_config.selection)
-        )
-
-        for sel in protein_config.selection:
-            if (reference_structure_path, sel) not in selections:
-                selections[(reference_structure_path, sel)] = Selection.of_structure(
-                    reference_structure_path, sel
-                )
-            selection = selections[(reference_structure_path, sel)]
-            ids = {
-                "output_id": trial.output_id,
-                "selection_id": selection.selection_id,
-                "reference_id": reference_id,
-            }
-            if reference_id is None:
-                reason = f"experimental data file not found: {', '.join(missing_files)}"
-            elif sel not in protein_reference_atom_arrays:
-                reason = "the reference structure has no conformers for the selection"
-            else:
-                reason = None
-            if reason is not None:
-                logger.error(f"Skipping {trial.protein_name} selection '{sel}': {reason}.")
-                altloc_ids = list(selection.altloc_ids) or None
-                results.append(unscored_rows(ids, altloc_ids, MetricStatus.SKIPPED, reason))
-                continue
-
-            reference_conformers, conformer_ids = protein_reference_atom_arrays[sel]
-            tasks.append(LddtTask(trial, sel, reference_conformers, conformer_ids, ids))
+    results: list[tuple[dict, list[dict]]] = [
+        unscored_rows(skipped.ids, skipped.altloc_ids, MetricStatus.SKIPPED, skipped.reason)
+        for skipped in [*evaluation_trials.skipped, *skipped_selections]
+    ]
 
     # now we can more easily parallelize this loop.
     logger.debug("Starting LDDT evaluation loop. This may take a while...")
     results += Parallel(n_jobs=args.n_jobs)(
-        delayed(process_trial_with_selection)(task) for task in tasks
+        delayed(process_trial_with_selection)(evaluation_selection)
+        for evaluation_selection in evaluation_selections
     )
     silhouette_rows = [silhouette_row for silhouette_row, _ in results]
     predicted_occupancy_rows = [row for _, occupancy_rows in results for row in occupancy_rows]
@@ -344,18 +269,20 @@ def main(args: argparse.Namespace):
                 rows=predicted_occupancy_rows,
             ),
         ],
-        selections=list(selections.values()),
-        references=list(references.values()),
+        selections=evaluation_trials.selections,
+        references=evaluation_trials.references,
         strict=args.strict,
     )
 
 
-def process_trial_with_selection(task: LddtTask) -> tuple[dict, list[dict]]:
+def process_trial_with_selection(
+    evaluation_selection: EvaluationSelection,
+) -> tuple[dict, list[dict]]:
     """Assign each ensemble member of a trial to its closest reference conformer.
 
     Parameters
     ----------
-    task
+    evaluation_selection
         The trial, the selection and the reference conformers. The reference structure is
         loaded once and passed in here, since this method will run many times in parallel
         using the same structure.
@@ -373,12 +300,12 @@ def process_trial_with_selection(task: LddtTask) -> tuple[dict, list[dict]]:
             a sort of silhouette score, measuring each structure's relative "closeness" to the
             assigned reference altloc.
     """
-    trial, selection_string, ids, conformer_ids = (
-        task.trial,
-        task.selection,
-        task.ids,
-        task.conformer_ids,
+    trial, selection_string, ids = (
+        evaluation_selection.trial,
+        evaluation_selection.selection,
+        evaluation_selection.ids,
     )
+    reference_conformers, conformer_ids = evaluation_selection.reference_conformers
     logger.debug(f"Evaluating selection {selection_string} for {trial.protein_name}")
     try:
         # generated structures shouldn't have altlocs, don't need altloc="all".
@@ -386,7 +313,7 @@ def process_trial_with_selection(task: LddtTask) -> tuple[dict, list[dict]]:
             load_any(trial.refined_cif_path, extra_fields=["auth_seq_id", "auth_asym_id"])
         )
         clustering_results = nn_lddt_clustering(
-            task.reference_conformers,
+            reference_conformers,
             ensure_atom_array_stack(predicted_atom_array_stack),
             translate_selection(selection_string),
         )

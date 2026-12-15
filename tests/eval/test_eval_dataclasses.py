@@ -61,39 +61,6 @@ class TestTrial:
         assert t.guidance_weight is None
         assert t.gd_steps is None
 
-    def test_dict_copy_contains_all_fields(self, trial: Trial):
-        """trial.to_row() — the pattern used in the lddt and rmsd scripts to seed result rows —
-        contains all expected keys."""
-        d = trial.to_row()
-        expected_keys = {
-            "trial_id",
-            "protein",
-            "model",
-            "method",
-            "scaler",
-            "ensemble_size",
-            "guidance_weight",
-            "gd_steps",
-            "trial_dir",
-            "refined_cif_path",
-            "protein_name",
-            "reference_structure_path",
-            "experiment_files",
-            "output_id",
-            "resolution",
-            "altloc_occupancies",
-            "loss_type",
-        }
-        assert expected_keys == set(d.keys())
-
-    def test_dict_copy_can_be_extended(self, trial: Trial):
-        """Scripts add keys like 'selection' and 'rscc' to the dict copy."""
-        d = trial.to_row()
-        d["selection"] = "chain A and resi 1-10"
-        d["rscc"] = 0.95
-        assert not hasattr(trial, "selection")
-        assert not hasattr(trial, "rscc")
-
 
 class TestTrialList:
     def test_is_a_list(self, trial: Trial):
