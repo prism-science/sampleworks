@@ -512,7 +512,7 @@ def build_solvent(atom_array: AtomArray) -> SolventModel:
       hydrogens, and rises with the fraction of atoms that are hydrogen.
 
     The ``set_atoms`` call follows lunus ``docs/solvent-design.md`` for biotite
-    ``AtomArray`` (lunus tag sf-for-stacks-2026-12-01).
+    ``AtomArray`` (lunus tag sf-for-stacks-2026-12-04).
 
     Parameters
     ----------

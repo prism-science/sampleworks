@@ -699,6 +699,7 @@ class DiffuseBraggLossFunction:
                     setup.orth_matrix,
                     self._bragg_target.f_obs,
                     self._bragg_mask,
+                    free=~self._bragg_mask & ~self._bragg_target.outlier_mask,
                     fit_solvent=self._solvent is not None,
                     device=device,
                 )
@@ -828,20 +829,12 @@ class DiffuseBraggLossFunction:
             raise RuntimeError("prepare() built no Bragg scaler for fit_scale.")
         first_evaluation = self._bragg_scaler.state is None
         if first_evaluation:
-            # The scaler's state is float64 and its coarse scan does not mix
-            # precisions, so the one-off fit gets double-precision copies.
-            self._bragg_scaler.fit(
-                mean_f_protein.detach().to(torch.complex128),
-                None if mean_f_mask is None else mean_f_mask.detach().to(torch.complex128),
-            )
+            self._bragg_scaler.fit(mean_f_protein, mean_f_mask)
         self._bragg_scaler.refit(mean_f_protein, mean_f_mask, what="bins")
         amplitudes = self._bragg_scaler.apply(mean_f_protein, mean_f_mask)
         if first_evaluation:
-            r_scored, r_unscored = self._bragg_scaler.r_factors(amplitudes)
-            logger.info(
-                f"Fitted the Bragg scaling model: R {r_scored:.4f} on scored reflections, "
-                f"{r_unscored:.4f} on the rest"
-            )
+            r_work, r_free = self._bragg_scaler.r_factors(amplitudes)
+            logger.info(f"Fitted the Bragg scaling model: R-work {r_work:.4f}, R-free {r_free:.4f}")
         return amplitudes
 
     def __call__(
