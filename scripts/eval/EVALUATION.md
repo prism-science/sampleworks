@@ -183,15 +183,23 @@ program, and the number of clashes.
 
 ### `bond_geometry_eval.py`
 This script computes bond-length and bond-angle outliers for every bond and angle in every model in
-each CIF file. It produces four files:
-- `bond_length_outliers.csv`, one row per outlier bond, with the the CIF file, model number, bond length and the
+each CIF file. It writes four metric tables:
+- `bond_length.csv`, one row per model per CIF file, with the fraction of outlier bonds in that model.
+- `bond_angle.csv`, one row per model per CIF file, with the fraction of outlier angles in that model.
+- `bond_length_outliers.csv`, one row per outlier bond, with the two atoms, the bond length and the
   RDKit upper and lower bounds for that type of bond.
-- `bond_angle_outliers.csv`, one row per outlier angle, with the the CIF file and model number, where an angle outlier is
+- `bond_angle_outliers.csv`, one row per outlier angle, with the three atoms, where an angle outlier is
   defined as having a distance between the two non-central atoms greater than the expected distance
-  based on the angle type and the lengths of the two bonds. It also reports the RDKit upper and lower
-  _distance_ bounds for that type of angle.
-- `bond_length_violation_fractions.csv`, one row per model per CIF file, with the fraction of outlier bonds in that model.
-- `bond_angle_violation_fractions.csv`, one row per model per CIF file, with the fraction of outlier angles in that model.
+  based on the angle type and the lengths of the two bonds. It reports that distance
+  (`outer_atom_distance`) and the RDKit upper and lower _distance_ bounds for that type of angle.
+
+A bond or angle is an outlier when its distance is outside the RDKit bounds by more than 10%.
+Change this with `--bond-tolerance` (default `0.1`).
+
+The model numbers in the CIF file are expected to be in
+ascending order, as *sampleworks* writes them. A `bond_length` or `bond_angle` row is `error` when the
+calculation fails, and `undefined` when the model has no bonds or angles. If the CIF file cannot be read, each
+model in the file gets one `error` row per table. The outlier tables have no `status`.
 
 ### `rscc_grid_search_script.py`
 This script computes the real-space (electron density) correlation coefficient (RSCC) for every

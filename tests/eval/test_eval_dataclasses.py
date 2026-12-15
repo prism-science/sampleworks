@@ -22,6 +22,7 @@ def trial(tmp_path: Path) -> Trial:
         gd_steps=None,
         trial_dir=tmp_path / "trial_dir",
         refined_cif_path=tmp_path / "trial_dir" / "refined.cif",
+        ensemble_members=(1,),
         protein_name="1vme_0.5occA_0.5occB",
     )
 
@@ -53,6 +54,7 @@ class TestTrial:
             gd_steps=None,
             trial_dir=tmp_path,
             refined_cif_path=tmp_path / "refined.cif",
+            ensemble_members=(1,),
             protein_name="6b8x_0.3occA",
         )
         assert t.method is None
