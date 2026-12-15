@@ -43,16 +43,22 @@ def protein_chain_1vme(structure_1vme: dict[str, Any]) -> dict[str, Any]:
     return structure
 
 
-@pytest.fixture(scope="function")
-def short_structure(fresh_structure_6b8x: dict[str, Any]) -> dict[str, Any]:
-    """Keep the first 18 residues of the experimental structure and its sequence."""
-    structure = fresh_structure_6b8x
+@pytest.fixture(scope="module")
+def shared_short_structure(structure_6b8x: dict[str, Any]) -> dict[str, Any]:
+    """Keep the first 18 residues of 6B8X and its sequence for read-only use."""
+    structure = copy.deepcopy(structure_6b8x)
     atoms = structure["asym_unit"][0]
     stop = get_residue_starts(atoms, add_exclusive_stop=True)[18]
     structure["asym_unit"] = atoms[:stop]
     info = structure["chain_info"]["A"]
     info["processed_entity_canonical_sequence"] = info["processed_entity_canonical_sequence"][:18]
     return structure
+
+
+@pytest.fixture(scope="function")
+def short_structure(shared_short_structure: dict[str, Any]) -> dict[str, Any]:
+    """Give each featurization test an independent copy of the short structure."""
+    return copy.deepcopy(shared_short_structure)
 
 
 @pytest.fixture(scope="function")
