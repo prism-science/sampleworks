@@ -213,29 +213,30 @@ class DiffuseBraggOptions:
         None, help="High-resolution limit (dmin) in Angstroms (default: the targets' own)"
     )
     normalize: bool = opt(True, help="Normalize each term by its target's squared norm")
-    fit_scale: bool = opt(True, help="Fit and detach an overall scale before the residual")
+    fit_scale: bool = opt(
+        True,
+        help="Fit and detach each term's scale before the residual: resolution-binned "
+        "scales for Bragg, and/or one scalar for diffuse",
+    )
     bulk_solvent: str = opt(
         "off",
         help="Bulk-solvent treatment: off (score |Fprotein|) or per_conformer (a mask from "
-        "each configuration's own density)",
+        "each configuration's own atoms)",
         choices=tuple(mode.value for mode in LunusBulkSolventMode),
     )
-    solvent_cutoff: float | None = opt(
-        None,
-        help="Density below which a voxel is solvent, e/A^3 (default: calibrated to the "
-        "solvent fraction of gemmi's geometric mask)",
-    )
-    solvent_taper_width: float = opt(
-        0.10, help="Width of the solvent mask's transition, e/A^3, for an explicit cutoff"
-    )
     exclude_free_reflections: bool = opt(
-        False, help="Drop the R-free test set from the Bragg target"
+        False, help="Exclude the R-free test set from the Bragg residual during guidance"
     )
     free_flag_column: str | None = opt(
         None, help="R-free flag column in the Bragg MTZ (default: its sole integer column)"
     )
     test_set_value: int = opt(
         1, help="Flag value marking the test set: 1 (Phenix, default) or 0 (CCP4)"
+    )
+    exclude_outliers: bool = opt(
+        True,
+        help="Exclude outlier Bragg reflections during guidance, currently defined as "
+        "non-positive amplitudes",
     )
 
     def __post_init__(self):
