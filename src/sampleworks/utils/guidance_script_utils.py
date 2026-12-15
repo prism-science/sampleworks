@@ -42,7 +42,6 @@ from sampleworks.core.scalers.step_scalers import (
     NoScalingScaler,
 )
 from sampleworks.eval.occupancy_utils import (
-    extract_protein_and_occupancy,
     rcsb_id_from_protein_name,
 )
 from sampleworks.utils.atom_array_utils import parse_structure
@@ -1159,13 +1158,15 @@ def _write_job_metadata(
     (``3T94_1.0occA``). ``protein`` records the RCSB id parsed from it, so evaluation can match
     protein configurations keyed by id, and ``protein_name`` keeps the full name. Names that
     are not an RCSB id plus occupancy tokens are recorded unchanged in both keys.
+    ``altloc_occupancies`` is recorded from ``args.altloc_occupancies``, as a JSON object or
+    ``null`` when not given, and never parsed from the protein name.
     """
     metadata = args.as_dict()
     metadata.update(job_result.as_dict())
+    # as_dict() writes the occupancies as a string for the CIF.
+    # Evaluation reads them as a JSON object.
+    metadata["altloc_occupancies"] = args.altloc_occupancies
     protein_name = str(args.protein)
-    _, altloc_occupancies = extract_protein_and_occupancy(protein_name)
-    if altloc_occupancies:
-        metadata["altloc_occupancies"] = altloc_occupancies
     metadata["protein"] = rcsb_id_from_protein_name(protein_name) or protein_name
     metadata["protein_name"] = protein_name
     output_dir = Path(output_dir)
@@ -1210,6 +1211,7 @@ def get_job_result(
         log_path=args.log_path or os.path.join(args.output_dir, "run.log"),
         output_dir=args.output_dir,
         loss_type=args.loss_type,
+        altloc_occupancies=args.altloc_occupancies,
     )
     return result
 

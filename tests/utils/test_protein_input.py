@@ -96,6 +96,41 @@ class TestDepositCifColumn:
             ProteinInput.from_csv(csv_path)
 
 
+class TestAltlocOccupanciesColumn:
+    def test_is_optional(self, inputs_dir):
+        csv_path = write_csv(inputs_dir, HEADER, "1ABC,s.cif,d.ccp4,1.8")
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies is None
+
+    def test_an_empty_cell_means_no_occupancies(self, inputs_dir):
+        csv_path = write_csv(inputs_dir, f"{HEADER},altloc_occupancies", "1ABC,s.cif,d.ccp4,1.8,")
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies is None
+
+    def test_is_read_whatever_the_protein_is_named(self, inputs_dir):
+        csv_path = write_csv(
+            inputs_dir,
+            f"{HEADER},altloc_occupancies",
+            "lysozyme,s.cif,d.ccp4,1.8,0.25occA_0.75occB",
+        )
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies == {"A": 0.25, "B": 0.75}
+
+    def test_rejects_an_invalid_cell_naming_the_row(self, inputs_dir):
+        csv_path = write_csv(
+            inputs_dir, f"{HEADER},altloc_occupancies", "1ABC,s.cif,d.ccp4,1.8,A=0.5"
+        )
+
+        with pytest.raises(ValueError, match="Row 2: protein '1ABC'"):
+            ProteinInput.from_csv(csv_path)
+
+
 class TestLossOptionColumns:
     def test_density_columns_become_typed_loss_options(self, inputs_dir):
         csv_path = write_csv(inputs_dir, HEADER, "1ABC,s.cif,d.ccp4,1.8")
