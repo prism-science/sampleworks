@@ -191,7 +191,7 @@ Every metric table has the IDs listed in the metric ID table (a list of `altloc_
 | `tortoize_residues` | `tortoize` | `strandID` (the author chain), `insCode` (the insertion code), `ss_type` (the secondary structure that tortoize assigns to the residue), `ramachandran_z_score`, `torsion_z_score`. The residue columns `asymID`, `compID` and `seqID` identify the row. They are empty only in the `error` row that an ensemble member gets when tortoize fails on its CIF file. |
 | `tortoize_protein_stats` | `tortoize` | `ramachandran_z_score`, `ramachandran_jackknife_sd`, `torsion_z_score`, `torsion_jackknife_sd` |
 | `training_cluster` | `count_cluster_within_rmsd.py` | `n_assigned` (a JSON dictionary from `altloc_id` to the number of members assigned to it), `n_cluster_evaluated`, `n_unassigned`, `n_selected_resids_missing_in_reference` |
-| `altloc_classification` | `classify_altloc_regions` | `change_class` |
+| `altloc_classification` | `classify_altloc_regions` | `change_class`, `score` (what we use to determine which loop class the segment is in), `pair_scores` (a JSON dictionary mapping a pair of altlocs, such as `A-B`, to its loop score), `n_backbone_altloc_residues` |
 | `reference_occupancy` | every job that scores against a reference | `occupancy` |
 
 ### Occupancies
@@ -212,7 +212,7 @@ Every analysis job writes one `manifest.json` into its export folder, next to th
 gs1/analysis/rscc/            written by the rscc analysis job
   manifest.json               lists the tables below and defines the rscc metric
   rscc.csv                    the metric table
-  trials.jsonl                shared tables, rebuilt by every job
+  trials.jsonl                shared tables, rebuilt by every job that scores trials
   trial_inputs.csv
   trial_outputs.csv
   evaluations.jsonl
@@ -444,6 +444,9 @@ Each column’s type is written down here and in the export’s `manifest.json`.
 | `altloc_classification` | `status` | string |
 | `altloc_classification` | `reason` | string |
 | `altloc_classification` | `change_class` | string |
+| `altloc_classification` | `score` | float64 |
+| `altloc_classification` | `pair_scores` | JSON dictionary |
+| `altloc_classification` | `n_backbone_altloc_residues` | int64 |
 | `reference_occupancy` | `reference_id` | string |
 | `reference_occupancy` | `selection_id` | string |
 | `reference_occupancy` | `altloc_id` | string |

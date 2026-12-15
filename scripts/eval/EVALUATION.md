@@ -333,6 +333,36 @@ selection and reference altloc:
 
 Rows are `error` when the calculation fails, and `skipped` in the same cases as the LDDT rows above.
 
+### `classify_altloc_regions.py`
+This script classifies each altloc selection of a structure file as `side_chain_only`, `small_loop`,
+`large_loop` or `domain_shift`. The selections come from the CSV file written by
+`find_altloc_selections.py`, passed to `--input-csv`. The docstring of the script explains how each
+class is decided. The script does not score trials, so its export has no `trials`, `trial_inputs`
+and `trial_outputs` tables, and its rows have no `output_id`.
+
+This script writes one metric table, `altloc_classification.csv`. It contains one row per selection:
+
+| column                     | description                                                              | example value |
+|----------------------------|--------------------------------------------------------------------------|---------------|
+| evaluation_id              | the run of this script and its settings, a row of `evaluations.jsonl`    |               |
+| selection_id               | the selection and its structure file, a row of `selections.csv`          |               |
+| status                     | `success`, `error`, `undefined` or `skipped`                             | success       |
+| reason                     | why the status is not `success`                                          |               |
+| change_class               | the class of the selection                                               | small_loop    |
+| score                      | the loop score, for `small_loop` and `large_loop`                        | 0.81          |
+| pair_scores                | the loop score of each pair of altlocs, as a JSON dictionary             | {"A-B": 0.81} |
+| n_backbone_altloc_residues | the number of residues in the selection whose backbone atoms have altlocs | 4             |
+
+A row is `skipped`, and an error is logged, when:
+- the structure file does not exist. The file gets a single row, with no `selection_id`.
+- the structure has fewer than two altlocs or models.
+- the selection matches no atoms, or matches atoms in more than one chain.
+- the selection is the union of the other altloc selections, which `find_altloc_selections.py` adds
+  at the end of the selection file.
+
+A row is `undefined` when the loop score cannot be computed for any pair of altlocs. A row is `error`
+when the selection cannot be read.
+
 # Reading exports
 The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md). Read every CSV table as text and
 convert the value columns afterwards. For example, a function like `read_table` below works for both
