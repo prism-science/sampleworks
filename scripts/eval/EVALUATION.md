@@ -169,10 +169,21 @@ model of the CIF file also has `ensemble_member`, the number of the model in the
 
 ### `run_and_process_tortoize.py`
 Uses the PDB-REDO tortoize program to compute backbone and sidechain dihedral angle outliers.
-It produces two files in `--output-dir`:
-- `tortoize_residues.csv`, detailed information about the each residue's backbone (ramachandran) and
-sidechain (\chi_1, \chi_2) angle z-scores. See PDB-REDO tortoize documentation for more details.
-- `tortoize_protein_stats.csv` Protein-level aggregations of the tortoize results.
+It writes two metric tables:
+- `tortoize_residues.csv`, one row per residue per model per CIF file, with backbone
+(ramachandran) and sidechain (\chi_1, \chi_2) angle z-scores. See PDB-REDO tortoize documentation
+for more details.
+- `tortoize_protein_stats.csv`, one row per model per CIF file, with protein-level aggregations of the
+tortoize results.
+
+A residue is named by `asymID`, `compID` and `seqID` as recorded by tortoize. A `success` row also
+has the author chain (`strandID`), the insertion code (`insCode`) and the secondary structure that
+tortoize assigns to the residue (`ss_type`).
+
+A row is `success` when tortoize reports at least one of the two z-scores. The other z-score is left
+empty, for example the torsion z-score of a glycine. A row is `undefined` when tortoize reports
+neither z-score. If tortoize fails on a CIF file, each model in the file gets one `error` row in each
+table.
 
 ### `run_and_process_phenix_clashscore.py`
 Uses the phenix.clashscore program to compute the clashscore of the protein. It produces a single
