@@ -24,6 +24,7 @@ from sampleworks.utils.deposit_ids import (
     annotate_deposit_ids,
     Deposit,
     DEPOSIT_LABEL_ANNOTATIONS,
+    DepositMismatchError,
     place_in_deposit,
     set_deposited_structure,
 )
@@ -1261,3 +1262,64 @@ def test_loaded_guidance_input_is_placed_by_the_author_ids_its_file_records(reso
     np.testing.assert_array_equal(placed.res_id, np.asarray(polymer.auth_seq_id).astype(int))
     np.testing.assert_array_equal(placed.deposit_label_asym_id, polymer.chain_id)
     np.testing.assert_array_equal(placed.deposit_label_seq_id, polymer.res_id.astype(str))
+
+
+def _modelled_residues_only(reference: CIFFile, dense_author_numbers: bool = False) -> CIFFile:
+    """Rewrite a single-chain deposit the way PDB-REDO and phenix.refine write their output.
+
+    ``entity_poly_seq`` and ``pdbx_poly_seq_scheme`` keep only the modelled residues, and the
+    label sequence numbers run 1..n over them. Author numbers keep their gaps unless
+    ``dense_author_numbers``.
+
+    Side effect: ``reference`` is modified in place and returned.
+    """
+    block = reference.block
+    scheme = {name: column.as_array(str) for name, column in block["pdbx_poly_seq_scheme"].items()}
+    poly_seq = {name: column.as_array(str) for name, column in block["entity_poly_seq"].items()}
+    modelled = np.isin(scheme["pdb_seq_num"], block["atom_site"]["auth_seq_id"].as_array(str))
+    dense = np.arange(1, modelled.sum() + 1).astype(str)
+    scheme = {name: values[modelled] for name, values in scheme.items()}
+    scheme["seq_id"] = scheme["ndb_seq_num"] = dense
+    if dense_author_numbers:
+        scheme["pdb_seq_num"] = scheme["auth_seq_num"] = dense
+    block["pdbx_poly_seq_scheme"] = CIFCategory(scheme)
+    block["entity_poly_seq"] = CIFCategory(
+        {**{name: values[modelled] for name, values in poly_seq.items()}, "num": dense}
+    )
+    return reference
+
+
+def test_with_sequences_restores_the_positions_a_refinement_output_leaves_out(
+    resources_dir: Path, seq_5i09_deposited: str
+):
+    """Extending a modelled-residues-only 5I09 deposit gives back the full deposited sequence.
+
+    The deposit lists 386 residues, 20 of them unmodelled (both termini and two loops). With
+    those rows removed and the label numbers closed up, the full sequence and the author
+    numbers must put every residue back at its deposited label and author number.
+    """
+    path = resources_dir / "5I09" / "5I09_prediction.cif"
+    deposited = Deposit.from_cif(CIFFile.read(str(path)))
+    modelled_only = Deposit.from_cif(_modelled_residues_only(CIFFile.read(str(path))))
+    assert len(modelled_only.scheme) == 366
+
+    extended = modelled_only.with_sequences({"A": seq_5i09_deposited})
+
+    assert extended.scheme == deposited.scheme
+    for column in ("num", "mon_id"):
+        np.testing.assert_array_equal(
+            extended.block["entity_poly_seq"][column].as_array(str),
+            deposited.block["entity_poly_seq"][column].as_array(str),
+        )
+    assert deposited.with_sequences({"A": seq_5i09_deposited}) is deposited
+
+
+def test_with_sequences_rejects_a_deposit_whose_author_numbers_leave_no_room(
+    resources_dir: Path, seq_5i09_deposited: str
+):
+    """Author numbers without gaps cannot say where the loops are, or number their residues."""
+    reference = CIFFile.read(str(resources_dir / "5I09" / "5I09_prediction.cif"))
+    modelled_only = Deposit.from_cif(_modelled_residues_only(reference, dense_author_numbers=True))
+
+    with pytest.raises(DepositMismatchError):
+        modelled_only.with_sequences({"A": seq_5i09_deposited})
