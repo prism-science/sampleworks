@@ -58,7 +58,7 @@ _ID_COLUMNS = {
     "evaluations": "evaluation_id",
     "files": "file_id",
 }
-_OPTIONAL_TABLES = ("selections", "references")
+_OPTIONAL_TABLES = ("trials", "trial_inputs", "trial_outputs", "selections", "references")
 # Columns of any table that hold IDs of the ``files`` table. ``experiment_file_ids`` is a list.
 _FILE_ID_COLUMNS = ("file_id", "checkpoint_file_id", "structure_file_id", "experiment_file_ids")
 _CSV_COLUMNS = {
@@ -641,7 +641,7 @@ def write_export(
             }
         ],
     }
-    # A job that uses no selections or no references does not write the empty table.
+    # A job that uses no trials, no selections or no references does not write the empty table.
     tables = {name: rows for name, rows in tables.items() if rows or name not in _OPTIONAL_TABLES}
     tables |= {metric.name: list(metric.rows) for metric in metrics}
     columns = {**_CSV_COLUMNS, **{metric.name: metric.columns for metric in metrics}}

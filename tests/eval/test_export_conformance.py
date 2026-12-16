@@ -3,12 +3,15 @@
 A script is added to ``PORTED_SCRIPTS`` when it is ported to ``write_export``.
 """
 
+import argparse
 import re
 import shutil
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
+from tests.eval.conftest import _REAL_CIF
 from tests.eval.export_reading import JSONL_TABLES, read_table
 from tests.script_loader import load_script
 
@@ -27,6 +30,7 @@ PORTED_SCRIPTS = {
     },
     "run_and_process_tortoize.py": {"tortoize_residues", "tortoize_protein_stats"},
     "run_and_process_phenix_clashscore.py": {"clashscore"},
+    "classify_altloc_regions.py": {"altloc_classification"},
 }
 # Tables that a job writes only if it uses selections and references.
 REFERENCE_TABLES = {"selections", "references", "reference_occupancy"}
@@ -60,7 +64,7 @@ def documented_columns() -> dict[str, set[str]]:
 
 @pytest.mark.slow
 @pytest.mark.parametrize("script_name", sorted(PORTED_SCRIPTS))
-def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_factory):
+def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_factory, tmp_path):
     if script_name == "lddt_evaluation_script.py":
         pytest.importorskip("sklearn", reason="scikit-learn not installed")
     if script_name == "bond_geometry_eval.py":
@@ -73,13 +77,28 @@ def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_
     ):
         pytest.skip("phenix is not installed")
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1)
+    expected_shared = SHARED_TABLES
+    if script_name in SCRIPTS_WITHOUT_REFERENCES:
+        expected_shared = SHARED_TABLES - REFERENCE_TABLES
+    if script_name == "classify_altloc_regions.py":
+        # This job classifies the selections of a structure file, not the trials.
+        expected_shared = {"files", "selections", "evaluations"}
+        input_csv = tmp_path / "altloc_selections.csv"
+        selections = pd.read_csv(fx.protein_configs_csv).assign(structure=str(_REAL_CIF))
+        selections.to_csv(input_csv, index=False)
+        fx = argparse.Namespace(
+            input_csv=input_csv,
+            cif_root=None,
+            output_dir=fx.output_dir,
+            strict=True,
+            domain_shift_min_span=50,
+            loop_score_metric="lddt",
+            loop_score_threshold=None,
+        )
 
     load_script(_EVAL_SCRIPTS / script_name).main(fx)
 
     written_tables = {path.stem for path in fx.output_dir.iterdir()} - {"manifest"}
-    expected_shared = SHARED_TABLES
-    if script_name in SCRIPTS_WITHOUT_REFERENCES:
-        expected_shared = SHARED_TABLES - REFERENCE_TABLES
     assert written_tables == expected_shared | PORTED_SCRIPTS[script_name]
     documented = documented_columns()
     for table in written_tables:
