@@ -122,7 +122,7 @@ def process_trial_with_selection(
     and the frame order produced by ``build_reference_frames``.
     """
     logger.debug(f"Evaluating selection {selection_string} for protein {protein_config.protein}")
-    result: dict[str, str | float | list[float]] = trial.__dict__.copy()
+    result: dict[str, str | float | list[float]] = trial.to_row()
     result["selection"] = selection_string
 
     predicted_atom_array_stack = ensure_atom_array_stack(
@@ -187,7 +187,7 @@ def main(args: argparse.Namespace):
                     f"Skipping {trial.protein_name}: no reference structure available "
                     f"for selection '{sel}'."
                 )
-                trial_copy = trial.__dict__.copy()
+                trial_copy = trial.to_row()
                 trial_copy["selection"] = sel
                 trial_copy["min_rmsd_to_A"] = np.nan
                 trial_copy["min_rmsd_to_B"] = np.nan

@@ -38,7 +38,7 @@ with these columns:
 - `structure`, the reference structure used for comparisons/alignments in each script.
 - `experiment_files`, the experimental data files (e.g. a density map or an MTZ file), as a JSON
   list of paths, e.g. `["/data/1vme.ccp4", "/data/1vme.mtz"]`. This is a JSON list even for one file. RSCC
-  uses the first density map in the list.
+  is computed against each density map (`.map, .mrc, .ccp4`) in the list.
 - `resolution`, map resolution in Å.
 - `altloc_occupancies`, the occupancies used to generate a synthetic map, as JSON. The grid search
   takes these from the trial's `altloc_occupancies` input (see below).
@@ -156,6 +156,13 @@ and `find_max_rmsd_subsegment.py` scripts.
 ## Evaluation scripts you can run.
 All evaluation scripts are in the `scripts/eval` directory.
 
+Each script below writes an export to `--output-dir`. See [DATA_CONTRACT.md](DATA_CONTRACT.md) for
+the tables and their columns, and [Reading exports](#reading-exports) below. The sections below
+describe the metric tables of each script.
+
+Every metric row has the `output_id` of the CIF file (a row of `trial_outputs.csv`). A row about one
+model of the CIF file also has `ensemble_member`, the number of the model in the CIF file.
+
 ### `run_and_process_tortoize.py`
 Uses the PDB-REDO tortoize program to compute backbone and sidechain dihedral angle outliers.
 It produces two files in `--output-dir`:
@@ -190,26 +197,37 @@ in the `experiment_files` column of `references.csv`. The code takes values from
 within 2Å of the selected atoms' centers. It automatically aligns the maps to the reference
 structure (the `structure` column of `references.csv`).
 
-The output file, `rscc_results.csv`, contains one row per selection per output CIF. The `value`
-column of the table below shows an example row.
+The selected atoms are taken from every reference structure listed in `references.csv` as the
+same RCSB id (the `protein` column) and including every altloc or model that contains that atom. If two protein names with the
+same RCSB id list different reference structures, their trials share one set of voxels that
+covers the atoms of both structures. In edge cases it is possible that the RSCC of a trial depends on which other trials
+are evaluated in the same run, if the different reference structures for a given RCSB id in a set of trials are different from another set of trials. For our general use cases we do not use different reference structures for the same RCSB id, so just listing this here for completeness.
 
-| column               | description                                                                        | value                                                                                                                   |
-|----------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-| protein              | an RCSB id                                                                         | 6dur                                                                                                                    |
-| altloc_occupancies  | the reference altloc occupancies of the trial (see above)                          | {'A': 1.0}                                                                                                              |
-| model                | the model used for generation                                                      | boltz2                                                                                                                  |
-| method               | (Boltz-2 only)                                                                     | MD                                                                                                                      |
-| scaler               | the trajectory scaler                                                              | pure_guidance                                                                                                           |
-| ensemble_size        | The number of output models in the `refined_cif_path`                              | 8                                                                                                                       |
-| guidance_weight      |                                                                                    | 0.1                                                                                                                     |
-| gd_steps             | Deprecated.                                                                        | N/A                                                                                                                     |
-| trial_dir            | the output directory used in generation                                            | /data/sampleworks-exp/occ_sweep/grid_search_results/6DUR_1.0occA/boltz2_MD/pure_guidance/ens8_gw0.1                     |
-| refined_cif_path     | the exact CIF file containing generated models                                     | /data/sampleworks-exp/occ_sweep/grid_search_results/6DUR_1.0occA/boltz2_MD/pure_guidance/ens8_gw0.1/refined.cif         |
-| protein_name         | the name of the protein provided to the grid search                               | 6DUR_1.0occA                                                                                                            |
-| rscc                 | the real-space electron density for the voxels around selected atoms               | 0.16054469603483204                                                                                                     |
-| base_map_path        | The path to the reference/target electron density map used for guidance            | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40_occ_sweeps/processed/6DUR/6DUR_uniform_1.00A.ccp4               |
-| error                | Any error, if the calculation cannot be completed                                  |                                                                                                                         |
-| selection            | The selection string that was used, described above.                               | chain A and resi 13-46                                                                                                  |
+The metric table, `rscc.csv`, contains one row per output CIF and selection:
+
+| column        | description                                                                  | value   |
+|---------------|------------------------------------------------------------------------------|---------|
+| evaluation_id | the run of this script and its settings, a row of `evaluations.jsonl`        |         |
+| output_id     | the output CIF, a row of `trial_outputs.csv`                                 |         |
+| selection_id  | the selection of the reference structure, a row of `selections.csv`          |         |
+| reference_id  | the reference structure and its experimental data files, a row of `references.jsonl` |  |
+| status        | `success`, `error` or `skipped`                                              | success |
+| reason        | why the status is not `success`                                              |         |
+| rscc          | the real-space correlation coefficient for the voxels around selected atoms  | 0.1605  |
+
+If `references.csv` lists several density maps for the protein, `rscc` is a JSON dictionary with
+one value per map. Each key is the `file_id` of the map in `files.csv`, e.g.
+`{"3b5d...": 0.1605, "9f2c...": 0.1432}`. A map is left out of the dictionary and an error is
+logged if its calculation fails.
+
+A row is `error` when the calculation fails for every density map. A row is `skipped`, and an
+error is logged, when:
+- no density map is listed for the trial.
+- an experimental data file listed for the trial does not exist. The row has no `reference_id`,
+  because ID is a file hash.
+- the selection doesn't contain any atoms in the reference structure.
+- no reference structure is listed for the trial, or it does not exist. The trial gets a single
+  row, with no `selection_id` and no `reference_id`.
 
 
 ### `lddt_evaluation_script.py`

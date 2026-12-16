@@ -3,16 +3,17 @@
 from pathlib import Path
 
 import pytest
-from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial, TrialList
+from sampleworks.eval.eval_dataclasses import ProteinConfig, Reference, Trial, TrialList
 
 
 @pytest.fixture
 def trial(tmp_path: Path) -> Trial:
     """Minimal valid Trial, mirroring what load_trials produces."""
     return Trial(
+        output_id="o1",
         trial_id="t1",
         protein="1vme",
-        altloc_occupancies={"A": 1},
+        reference=Reference(structure=None, settings={"occupancies": {"A": 1}}),
         model="boltz2",
         method="MD",
         scaler="pure_guidance",
@@ -41,9 +42,9 @@ class TestTrial:
     def test_nullable_params_accept_none(self, tmp_path: Path):
         """method, guidance_weight, gd_steps can be None (e.g. protenix / pure_guidance trials)."""
         t = Trial(
+            output_id="o1",
             trial_id="t2",
             protein="6b8x",
-            altloc_occupancies={"A": 0.3, "B": 0.7},
             model="protenix",
             method=None,
             scaler="pure_guidance",
@@ -59,13 +60,12 @@ class TestTrial:
         assert t.gd_steps is None
 
     def test_dict_copy_contains_all_fields(self, trial: Trial):
-        """trial.__dict__.copy() — the pattern used in rscc and lddt scripts to seed result rows —
+        """trial.to_row() — the pattern used in the lddt and rmsd scripts to seed result rows —
         contains all expected keys."""
-        d = trial.__dict__.copy()
+        d = trial.to_row()
         expected_keys = {
             "trial_id",
             "protein",
-            "altloc_occupancies",
             "model",
             "method",
             "scaler",
@@ -77,15 +77,16 @@ class TestTrial:
             "protein_name",
             "reference_structure_path",
             "experiment_files",
-            "density_path",
+            "output_id",
             "resolution",
+            "altloc_occupancies",
             "loss_type",
         }
         assert expected_keys == set(d.keys())
 
     def test_dict_copy_can_be_extended(self, trial: Trial):
         """Scripts add keys like 'selection' and 'rscc' to the dict copy."""
-        d = trial.__dict__.copy()
+        d = trial.to_row()
         d["selection"] = "chain A and resi 1-10"
         d["rscc"] = 0.95
         assert not hasattr(trial, "selection")

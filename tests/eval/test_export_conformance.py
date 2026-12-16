@@ -1,0 +1,57 @@
+"""Each ported eval script writes an export that follows ``scripts/eval/DATA_CONTRACT.md``.
+
+A script is added to ``PORTED_SCRIPTS`` when it is ported to ``write_export``.
+"""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from tests.eval.export_reading import JSONL_TABLES, read_table
+from tests.script_loader import load_script
+
+
+_EVAL_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "eval"
+# Script file of each ported analysis job, and the metric tables that it writes.
+PORTED_SCRIPTS = {"rscc_grid_search_script.py": {"rscc"}}
+# Tables that every export of a job with trials, selections and references holds.
+SHARED_TABLES = {
+    "trials",
+    "trial_inputs",
+    "trial_outputs",
+    "files",
+    "selections",
+    "references",
+    "evaluations",
+    "reference_occupancy",
+}
+
+
+def documented_columns() -> dict[str, set[str]]:
+    """Read the columns of each table from the column types table of the contract."""
+    contract = (_EVAL_SCRIPTS / "DATA_CONTRACT.md").read_text()
+    columns: dict[str, set[str]] = {}
+    for table, column in re.findall(r"^\| `(\w+)` \| `?(\w+)`? \| ", contract, re.MULTILINE):
+        columns.setdefault(table, set()).add(column)
+    return columns
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("script_name", sorted(PORTED_SCRIPTS))
+def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_factory):
+    fx = rscc_fixture_factory(n_groups=1, trials_per_group=1)
+
+    load_script(_EVAL_SCRIPTS / script_name).main(fx)
+
+    written_tables = {path.stem for path in fx.output_dir.iterdir()} - {"manifest"}
+    assert written_tables == SHARED_TABLES | PORTED_SCRIPTS[script_name]
+    documented = documented_columns()
+    for table in written_tables:
+        rows = read_table(fx.output_dir, table)
+        assert len(rows) > 0, f"{table} is empty"
+        # A JSON Lines table leaves out the keys that have no value.
+        if table in JSONL_TABLES:
+            assert set(rows.columns) <= documented[table], table
+        else:
+            assert set(rows.columns) == documented[table], table
