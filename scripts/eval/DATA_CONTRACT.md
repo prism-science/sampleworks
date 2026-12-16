@@ -2,7 +2,7 @@
 
 Contract version: 1.
 
-This document is the contract from [RFC 0001](https://rfcs.sampleworks.dev/rfc/0001), which has the reasoning behind it, along with [adding a metric](https://rfcs.sampleworks.dev/rfc/0001#adding-a-metric) and [when a metric needs a new ID](https://rfcs.sampleworks.dev/rfc/0001#when-a-metric-needs-a-new-id). This contract is how we expect exports to be written and read. Extra columns are allowed, and no code enforces the contract by default. With `--strict`, an analysis job fails when its export breaks the contract.
+This document is the contract from [RFC 0001](https://rfcs.sampleworks.dev/rfc/0001), which has the reasoning behind it, along with [adding a metric](https://rfcs.sampleworks.dev/rfc/0001#adding-a-metric) and [when a metric needs a new ID](https://rfcs.sampleworks.dev/rfc/0001#when-a-metric-needs-a-new-id). To add a metric, follow the steps in `.agents/skills/add-a-metric/SKILL.md`. This contract is how we expect exports to be written and read. Extra columns are allowed, and no code enforces the contract by default. With `--strict`, an analysis job fails when its export breaks the contract.
 
 ## The contract
 
