@@ -4,14 +4,12 @@
 For each (trial, selection), compute the minimum
 all-atom RMSD over the ensemble to each reference altloc (A and B).
 
-Writes ``min_altloc_rmsd_results.csv`` under ``--grid-search-results-path``,
+Writes ``min_altloc_rmsd_results.csv`` under ``--output-dir``,
 mirroring the output layout of ``lddt_evaluation_script.py`` and
 ``rscc_grid_search_script.py``.
 """
 
 import argparse
-import itertools
-import traceback
 
 import numpy as np
 import pandas as pd
@@ -22,14 +20,13 @@ from joblib import delayed, Parallel
 from loguru import logger
 from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
 from sampleworks.eval.grid_search_eval_utils import (
-    build_reference_frames,
+    load_reference_conformers,
     parse_eval_args,
     setup_evaluation_parameters,
     translate_selection,
 )
 from sampleworks.metrics.rmsd import AllAtomRMSD
 from sampleworks.utils.atom_array_utils import use_author_numbering
-from sampleworks.utils.structure_utils import get_reference_atomarraystack
 
 
 def compute_cross_segment_rmsds(
@@ -148,42 +145,12 @@ def process_trial_with_selection(
         float(np.nanmin(segment_rmsd_matrix[1])) if segment_rmsd_matrix.shape[0] >= 2 else np.nan
     )
 
-    logger.info(f"Successfully processed {trial.protein_dir_name} w/ selection {selection_string}")
+    logger.info(f"Successfully processed {trial.protein_name} w/ selection {selection_string}")
     return result
 
 
 def main(args: argparse.Namespace):
     all_trials, protein_configs = setup_evaluation_parameters(args)
-
-    logger.info("Pre-loading reference structures for each protein for altloc extraction")
-    reference_atom_arrays: dict[tuple[str, tuple], dict[str, AtomArrayStack]] = {}
-    for protein_key, protein_config in protein_configs.items():
-        for occ, sel in itertools.product(args.occupancies, protein_config.selection):
-            altloc_occ = {"A": occ, "B": 1.0 - occ}
-            occ_key = tuple(sorted((k, v) for k, v in altloc_occ.items() if abs(v) > 1e-6))
-            ref_path, reference_proteins = get_reference_atomarraystack(protein_config, altloc_occ)
-            if reference_proteins is None:
-                logger.warning(
-                    f"Could not find ref structure for {protein_key} and occupancies {altloc_occ}"
-                )
-                continue
-            try:
-                logger.info(
-                    f"Loaded ref structure for {protein_key} "
-                    f"and occupancies {altloc_occ}: {ref_path}"
-                )
-                reference_protein_stack = build_reference_frames(
-                    reference_proteins, translate_selection(sel)
-                )
-                if (protein_key, occ_key) not in reference_atom_arrays:
-                    reference_atom_arrays[(protein_key, occ_key)] = {}
-                reference_atom_arrays[(protein_key, occ_key)][sel] = reference_protein_stack
-            except Exception as e:
-                logger.error(
-                    f"Error loading ref structure for {protein_key} "
-                    f"and occupancies {altloc_occ}: {e}"
-                )
-                logger.error(f"  Traceback: {traceback.format_exc()}")
 
     # Single pass through all trials matching the LDDT script's
     # filtered_trials / null_results pattern.
@@ -207,27 +174,18 @@ def main(args: argparse.Namespace):
                 f"sure you loaded your protein configs with ProteinConfig.from_csv()."
             )
 
-        atom_array_key = (protein, trial.occ_key)
-        if atom_array_key not in reference_atom_arrays:
-            logger.warning(
-                f"Skipping {trial.protein_dir_name}: no reference atom array stack available "
-                f"for {trial.protein} and occupancies {trial.altloc_occupancies}."
-            )
-            for sel in protein_config.selection:
-                trial_copy = trial.__dict__.copy()
-                trial_copy["selection"] = sel
-                trial_copy["min_rmsd_to_A"] = np.nan
-                trial_copy["min_rmsd_to_B"] = np.nan
-                null_results.append(trial_copy)
-            continue
+        reference_structure_path = trial.reference_structure_path
+        protein_reference_atom_arrays = (
+            load_reference_conformers(reference_structure_path, tuple(protein_config.selection))
+            if reference_structure_path is not None
+            else {}
+        )
 
-        protein_reference_atom_arrays = reference_atom_arrays[atom_array_key]
         for sel in protein_config.selection:
             if sel not in protein_reference_atom_arrays:
                 logger.warning(
-                    f"Skipping {trial.protein_dir_name}: no reference atom array stack available "
-                    f"for {trial.protein} and occupancies {trial.altloc_occupancies}, "
-                    f"selection '{sel}'."
+                    f"Skipping {trial.protein_name}: no reference structure available "
+                    f"for selection '{sel}'."
                 )
                 trial_copy = trial.__dict__.copy()
                 trial_copy["selection"] = sel
@@ -247,7 +205,7 @@ def main(args: argparse.Namespace):
     )
 
     df = pd.DataFrame(null_results + all_results)
-    df.to_csv(args.grid_search_results_path / "min_altloc_rmsd_results.csv", index=False)
+    df.to_csv(args.output_dir / "min_altloc_rmsd_results.csv", index=False)
 
 
 if __name__ == "__main__":

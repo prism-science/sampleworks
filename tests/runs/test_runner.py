@@ -275,7 +275,7 @@ def test_dry_run_does_not_create_directories(
 
 
 def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Build analysis eval and preparation commands.
+    """Build analysis eval commands.
 
     Returns
     -------
@@ -297,33 +297,10 @@ def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.Monk
         preset_dir_env_var="SAMPLEWORKS_ANALYSES_DIR",
     )
 
-    pre_invocations = runner.build_pre_invocations(preset, results_dir=Path("/analysis-logs"))
     invocations = runner.build_invocations(preset, results_dir=Path("/analysis-logs"))
-    patch = pre_invocations[0]
     rscc = invocations[0]
 
-    assert patch.job.name == "patch_outputs"
-    assert patch.env["CUDA_VISIBLE_DEVICES"] == "none"
-    assert patch.argv[:6] == [
-        "pixi",
-        "run",
-        "-e",
-        "analysis",
-        "python",
-        str(repo_root / "scripts/patch_output_cif_files.py"),
-    ]
-    patch_args = _argv_to_dict(patch.argv[6:])
-    assert patch_args["--input-dir"] == "/grid/results"
-    assert patch_args["--grid-search-input-dir"] == "/grid/inputs"
-    assert patch_args["--cif-pattern"] == "refined.cif"
-    assert patch_args["--rcsb-pattern"] == "/grid/results/(pdb_[A-Za-z0-9]{8}|[0-9][A-Za-z0-9]{3})"
-    assert patch_args["--input-pdb-pattern"] == (
-        "processed/{pdb_id}/{pdb_id}_single_001_density_input.cif"
-    )
-    assert patch_args["--depth"] == "4"
-    assert "--target-filename" not in patch_args
-    assert "--protein-configs-csv" not in patch_args
-
+    assert preset.pre_jobs == []
     assert rscc.job.name == "rscc"
     assert rscc.env["CUDA_VISIBLE_DEVICES"] == "0"
     assert rscc.argv[:6] == [
@@ -334,18 +311,12 @@ def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.Monk
         "python",
         str(repo_root / "scripts/eval/rscc_grid_search_script.py"),
     ]
-    assert "--output-dir" not in rscc.argv
     assert rscc.output_dir == Path("/analysis-logs/analysis/rscc")
-    assert rscc.argv[rscc.argv.index("--grid-search-results-path") + 1] == "/grid/results"
-    assert rscc.argv[rscc.argv.index("--grid-search-inputs-path") + 1] == "/grid/inputs"
-    assert rscc.argv[rscc.argv.index("--depth") + 1] == "4"
-    occupancy_index = rscc.argv.index("--occupancies")
-    assert rscc.argv[occupancy_index + 1 : occupancy_index + 6] == [
-        "0.0",
-        "0.25",
-        "0.5",
-        "0.75",
-        "1.0",
+    assert rscc.argv[rscc.argv.index("--output-dir") + 1] == "/analysis-logs/analysis/rscc"
+    results_index = rscc.argv.index("--results-json")
+    assert rscc.argv[results_index + 1 : results_index + 3] == [
+        "/grid/results/results.json",
+        "/grid/results/*/results.json",
     ]
 
 

@@ -234,18 +234,14 @@ def main(args: argparse.Namespace):
                 }
             )
 
-    grid_search_dir = args.grid_search_results_path
-    pd.concat(all_bond_length_outliers).to_csv(
-        grid_search_dir / "bond_length_outliers.csv", index=False
-    )
-    pd.concat(all_bond_angle_outliers).to_csv(
-        grid_search_dir / "bond_angle_outliers.csv", index=False
-    )
+    output_dir = args.output_dir
+    pd.concat(all_bond_length_outliers).to_csv(output_dir / "bond_length_outliers.csv", index=False)
+    pd.concat(all_bond_angle_outliers).to_csv(output_dir / "bond_angle_outliers.csv", index=False)
     pd.DataFrame(all_bond_length_violation_fractions).to_csv(
-        grid_search_dir / "bond_length_violation_fractions.csv", index=False
+        output_dir / "bond_length_violation_fractions.csv", index=False
     )
     pd.DataFrame(all_bond_angle_violation_fractions).to_csv(
-        grid_search_dir / "bond_angle_violation_fractions.csv", index=False
+        output_dir / "bond_angle_violation_fractions.csv", index=False
     )
 
 

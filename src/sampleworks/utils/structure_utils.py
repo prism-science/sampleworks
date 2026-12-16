@@ -12,7 +12,6 @@ from biotite.structure import AtomArray, AtomArrayStack, from_template
 from loguru import logger
 
 from sampleworks.core.losses.protocol import LossInputs
-from sampleworks.eval.eval_dataclasses import ProteinConfig
 from sampleworks.models.protocol import GenerativeModelInput
 from sampleworks.utils import atom_array_utils
 from sampleworks.utils.atom_array_utils import (
@@ -514,31 +513,21 @@ def canonicalize_mixed_altloc_residues(
     return out[keep]
 
 
-def get_reference_atomarraystack(
-    protein_config: ProteinConfig, altloc_occupancies: dict[str, float]
-) -> tuple[Path | str | None, AtomArrayStack | None]:
-    """Load a reference structure for the given altloc occupancies.
+def get_reference_atomarraystack(ref_path: Path | str) -> AtomArrayStack:
+    """Load a reference structure.
 
     Parameters
     ----------
-    protein_config : ProteinConfig
-        Configuration for the protein.
-    altloc_occupancies : dict[str, float]
-        Mapping of altloc labels to occupancy values,
-        e.g. ``{"A": 0.5, "B": 0.5}``.
+    ref_path : Path | str
+        Structure file of the reference.
 
     Returns
     -------
-    tuple[Path | str | None, AtomArrayStack | None]
-        The reference path and structure, or ``(None, None)`` if no reference exists. Every
-        model in the file is kept, so a multi-model ensemble reference (one model per
-        conformer) comes back with one frame per conformer and a single-model reference with
-        one frame.
+    AtomArrayStack
+        The reference structure. Every model in the file is kept, so a multi-model ensemble
+        reference (one model per conformer) comes back with one frame per conformer and a
+        single-model reference with one frame.
     """
-    ref_path = protein_config.get_reference_structure_path(altloc_occupancies)
-    if ref_path is None:
-        return None, None
-
     # Same loading as load_structure_with_altlocs, which keeps only the first model.
     ref_struct = load_with_author_numbering(ref_path)
     # A modified residue (e.g. CSO) recorded as an altloc at the same position as its canonical
@@ -550,29 +539,44 @@ def get_reference_atomarraystack(
         raise ValueError(f"Unable to load coordinates from {ref_path} Please check file")
     if isinstance(ref_struct, AtomArray):
         ref_struct = from_template(ref_struct, ref_struct.coord[None, :, :])
-    return ref_path, ref_struct
+    return ref_struct
 
 
 def get_reference_structure_coords(
-    protein_config: ProteinConfig,
+    reference_structure_paths: Sequence[Path],
+    selections: Sequence[str],
     protein_key: str,
-    occ_list: Sequence[dict[str, float]] | None = None,
 ) -> dict[str, np.ndarray] | None:
     """
     This has a slightly odd function, which is to output an array of all possible coordinates
-    of a structure, with altlocs mixed in. It returns NO information about which atom is which
-    or whether there are duplicates. It's used for masking density maps.
-    """
-    if occ_list is None:
-        occ_list = [{"A": 0.0, "B": 1.0}, {"A": 1.0, "B": 0.0}]
+    of the reference structures of a protein, with altlocs mixed in. It returns NO information
+    about which atom is which or whether there are duplicates. It's used for masking density
+    maps.
 
+    Parameters
+    ----------
+    reference_structure_paths
+        Structure files of the protein's references. A file that does not exist is skipped.
+    selections
+        Selections to extract coordinates for.
+    protein_key
+        Name of the protein, for log messages.
+
+    Returns
+    -------
+    dict[str, np.ndarray] | None
+        Coordinates of each selection that has any, or ``None`` when no selection has.
+    """
     protein_ref_coords_list: dict[str, list[np.ndarray]] = {
-        selection: [] for selection in protein_config.selection
+        selection: [] for selection in selections
     }
-    for occ in occ_list:
-        ref_path, ref_struct = get_reference_atomarraystack(protein_config, occ)
-        if ref_path and ref_struct:  # if not None, it is already a validated Path object
-            for selection in protein_config.selection:
+    for ref_path in reference_structure_paths:
+        if not Path(ref_path).exists():
+            logger.warning(f"Reference structure for {protein_key} not found: {ref_path}")
+            continue
+        ref_struct = get_reference_atomarraystack(ref_path)
+        if ref_struct:
+            for selection in selections:
                 try:
                     # TODO: enumerate actual exceptions this can raise.
                     # One coordinate set per model: a multi-model ensemble reference holds

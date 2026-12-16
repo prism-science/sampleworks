@@ -15,14 +15,13 @@ def _process_row(row: pd.Series, altloc_label: str, min_span: int) -> pd.Series:
             f"altlocs may exist but none met these criteria."
         )
 
-    # The column names here are defined by the input requirements of scripts like
-    # rscc_grid_search_script.py
+    # ``protein`` and ``selection`` are the columns of the protein configuration CSV read by
+    # the evaluation scripts. ``structure`` is read by find_max_rmsd_subsegment.py and
+    # classify_altloc_regions.py.
     output = {
         "protein": row["name"],  # this should be the RSCB ID
         "selection": ";".join(spans),
-        "structure_pattern": Path(cif_file).name,
-        "map_pattern": Path(row["density"]).name,
-        "base_map_dir": Path(row["density"]).parent.name,
+        "structure": cif_file,
         "resolution": row["resolution"],
         # Carried so main() can swap it into the sibling union file, then dropped.
         "union_selection": ";".join(unions),

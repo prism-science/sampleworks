@@ -1,5 +1,4 @@
 import argparse
-import itertools
 import traceback
 
 import numpy as np
@@ -11,14 +10,13 @@ from joblib import delayed, Parallel
 from loguru import logger
 from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
 from sampleworks.eval.grid_search_eval_utils import (
-    build_reference_frames,
+    load_reference_conformers,
     parse_eval_args,
     setup_evaluation_parameters,
     translate_selection,
 )
 from sampleworks.metrics.lddt import AllAtomLDDT
 from sampleworks.utils.atom_array_utils import filter_to_common_atoms, use_author_numbering
-from sampleworks.utils.structure_utils import get_reference_atomarraystack
 from sklearn.metrics import silhouette_samples
 
 
@@ -193,38 +191,6 @@ def nn_lddt_clustering(
 def main(args: argparse.Namespace):
     all_trials, protein_configs = setup_evaluation_parameters(args)
 
-    logger.info("Pre-loading reference structures for each protein for coordinate extraction")
-    reference_atom_arrays = {}
-    for protein_key, protein_config in protein_configs.items():
-        for occ, sel in itertools.product(args.occupancies, protein_config.selection):
-            altloc_occ = {"A": occ, "B": 1.0 - occ}
-            occ_key = tuple(sorted((k, v) for k, v in altloc_occ.items() if abs(v) > 1e-6))
-            ref_path, reference_proteins = get_reference_atomarraystack(protein_config, altloc_occ)
-            if reference_proteins is None:
-                logger.warning(
-                    f"Could not find ref structure for {protein_key} and occupancies {altloc_occ}"
-                )
-                continue
-            try:
-                logger.info(
-                    f"Loaded ref structure for {protein_key} "
-                    f"and occupancies {altloc_occ}: {ref_path}"
-                )
-                reference_protein_stack = build_reference_frames(
-                    reference_proteins, translate_selection(sel)
-                )
-                # hierarchical dictionary cache makes it lighter weight to parallelize.
-                if (protein_key, occ_key) not in reference_atom_arrays:
-                    reference_atom_arrays[(protein_key, occ_key)] = {}
-
-                reference_atom_arrays[(protein_key, occ_key)][sel] = reference_protein_stack
-            except Exception as e:
-                logger.error(
-                    f"Error loading ref structure for {protein_key} "
-                    f"and occupancies {altloc_occ}: {e}"
-                )
-                logger.error(f"  Traceback: {traceback.format_exc()}")
-
     # Do the quick pass through all the "rows" of our output table to filter in those we can run.
     filtered_trials = []
     null_results = []
@@ -248,34 +214,25 @@ def main(args: argparse.Namespace):
                 f"sure you loaded your protein configs with ProteinConfig.from_csv()."
             )
 
-        atom_array_key = (protein, trial.occ_key)
-        if atom_array_key not in reference_atom_arrays:
-            logger.warning(
-                f"Skipping {trial.protein_dir_name}: no reference atom array stack available "
-                f"for {trial.protein} and occupancies {trial.altloc_occupancies}."
-            )
-            # record empty results for all selections, indicating they could not be computed.
-            for sel in protein_config.selection:
-                trial_copy = trial.__dict__.copy()
-                trial_copy["selection"] = sel
-                null_results.append(trial_copy)
-            continue
+        reference_structure_path = trial.reference_structure_path
+        protein_reference_atom_arrays = (
+            load_reference_conformers(reference_structure_path, tuple(protein_config.selection))
+            if reference_structure_path is not None
+            else {}
+        )
 
-        protein_reference_atom_arrays = reference_atom_arrays[atom_array_key]
         for sel in protein_config.selection:
             if sel not in protein_reference_atom_arrays:
                 logger.warning(
-                    f"Skipping {trial.protein_dir_name}: no reference atom array stack available "
-                    f"for {trial.protein} and occupancies {trial.altloc_occupancies}, "
-                    f"selection '{sel}'."
+                    f"Skipping {trial.protein_name}: no reference structure available "
+                    f"for selection '{sel}'."
                 )
                 trial_copy = trial.__dict__.copy()
                 trial_copy["selection"] = sel
                 null_results.append(trial_copy)
                 continue
 
-            px_seln_refernce_atom_array = protein_reference_atom_arrays[sel]
-            filtered_trials.append((trial, protein_config, px_seln_refernce_atom_array, sel))
+            filtered_trials.append((trial, protein_config, protein_reference_atom_arrays[sel], sel))
 
     # now we can more easily parallelize this loop.
     logger.debug("Starting LDDT evaluation loop. This may take a while...")
@@ -287,7 +244,7 @@ def main(args: argparse.Namespace):
     )
 
     df = pd.DataFrame(null_results + all_results)
-    df.to_csv(args.grid_search_results_path / "lddt_results.csv", index=False)
+    df.to_csv(args.output_dir / "lddt_results.csv", index=False)
 
 
 def process_trial_with_selection(
@@ -322,6 +279,7 @@ def process_trial_with_selection(
     """
     logger.debug(f"Evaluating selection {selection_string} for protein {protein_config}")
     result = trial.__dict__.copy()
+    result["error"] = None
     result["selection"] = selection_string
 
     try:
@@ -338,9 +296,7 @@ def process_trial_with_selection(
         lddt_result_keys = ("occupancies", "avg_silhouette", "avg_silhouette_to_ref")
         result.update({k: clustering_results[k] for k in lddt_result_keys})
 
-        logger.info(
-            f"Successfully processed {trial.protein_dir_name} w/ selection {selection_string}"
-        )
+        logger.info(f"Successfully processed {trial.protein_name} w/ selection {selection_string}")
 
     except Exception as e:
         logger.error(f"Error processing trial {trial.trial_dir}: {e}")

@@ -20,46 +20,6 @@ PROTEIN_NAME_PATTERN = re.compile(
 )
 
 
-def extract_protein_and_occupancy(dir_name: str) -> tuple[str, dict[str, float]]:
-    """Extract protein name and altloc occupancies from a directory name.
-
-    Parses all ``{value}occ{label}`` tokens found in *dir_name*.  The protein
-    name is taken as the first underscore-delimited token that does not match
-    the occupancy pattern.
-
-    Parameters
-    ----------
-    dir_name : str
-        Directory name to parse, e.g. ``"1vme_0.5occA_0.5occB"``.
-
-    Returns
-    -------
-    tuple[str, dict[str, float]]
-        ``(protein, altloc_occupancies)`` where *altloc_occupancies* maps
-        uppercase altloc labels to their occupancy values.  The dict is empty
-        when no occupancy tokens are found.
-
-    Examples
-    -------
-    >>> extract_protein_and_occupancy('1vme_0.5occA_0.5occB')
-    ('1vme', {'A': 0.5, 'B': 0.5})
-    >>> extract_protein_and_occupancy('6b8x_1.0occA')
-    ('6b8x', {'A': 1.0})
-    >>> extract_protein_and_occupancy('5sop_1.0occB')
-    ('5sop', {'B': 1.0})
-    >>> extract_protein_and_occupancy('1abc_0.5occA_0.3occB_0.2occC')
-    ('1abc', {'A': 0.5, 'B': 0.3, 'C': 0.2})
-    """
-    protein = dir_name.split("_")[0].lower()
-
-    altloc_occupancies: dict[str, float] = {}
-    for match in OCCUPANCY_TOKEN_PATTERN.finditer(dir_name):
-        label = match.group(2).upper()
-        altloc_occupancies[label] = float(match.group(1))
-
-    return protein, altloc_occupancies
-
-
 def parse_altloc_occupancies(text: str) -> dict[str, float]:
     """Parse altloc occupancies written in the format of :func:`occupancy_to_str`.
 
@@ -106,8 +66,8 @@ def rcsb_id_from_protein_name(protein_name: str) -> str | None:
     """Extract the RCSB id from a grid-search protein name.
 
     The whole name must be an RCSB id followed only by occupancy tokens, so names such as
-    ``4hhb_final`` or ``1abc_pdb_1000abcd`` return None rather than a wrong entry. Unlike
-    ``extract_protein_and_occupancy``, the letter case of the id is kept.
+    ``4hhb_final`` or ``1abc_pdb_1000abcd`` return None rather than a wrong entry. The letter
+    case of the id is kept.
 
     Parameters
     ----------

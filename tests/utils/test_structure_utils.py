@@ -1,12 +1,10 @@
 """Tests for structure_utils module."""
 
-from pathlib import Path
 from typing import cast
 
 import numpy as np
 import pytest
 from biotite.structure import AtomArray, AtomArrayStack, stack
-from sampleworks.eval.eval_dataclasses import ProteinConfig
 from sampleworks.utils.atom_array_utils import (
     apply_selection,
     closest_canonical_amino_acid,
@@ -21,21 +19,6 @@ from sampleworks.utils.structure_utils import (
     get_reference_atomarraystack,
     get_reference_structure_coords,
 )
-
-
-@pytest.fixture
-def mock_protein_config(tmp_path: Path) -> ProteinConfig:
-    """Mock ProteinConfig pointing to tmp_path for testing file operations."""
-    return ProteinConfig(
-        protein="test",
-        base_map_dir=tmp_path,
-        selection=[
-            "chain A and resi 1-10",
-        ],
-        resolution=2.0,
-        map_pattern="{occ_str}.ccp4",
-        structure_pattern="{occ_str}.cif",
-    )
 
 
 class TestParseSelectionString:
@@ -295,12 +278,6 @@ class TestGetAsymUnitFromStructure:
 class TestGetReferenceAtomArrayStack:
     """Tests for get_reference_atomarraystack function."""
 
-    def test_returns_none_when_not_found(self, mock_protein_config):
-        """Test that missing file returns (None, None)."""
-        path, struct = get_reference_atomarraystack(mock_protein_config, {"A": 0.5, "B": 0.5})
-        assert path is None
-        assert struct is None
-
     def test_converts_atomarray_to_stack(self, tmp_path, basic_atom_array_multichain):
         """Test that single AtomArray is converted to stack."""
         from atomworks.io.utils.io_utils import to_cif_file
@@ -308,37 +285,17 @@ class TestGetReferenceAtomArrayStack:
         structure_path = tmp_path / "0.5occA_0.5occB.cif"
         to_cif_file(basic_atom_array_multichain, structure_path)
 
-        config = ProteinConfig(
-            protein="test",
-            base_map_dir=tmp_path,
-            selection=[
-                "chain A",
-            ],
-            resolution=2.0,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="{occ_str}.cif",
-        )
+        reference_path = tmp_path / "0.5occA_0.5occB.cif"
 
-        path, struct = get_reference_atomarraystack(config, {"A": 0.5, "B": 0.5})
-        assert path is not None
+        struct = get_reference_atomarraystack(reference_path)
         assert isinstance(struct, AtomArrayStack)
         assert struct.stack_depth() == 1
 
     def test_with_real_structure(self, resources_dir):
         """Test loading real structure with altlocs."""
-        config = ProteinConfig(
-            protein="6b8x",
-            base_map_dir=resources_dir / "6b8x",
-            selection=[
-                "chain A",
-            ],
-            resolution=1.74,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="6b8x_final.pdb",
-        )
+        reference_path = resources_dir / "6b8x" / "6b8x_final.pdb"
 
-        path, struct = get_reference_atomarraystack(config, {"A": 0.5, "B": 0.5})
-        assert path is not None
+        struct = get_reference_atomarraystack(reference_path)
         assert struct is not None
         assert isinstance(struct, AtomArrayStack)
 
@@ -349,18 +306,9 @@ class TestGetReferenceAtomArrayStack:
         (B, C) with an extra ``OD`` atom. This tests failure via
         ``get_reference_atomarraystack`` -> ``map_altlocs_to_stack``.
         """
-        config = ProteinConfig(
-            protein="6ni6",
-            base_map_dir=resources_dir / "6NI6",
-            selection=[
-                "chain A and resi 101",
-            ],
-            resolution=1.8,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="6NI6_single_001_density_input.cif",
-        )
+        reference_path = resources_dir / "6NI6" / "6NI6_single_001_density_input.cif"
 
-        _, ref_struct = get_reference_atomarraystack(config, {"A": 0.5, "B": 0.25, "C": 0.25})
+        ref_struct = get_reference_atomarraystack(reference_path)
         assert ref_struct is not None
 
         stacked, _ = map_altlocs_to_stack(
@@ -383,16 +331,9 @@ class TestGetReferenceAtomArrayStack:
         """A multi-model ensemble reference keeps one frame per model."""
         ensemble = stack([basic_atom_array_multichain, basic_atom_array_multichain])
         save_structure_to_cif(ensemble, tmp_path / "0.5occA_0.5occB.cif")
-        config = ProteinConfig(
-            protein="test",
-            base_map_dir=tmp_path,
-            selection=["chain A"],
-            resolution=2.0,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="{occ_str}.cif",
-        )
+        reference_path = tmp_path / "0.5occA_0.5occB.cif"
 
-        _, struct = get_reference_atomarraystack(config, {"A": 0.5, "B": 0.5})
+        struct = get_reference_atomarraystack(reference_path)
         assert struct is not None
         assert struct.stack_depth() == 2
 
@@ -400,46 +341,19 @@ class TestGetReferenceAtomArrayStack:
 class TestGetReferenceStructureCoords:
     """Tests for get_reference_structure_coords function."""
 
-    def test_returns_none_when_no_valid(self, mock_protein_config):
+    def test_returns_none_when_no_valid(self, tmp_path):
         """Test that no valid structures returns None."""
         coords = get_reference_structure_coords(
-            mock_protein_config, "test", occ_list=[{"A": 0.0, "B": 1.0}, {"A": 1.0, "B": 0.0}]
+            [tmp_path / "1.0occA.cif", tmp_path / "1.0occB.cif"], ["chain A and resi 1-10"], "test"
         )
-        assert coords is None
-
-    def test_handles_exceptions_gracefully(self, tmp_path):
-        """Test that exceptions are logged and function continues."""
-        config = ProteinConfig(
-            protein="test",
-            base_map_dir=tmp_path,
-            selection=[
-                "chain Z and resi 999",
-            ],
-            resolution=2.0,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="{occ_str}.cif",
-        )
-
-        coords = get_reference_structure_coords(config, "test", occ_list=[{"A": 0.5, "B": 0.5}])
         assert coords is None
 
     def test_with_real_structure(self, resources_dir):
         """Test loading coords from real structure."""
         selection_string = "chain A and resi 1-10"
-        config = ProteinConfig(
-            protein="6b8x",
-            base_map_dir=resources_dir / "6b8x",
-            selection=[
-                selection_string,
-            ],
-            resolution=1.74,
-            map_pattern="{occ_str}.ccp4",
-            structure_pattern="6b8x_final.pdb",
-        )
+        reference_path = resources_dir / "6b8x" / "6b8x_final.pdb"
 
-        coords_dict = get_reference_structure_coords(
-            config, "6b8x", occ_list=[{"A": 0.5, "B": 0.5}]
-        )
+        coords_dict = get_reference_structure_coords([reference_path], [selection_string], "6b8x")
         assert coords_dict is not None
         assert isinstance(coords_dict, dict)
         assert len(coords_dict) == 1

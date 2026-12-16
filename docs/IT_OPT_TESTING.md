@@ -160,14 +160,12 @@ from the grid-search / save machinery.
 ## 5. Open problems
 
 1. **Density fit was measured with a local scorer**, not `scripts/eval/rscc_grid_search_script.py`, so
-   no number so far is repo-exact. A repo-exact run needs a depth-4 trial-dir tree
-   (`{PROTEIN}_native_occ/{model}_MD/{scaler}/ens{N}_gw{W}/refined.cif`); the generated ensembles are
-   flat, so symlinks suffice.
+   no number so far is repo-exact. A repo-exact run needs a `results.json` that lists the
+   generated ensembles as trials (updated in PR #???).
 2. **Only native-occupancy rows were scored.** Enough to compare conditions on identical rows;
    absolute fractions need a wider population.
 3. **Five proteins are excluded.** 6RP1, 7Z0E, 4OLE, 8Z76, 2I6H raise "No common atoms found"
-   (chain/residue-naming mismatch). Fix with `scripts/patch_output_cif_files.py` (needs network for
-   `rcsb.fetch`) or sequence-based atom matching.
+   (chain/residue-naming mismatch). Fix with sequence-based atom matching.
 4. **The MSA representation `m` is out of reach as things stand.** In the AF2/OpenFold tradition you
    could optimize `m`, but AF3-family models have no persistent MSA latent at the featurize→step
    boundary: the MSA module writes only into `z`, and `s` is updated inside the Pairformer via

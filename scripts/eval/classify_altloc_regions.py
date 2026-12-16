@@ -540,13 +540,13 @@ if __name__ == "__main__":
         type=Path,
         required=True,
         help="Output CSV from find_altloc_selections.py (must contain 'protein' "
-        "and 'selection'. May contain 'structure' or 'structure_pattern').",
+        "'selection' and 'structure').",
     )
     parser.add_argument(
         "--cif-root",
         type=Path,
         default=None,
-        help="Optional root directory to resolve 'structure_pattern' entries against.",
+        help="Optional root directory to resolve relative 'structure' paths against.",
     )
     parser.add_argument("--output-file", type=Path, required=True)
     parser.add_argument("--domain-shift-min-span", type=int, default=50)

@@ -1,6 +1,5 @@
 """Tests for Trial and TrialList, focused on how they are used in eval scripts."""
 
-import math
 from pathlib import Path
 
 import pytest
@@ -9,8 +8,9 @@ from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial, TrialList
 
 @pytest.fixture
 def trial(tmp_path: Path) -> Trial:
-    """Minimal valid Trial, mirroring what scan_grid_search_results produces."""
+    """Minimal valid Trial, mirroring what load_trials produces."""
     return Trial(
+        trial_id="t1",
         protein="1vme",
         altloc_occupancies={"A": 1},
         model="boltz2",
@@ -21,7 +21,7 @@ def trial(tmp_path: Path) -> Trial:
         gd_steps=None,
         trial_dir=tmp_path / "trial_dir",
         refined_cif_path=tmp_path / "trial_dir" / "refined.cif",
-        protein_dir_name="1vme_0.5occA_0.5occB",
+        protein_name="1vme_0.5occA_0.5occB",
     )
 
 
@@ -34,19 +34,14 @@ class TestTrial:
         assert trial.scaler == "pure_guidance"
         assert trial.ensemble_size == 10
         assert trial.guidance_weight == 1.0
-        assert trial.protein_dir_name == "1vme_0.5occA_0.5occB"
+        assert trial.protein_name == "1vme_0.5occA_0.5occB"
         assert isinstance(trial.trial_dir, Path)
         assert isinstance(trial.refined_cif_path, Path)
-
-    def test_defaults(self, trial: Trial):
-        """rscc defaults to nan, base_map_path defaults to None, error defaults to None"""
-        assert math.isnan(trial.rscc)
-        assert trial.base_map_path is None
-        assert trial.error is None
 
     def test_nullable_params_accept_none(self, tmp_path: Path):
         """method, guidance_weight, gd_steps can be None (e.g. protenix / pure_guidance trials)."""
         t = Trial(
+            trial_id="t2",
             protein="6b8x",
             altloc_occupancies={"A": 0.3, "B": 0.7},
             model="protenix",
@@ -57,7 +52,7 @@ class TestTrial:
             gd_steps=None,
             trial_dir=tmp_path,
             refined_cif_path=tmp_path / "refined.cif",
-            protein_dir_name="6b8x_0.3occA",
+            protein_name="6b8x_0.3occA",
         )
         assert t.method is None
         assert t.guidance_weight is None
@@ -68,6 +63,7 @@ class TestTrial:
         contains all expected keys."""
         d = trial.__dict__.copy()
         expected_keys = {
+            "trial_id",
             "protein",
             "altloc_occupancies",
             "model",
@@ -78,14 +74,12 @@ class TestTrial:
             "gd_steps",
             "trial_dir",
             "refined_cif_path",
-            "protein_dir_name",
-            "input_structure_path",
+            "protein_name",
+            "reference_structure_path",
+            "experiment_files",
             "density_path",
             "resolution",
             "loss_type",
-            "rscc",
-            "base_map_path",
-            "error",
         }
         assert expected_keys == set(d.keys())
 
@@ -95,7 +89,7 @@ class TestTrial:
         d["selection"] = "chain A and resi 1-10"
         d["rscc"] = 0.95
         assert not hasattr(trial, "selection")
-        assert math.isnan(trial.rscc)  # original unchanged
+        assert not hasattr(trial, "rscc")
 
 
 class TestTrialList:
@@ -110,7 +104,7 @@ class TestTrialList:
             assert t.protein == "1vme"
 
     def test_extend(self, trial: Trial):
-        """extend() is called in scan_grid_search_results to merge recursive results."""
+        """extend() merges the trials of several grid searches."""
         tl1 = TrialList([trial])
         tl2 = TrialList([trial])
         tl1.extend(tl2)
@@ -118,7 +112,7 @@ class TestTrialList:
 
     def test_summarize_logs_proteins_models_scalers(self, trial: Trial, caplog):
         """summarize() logs the unique proteins, models, and scalers — called right after
-        scan_grid_search_results in every eval script."""
+        load_trials in every eval script."""
         import logging
 
         tl = TrialList([trial])
@@ -137,42 +131,21 @@ class TestTrialList:
             tl.summarize()  # should not raise
 
 
-@pytest.fixture
-def protein_config(tmp_path: Path) -> ProteinConfig:
-    return ProteinConfig(
-        protein="test",
-        base_map_dir=tmp_path,
-        selection=["chain A"],
-        resolution=2.0,
-        map_pattern="{occ_str}.ccp4",
-    )
+class TestProteinConfigFromCsv:
+    def test_reads_the_selections_of_each_protein_and_ignores_other_columns(self, tmp_path: Path):
+        csv_path = tmp_path / "protein_configs.csv"
+        csv_path.write_text(
+            "protein,selection,resolution\n"
+            "1vme,chain A and resi 326-339; chain A and resi 10-20,1.8\n"
+        )
 
+        configs = ProteinConfig.from_csv(csv_path)
 
-class TestProteinConfigGetBaseMapPath:
-    """Tests for ProteinConfig.get_base_map_path_for_occupancy (accepts dict, not float)."""
+        assert configs["1vme"].selection == ["chain A and resi 326-339", "chain A and resi 10-20"]
 
-    def test_returns_path_when_file_exists(self, protein_config, tmp_path):
-        map_file = tmp_path / "0.5occA_0.5occB.ccp4"
-        map_file.touch()
-        assert protein_config.get_base_map_path_for_occupancy({"A": 0.5, "B": 0.5}) == map_file
+    def test_a_protein_without_a_selection_is_an_error(self, tmp_path: Path):
+        csv_path = tmp_path / "protein_configs.csv"
+        csv_path.write_text("protein,selection\n1vme,\n")
 
-    def test_returns_none_when_file_missing(self, protein_config):
-        assert protein_config.get_base_map_path_for_occupancy({"A": 0.5, "B": 0.5}) is None
-
-    def test_zero_occ_altloc_dropped_from_filename(self, protein_config, tmp_path):
-        """{"A": 1.0, "B": 0.0} should resolve to "1.0occA.ccp4", drop the zero-occ altloc."""
-        map_file = tmp_path / "1.0occA.ccp4"
-        map_file.touch()
-        assert protein_config.get_base_map_path_for_occupancy({"A": 1.0, "B": 0.0}) == map_file
-
-    def test_all_zero_occupancies_returns_none_with_warning(self, protein_config, caplog):
-        """All-zero dict → occupancy_to_str raises → None + warning."""
-        result = protein_config.get_base_map_path_for_occupancy({"A": 0.0, "B": 0.0})
-        assert result is None
-        assert "Cannot determine occupancy string" in caplog.text
-
-    def test_sum_exceeds_one_returns_none_with_warning(self, protein_config, caplog):
-        """Sum > 1 → occupancy_to_str raises → None + warning."""
-        result = protein_config.get_base_map_path_for_occupancy({"A": 0.8, "B": 0.8})
-        assert result is None
-        assert "Cannot determine occupancy string" in caplog.text
+        with pytest.raises(ValueError, match="row 2"):
+            ProteinConfig.from_csv(csv_path)
