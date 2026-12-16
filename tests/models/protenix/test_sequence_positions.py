@@ -33,6 +33,21 @@ def test_valid_positions_preserve_insertion_coded_residues():
     assert result == {"1": [(4, "MSE"), (5, "SEP"), (6, "TPO")]}
 
 
+def test_positions_without_seq_idx_count_from_first_author_residue():
+    """Number residues from the chain's first author residue, one entry per residue."""
+    atoms = AtomArray(5)
+    atoms.chain_id = np.array(["A"] * 5)
+    atoms.res_id = np.array([10, 10, 11, 12, 12])
+    atoms.res_name = np.array(["GLY", "GLY", "MSE", "ALA", "ALA"])
+    atoms.atom_name = np.array(["N", "CA", "CA", "N", "CA"])
+    atoms.set_annotation("label_entity_id", np.array(["1"] * 5))
+    chain_info = {"A": {"chain_type": ChainType.POLYPEPTIDE_L}}
+
+    result = get_poly_res_names(atoms, chain_info)
+
+    assert result == {"1": [(1, "GLY"), (2, "MSE"), (3, "ALA")]}
+
+
 def test_json_modifications_use_full_sequence_positions_with_insertions():
     """Serialize insertion-coded modifications without trimming missing termini."""
     atoms = AtomArray(3)
