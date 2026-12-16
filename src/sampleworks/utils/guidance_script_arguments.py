@@ -239,7 +239,6 @@ _LATENT_OPT_ATTRS = (
 # from a parsed argparse.Namespace onto a GuidanceConfig instance.
 _DYNAMIC_ATTRS = [
     # pure guidance
-    "step_size",
     "step_scaler_type",
     # fk steering
     "num_particles",
@@ -620,7 +619,7 @@ class GuidanceConfig:
                 setattr(self, attr, getattr(args, attr))
             self.ensemble_size = job.ensemble_size
         else:
-            self.step_size = job.gradient_weight
+            self.guidance_weight = job.gradient_weight
             self.step_scaler_type = args.step_scaler_type
             self.ensemble_size = job.ensemble_size
 
@@ -937,7 +936,12 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
 ######################
 def add_pure_guidance_args(parser: argparse.ArgumentParser | GuidanceConfig):
     """Add CLI arguments specific to pure guidance sampling."""
-    parser.add_argument("--step-size", type=float, default=0.1, help="Gradient step")
+    parser.add_argument(
+        "--guidance-weight",
+        type=float,
+        default=0.1,
+        help="Weight of the guidance, which is the step size of the step scaler",
+    )
     parser.add_argument(
         "--step-scaler-type",
         type=str,
@@ -1178,10 +1182,7 @@ class JobResult:
     protein: str
     model_name: str
     method: str | None
-    scaler: str
     ensemble_size: int
-    gradient_weight: float
-    gd_steps: int
     status: str
     exit_code: int
     runtime_seconds: float

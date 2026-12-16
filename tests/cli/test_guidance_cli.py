@@ -165,13 +165,13 @@ class TestFromCliUnified:
             "boltz1",
             "--guidance-type",
             "pure_guidance",
-            "--step-size",
+            "--guidance-weight",
             "0.5",
             "--step-scaler-type",
             "dataspace",
         ] + COMMON_ARGS
         config = GuidanceConfig.from_cli(argv)
-        assert config.step_size == 0.5
+        assert config.guidance_weight == 0.5
         assert config.step_scaler_type == "dataspace"
 
 

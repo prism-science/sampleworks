@@ -605,10 +605,7 @@ def test_write_job_metadata_remaps_job_result_paths_to_host(
         protein="1l63",
         model_name="boltz2",
         method=None,
-        scaler="pure_guidance",
         ensemble_size=8,
-        gradient_weight=0.1,
-        gd_steps=200,
         status="success",
         exit_code=0,
         runtime_seconds=12.34,
@@ -654,7 +651,9 @@ def _guidance_config(model_name: str, guidance_type: str) -> GuidanceConfig:
 
 
 def _job_result_for(args: GuidanceConfig) -> JobResult:
-    """Return the result record of a successful 12-second run configured by ``args``.
+    """Return the result record of a successful 12.3456-second run configured by ``args``.
+
+    The run starts at 2026-05-05 10:00:00 and exits with code 0.
 
     Parameters
     ----------
@@ -667,23 +666,29 @@ def _job_result_for(args: GuidanceConfig) -> JobResult:
         The run's result record.
     """
     started_at = datetime(2026, 5, 5, 10, 0, 0)
-    return get_job_result(
-        args, torch.device("cpu"), started_at, started_at + timedelta(seconds=12), 0, "success"
-    )
+    finished_at = started_at + timedelta(seconds=12, microseconds=345_600)
+    return get_job_result(args, torch.device("cpu"), started_at, finished_at, 0, "success")
 
 
-def test_get_job_result_records_boltz2_method_and_fk_steering_settings():
-    """A Boltz2 FK-steering run records its method, gradient weight and descent steps."""
+def test_get_job_result_records_the_run_and_the_method_of_a_boltz2_run():
+    """A Boltz2 run records its timing, outcome, paths and sampling method."""
     args = _guidance_config("boltz2", "fk_steering")
     args.method = "MD"
-    args.guidance_weight = 0.05
-    args.num_gd_steps = 3
 
     result = _job_result_for(args)
 
+    assert result.protein == "1l63"
+    assert result.model_name == "boltz2"
+    assert result.ensemble_size == 4
     assert result.method == "MD"
-    assert result.gradient_weight == 0.05
-    assert result.gd_steps == 3
+    assert result.status == "success"
+    assert result.exit_code == 0
+    # Runtime is rounded to hundredths of a second.
+    assert result.runtime_seconds == 12.35
+    assert result.started_at == "2026-05-05T10:00:00"
+    assert result.finished_at == "2026-05-05T10:00:12.345600"
+    assert result.log_path == "dummy"
+    assert result.output_dir == "output"
 
 
 def test_get_job_result_records_altloc_occupancies():
@@ -697,30 +702,27 @@ def test_get_job_result_records_altloc_occupancies():
 
 
 def test_get_job_result_marks_settings_the_run_does_not_have():
-    """A run with no Boltz2 method and no FK-steering settings records None and -1 for them."""
-    result = _job_result_for(_guidance_config("protenix", "pure_guidance"))
+    """A run with no Boltz2 method or log path records defaults for them.
+
+    The method is None, and the log is ``run.log`` in the output directory.
+    """
+    args = _guidance_config("protenix", "pure_guidance")
+    # The --log-path CLI default: no log path given.
+    args.log_path = ""
+    args.output_dir = "runs/1l63"
+
+    result = _job_result_for(args)
 
     assert result.method is None
-    assert result.gradient_weight == -1.0
-    assert result.gd_steps == -1
+    assert result.log_path == str(Path("runs/1l63") / "run.log")
 
 
-@pytest.mark.parametrize(
-    ("model_name", "guidance_type", "attribute"),
-    [
-        ("boltz2", "pure_guidance", "method"),
-        ("protenix", "fk_steering", "guidance_weight"),
-        ("protenix", "fk_steering", "num_gd_steps"),
-    ],
-)
-def test_get_job_result_raises_for_a_missing_argument(
-    model_name: str, guidance_type: str, attribute: str
-):
+def test_get_job_result_raises_for_a_missing_argument():
     """If the run does not have a required argument, it should raise rather than use defaults."""
-    args = _guidance_config(model_name, guidance_type)
-    delattr(args, attribute)
+    args = _guidance_config("boltz2", "pure_guidance")
+    delattr(args, "method")
 
-    with pytest.raises(AttributeError, match=attribute):
+    with pytest.raises(AttributeError, match="method"):
         _job_result_for(args)
 
 
@@ -728,12 +730,12 @@ def test_get_job_result_raises_for_a_missing_argument(
     ("step_scaler_type", "expected_type"),
     [("dataspace", DataSpaceDPSScaler), ("noisespace", NoiseSpaceDPSScaler)],
 )
-def test_build_step_scaler_takes_pure_guidance_step_size_and_type(
+def test_build_step_scaler_takes_pure_guidance_weight_and_type(
     step_scaler_type: str, expected_type: type[DataSpaceDPSScaler | NoiseSpaceDPSScaler]
 ):
     """Pure guidance steers with the scaler and step size its own flags name."""
     args = _guidance_config("boltz2", "pure_guidance")
-    args.step_size = 0.25
+    args.guidance_weight = 0.25
     args.step_scaler_type = step_scaler_type
     args.gradient_normalization = True
 
@@ -782,7 +784,7 @@ def test_build_step_scaler_gives_latent_optimization_no_guidance():
 @pytest.mark.parametrize(
     ("guidance_type", "attribute"),
     [
-        (GuidanceType.PURE_GUIDANCE, "step_size"),
+        (GuidanceType.PURE_GUIDANCE, "guidance_weight"),
         (GuidanceType.PURE_GUIDANCE, "step_scaler_type"),
         (GuidanceType.FK_STEERING, "guidance_weight"),
     ],

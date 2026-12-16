@@ -31,16 +31,14 @@ def test_save_results_normalizes_legacy_model_key(tmp_path) -> None:
         "gradient_weight": 0.1,
         "gd_steps": 1,
         "status": "failed",
+        "output_dir": "output",
     }
     (tmp_path / "results.json").write_text(json.dumps({"runs": [legacy_run]}))
     result = JobResult(
         protein="1abc",
         model_name="boltz2",
         method=None,
-        scaler="pure_guidance",
         ensemble_size=1,
-        gradient_weight=0.1,
-        gd_steps=1,
         status="success",
         exit_code=0,
         runtime_seconds=1.0,
@@ -297,10 +295,7 @@ def test_save_results_records_altloc_occupancies(tmp_path) -> None:
         protein="lysozyme",
         model_name="boltz2",
         method=None,
-        scaler="pure_guidance",
         ensemble_size=1,
-        gradient_weight=0.1,
-        gd_steps=1,
         status="success",
         exit_code=0,
         runtime_seconds=1.0,
@@ -365,7 +360,7 @@ def test_every_swept_setting_reaches_the_worker_config_of_its_own_job(grid_input
     assert len(pure_configs) == 4
     assert len(fk_configs) == 8
     assert {
-        Path(config.output_dir).name: (config.ensemble_size, config.step_size)
+        Path(config.output_dir).name: (config.ensemble_size, config.guidance_weight)
         for config in pure_configs
     } == expected_pure
     assert {
