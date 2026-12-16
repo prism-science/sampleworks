@@ -498,10 +498,32 @@ def test_write_job_metadata_creates_missing_output_dir(
     assert (nested / "job_metadata.json").exists()
 
 
-def test_write_job_metadata_records_altloc_occupancies(
+@pytest.mark.parametrize("protein_name", ["lysozyme", "1l63_1.0occA"])
+def test_write_job_metadata_records_altloc_occupancies_from_the_input(
+    tmp_path: Path, guidance_job_result: JobResult, protein_name: str
+):
+    """Recorded occupancies are the input's, whatever the protein name says."""
+    args = GuidanceConfig(
+        protein=protein_name,
+        structure=Path("dummy"),
+        density=Path("dummy"),
+        model_name="boltz2",
+        guidance_type="pure_guidance",
+        log_path="dummy",
+        output_dir=str(tmp_path),
+        altloc_occupancies={"A": 0.25, "B": 0.75},
+    )
+
+    _write_job_metadata(tmp_path, args, guidance_job_result)
+
+    metadata = json.loads((tmp_path / "job_metadata.json").read_text())
+    assert metadata["altloc_occupancies"] == {"A": 0.25, "B": 0.75}
+
+
+def test_write_job_metadata_does_not_read_occupancies_from_the_protein_name(
     tmp_path: Path, guidance_job_result: JobResult
 ):
-    """Metadata stores occupancies explicitly instead of relying on directory names."""
+    """A protein name with occupancy tokens and no occupancy input records none."""
     args = GuidanceConfig(
         protein="1l63_0.25occA_0.75occB",
         structure=Path("dummy"),
@@ -515,15 +537,15 @@ def test_write_job_metadata_records_altloc_occupancies(
     _write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
-    assert metadata["altloc_occupancies"] == {"A": 0.25, "B": 0.75}
+    assert metadata["altloc_occupancies"] is None
 
 
 @pytest.mark.parametrize(
-    ("protein_name", "expected_protein", "expected_occupancies"),
+    ("protein_name", "expected_protein"),
     [
-        ("3T94_1.0occA", "3T94", {"A": 1.0}),
-        ("pdb_00001l63_0.25occA_0.75occB", "pdb_00001l63", {"A": 0.25, "B": 0.75}),
-        ("lysozyme_1.0occA", "lysozyme_1.0occA", {"A": 1.0}),
+        ("3T94_1.0occA", "3T94"),
+        ("pdb_00001l63_0.25occA_0.75occB", "pdb_00001l63"),
+        ("lysozyme_1.0occA", "lysozyme_1.0occA"),
     ],
 )
 def test_write_job_metadata_records_rcsb_id_as_protein(
@@ -531,7 +553,6 @@ def test_write_job_metadata_records_rcsb_id_as_protein(
     guidance_job_result: JobResult,
     protein_name: str,
     expected_protein: str,
-    expected_occupancies: dict[str, float],
 ):
     """``protein`` holds the RCSB id and ``protein_name`` the full grid-search name."""
     args = GuidanceConfig(
@@ -551,7 +572,6 @@ def test_write_job_metadata_records_rcsb_id_as_protein(
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
     assert metadata["protein"] == expected_protein
     assert metadata["protein_name"] == protein_name
-    assert metadata["altloc_occupancies"] == expected_occupancies
 
 
 def test_write_job_metadata_remaps_job_result_paths_to_host(
@@ -662,6 +682,16 @@ def test_get_job_result_records_boltz2_method_and_fk_steering_settings():
     assert result.method == "MD"
     assert result.gradient_weight == 0.05
     assert result.gd_steps == 3
+
+
+def test_get_job_result_records_altloc_occupancies():
+    """The result record, which results.json stores, carries the run's input occupancies."""
+    args = _guidance_config("protenix", "pure_guidance")
+    args.altloc_occupancies = {"A": 0.4, "B": 0.6}
+
+    result = _job_result_for(args)
+
+    assert result.altloc_occupancies == {"A": 0.4, "B": 0.6}
 
 
 def test_get_job_result_marks_settings_the_run_does_not_have():
