@@ -48,6 +48,7 @@ from sampleworks.eval.export_utils import (
 from sampleworks.eval.grid_search_eval_utils import (
     load_trial_tables,
     parse_eval_args,
+    protein_config_for,
     results_json_paths,
     setup_evaluation_parameters,
 )
@@ -236,20 +237,17 @@ def plan_rscc(
     """
     plan = RsccPlan()
     for trial in sorted(all_trials, key=lambda t: (t.protein, t.protein_name)):
-        if trial.protein in protein_configs:
-            protein = trial.protein
-        elif trial.protein.upper() in protein_configs:
-            protein = trial.protein.upper()
-        else:
-            logger.warning(f"Skipping protein with no configuration: {trial.protein}")
+        protein_config = protein_config_for(trial, protein_configs)
+        if protein_config is None:
             continue
+        protein = protein_config.protein
         reference_structure_path = trial.reference_structure_path
         if reference_structure_path is None or not reference_structure_path.exists():
             reason = f"no reference structure: {reference_structure_path}"
             logger.error(f"Skipping {trial.trial_dir}: {reason}")
             plan.skipped_rows.append(_unscored_row(trial, None, None, MetricStatus.SKIPPED, reason))
             continue
-        configured_selections = protein_configs[protein].selection
+        configured_selections = protein_config.selection
         for selection in configured_selections:
             if (reference_structure_path, selection) not in plan.selections:
                 plan.selections[(reference_structure_path, selection)] = Selection.of_structure(

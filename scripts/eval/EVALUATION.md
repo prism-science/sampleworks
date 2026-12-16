@@ -41,7 +41,11 @@ with these columns:
   is computed against each density map (`.map, .mrc, .ccp4`) in the list.
 - `resolution`, map resolution in Å.
 - `altloc_occupancies`, the occupancies used to generate a synthetic map, as JSON. The grid search
-  takes these from the trial's `altloc_occupancies` input (see below).
+  takes these from the trial's `altloc_occupancies` input (see below). For a multi-model
+  reference structure (see below), the keys must be `model_0`, `model_1` and so on, e.g.
+  `{"model_0": 0.5, "model_1": 0.5}`. With other keys, such as `A` and `B`, the
+  `reference_occupancy` rows are `skipped` and an error is logged. Edit the cell in a copy of
+  `references.csv` to fix this. If the cell is empty, every model gets the same occupancy.
 
 By default, each row is filled with the structure and the experimental data used to guide the
 protein, so you can run the evaluation scripts straight away. To score against a different
@@ -234,7 +238,7 @@ error is logged, when:
 Similarly to the RSCC script, this script computes the LDDT for every selection defined in the file
 passed to `--protein-configs-csv`.
 
-This script produces a single file, `lddt_results.csv`, with each row as described in the table below.
+This script writes the two metric tables described below.
 
 The script attempts to assign selections in each of the models in the CIF file to the altlocs defined
 in the input reference structure, using as a
@@ -251,24 +255,40 @@ a measure of how well the generated conformers match the reference altlocs. 1.0 
 and 0.0 indicates a poor clustering. In the example provided, the pseudo-silhouette score is 0.0034,
 indicating that the generated conformers are not well separated and do not reflect the reference altlocs.
 
-| column                | description                                                                                                       | example value                                                                                                                             |
-|-----------------------|-------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
-| protein               | an RCSB id                                                                                                        | 1vme                                                                                                                                      |
-| altloc_occupancies    | the reference altloc occupancies of the trial (see above)                                                         | {'A': 0.5}                                                                                                                                |
-| model                 | the model used for structure generation                                                                           | boltz2                                                                                                                                    |
-| method                | (Boltz 2 only) the particular Boltz training method                                                               | MD                                                                                                                                        |
-| scaler                | the trajectory scaler used                                                                                        | pure_guidance                                                                                                                             |
-| ensemble_size         | the number of models in the output cif file                                                                       | 8                                                                                                                                         |
-| guidance_weight       |                                                                                                                   | 0.1                                                                                                                                       |
-| gd_steps              | Deprecated                                                                                                        |                                                                                                                                           |
-| trial_dir             | the directory containing generation results                                                                       | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40/grid_search_results/1VME_native_occ/boltz2_MD/pure_guidance/ens8_gw0.1            |
-| refined_cif_path      | the exact CIF file containing generated models                                                                    | /mnt/diffuse-private/raw/sampleworks/initial_dataset_40/grid_search_results/1VME_native_occ/boltz2_MD/pure_guidance/ens8_gw0.1/refined.cif |
-| protein_name          | the name of the protein provided to the grid search                                                              | 1VME_native_occ                                                                                                                           |
-| error                 | any error, if the calculation cannot be completed                                                                 |                                                                                                                                           |
-| selection             | the selection string that was used, described above (full string will be available, shortened here)               | chain_id == 'A' and ((res_id == 1) or ... or (res_id >= 316 and res_id <= 324) or (res_id == 326) or (res_id == 373))                     |
-| occupancies           | space-separated list of occupancies of the identified clustered states                                            | [0.625, 0.375]                                                                                                                            |
-| avg_silhouette        | the average silhouette score for the clustered conformers/altlocs (see above)                                     | 0.16082633177992867                                                                                                                       |
-| avg_silhouette_to_ref | the pseudo-silhouette score of the generated structures to the reference altlocs in the original generation input | 0.003392312238469336                                                                                                                      |
+`predicted_occupancy.csv` contains one row per output CIF, selection and reference altloc:
+
+| column              | description                                                                   | example value |
+|---------------------|-------------------------------------------------------------------------------|---------------|
+| evaluation_id       | the run of this script, a row of `evaluations.jsonl`                          |               |
+| output_id           | the output CIF, a row of `trial_outputs.csv`                                  |               |
+| selection_id        | the selection of the reference structure, a row of `selections.csv`           |               |
+| altloc_id           | the altloc of the reference structure (`model_<i>` for a multi-model ensemble) | A (or model_0) |
+| reference_id        | the reference structure, a row of `references.jsonl`                          |               |
+| status              | `success`, `error` or `skipped`                                               | success       |
+| reason              | why the status is not `success`                                               |               |
+| predicted_occupancy | the fraction of models in the output CIF that are closest to this altloc      | 0.625         |
+
+`silhouette.csv` contains one row per output CIF and selection:
+
+| column                | description                                                                                                       | example value |
+|-----------------------|-------------------------------------------------------------------------------------------------------------------|---------------|
+| evaluation_id         | the run of this script, a row of `evaluations.jsonl`                                                              |               |
+| output_id             | the output CIF, a row of `trial_outputs.csv`                                                                      |               |
+| selection_id          | the selection of the reference structure, a row of `selections.csv`                                               |               |
+| altloc_ids            | the altlocs of the reference structure that the models were assigned to, as a JSON list                          | ["A", "B"]    |
+| reference_id          | the reference structure, a row of `references.jsonl`                                                              |               |
+| status                | `success`, `error`, `undefined` or `skipped`                                                                      | success       |
+| reason                | why the status is not `success`                                                                                   |               |
+| avg_silhouette        | the average silhouette score for the clustered conformers/altlocs (see above)                                     | 0.1608        |
+| avg_silhouette_to_ref | the pseudo-silhouette score of the generated structures to the reference altlocs in the original generation input | 0.0034        |
+
+The silhouette score does not exist when every model is closest to the same altloc, or
+when each model is closest to a different altloc. The `silhouette` row is still `success`,
+with an empty `avg_silhouette`, though, since `avg_silhouette_to_ref` can be calculated still. The row is `undefined` only when `avg_silhouette_to_ref`
+does not exist either. The `predicted_occupancy` rows are `success` in both cases. Rows are
+`error` only when the calculation fails. Rows are `skipped`, and an error is logged, when the reference structure does not
+exist or has no conformers for the selection, or when an experimental data file listed for
+the trial does not exist (see the `rscc` rows above).
 
 # Reading exports
 The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md). Read every CSV table as text and

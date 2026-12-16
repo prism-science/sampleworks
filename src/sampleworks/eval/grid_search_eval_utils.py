@@ -9,11 +9,11 @@ import json
 import re
 import sys
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from glob import glob
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -21,7 +21,11 @@ from biotite.structure import AtomArray, AtomArrayStack
 from loguru import logger
 
 from sampleworks.eval.eval_dataclasses import ProteinConfig, Reference, Trial, TrialList
-from sampleworks.utils.atom_array_utils import BLANK_ALTLOC_IDS, map_altlocs_to_stack
+from sampleworks.utils.atom_array_utils import (
+    BLANK_ALTLOC_IDS,
+    map_altlocs_to_stack,
+    model_conformer_ids,
+)
 from sampleworks.utils.guidance_constants import Losses
 from sampleworks.utils.structure_utils import get_reference_atomarraystack
 from sampleworks.utils.trial_tables import read_references
@@ -55,7 +59,25 @@ def resolve_cif_path(row: pd.Series, cif_root: Path | None) -> Path:
     return cif_root / structure_path
 
 
-def build_reference_frames(reference: AtomArray | AtomArrayStack, selection: str) -> AtomArrayStack:
+class ReferenceConformers(NamedTuple):
+    """The conformers of a reference structure, for one selection.
+
+    Attributes
+    ----------
+    stack
+        One member per conformer, each with the anchor atoms and the selection.
+    conformer_ids
+        The label of each member of ``stack``: the altloc ID for a single-model reference,
+        and ``model_<i>`` for a multi-model ensemble.
+    """
+
+    stack: AtomArrayStack
+    conformer_ids: list[str]
+
+
+def build_reference_frames(
+    reference: AtomArray | AtomArrayStack, selection: str
+) -> ReferenceConformers:
     r"""Split a reference into one frame per conformer, keeping anchor atoms plus the selection.
 
     A frame is one member of the returned ``AtomArrayStack``. It holds one conformer of the
@@ -90,24 +112,33 @@ def build_reference_frames(reference: AtomArray | AtomArrayStack, selection: str
 
     Returns
     -------
-    AtomArrayStack
-        Reference stack with one frame per conformer.
+    ReferenceConformers
+        Reference stack with one frame per conformer, and the label of each frame.
     """
     if isinstance(reference, AtomArrayStack) and reference.stack_depth() > 1:
         anchors = np.isin(reference.altloc_id, list(BLANK_ALTLOC_IDS))
         selected = reference.mask(selection)
         if not selected.any():
             raise ValueError(f"No atoms in reference match selection '{selection}'")
-        return reference[:, anchors | selected]
-    stack, _ = map_altlocs_to_stack(reference, selection=selection, return_full_array=True)
-    return stack
+        model_ids = model_conformer_ids(reference.stack_depth())
+        return ReferenceConformers(reference[:, anchors | selected], model_ids)
+    stack, annotations = map_altlocs_to_stack(
+        reference, selection=selection, return_full_array=True
+    )
+    # annotations["altloc_id"] has shape (conformers, atoms). Each row holds blank labels
+    # for the anchor atoms and the altloc ID of that conformer.
+    altloc_ids = [
+        next(label for label in labels if label not in BLANK_ALTLOC_IDS)
+        for labels in annotations["altloc_id"].tolist()
+    ]
+    return ReferenceConformers(stack, altloc_ids)
 
 
 # Cached because many trials are scored against the same reference structure.
 @functools.cache
 def load_reference_conformers(
     reference_structure_path: Path, selections: tuple[str, ...]
-) -> dict[str, AtomArrayStack]:
+) -> dict[str, ReferenceConformers]:
     """Load a reference structure as a stack of its conformers, once for each selection.
 
     Parameters
@@ -119,11 +150,11 @@ def load_reference_conformers(
 
     Returns
     -------
-    dict[str, AtomArrayStack]
-        For each selection, the stack from ``build_reference_frames``. Each member of the
-        stack is one conformer of the reference (one altloc, or one model of a multi-model
-        reference). A selection is left out if its stack could not be built. The dictionary
-        is empty if the file does not exist.
+    dict[str, ReferenceConformers]
+        For each selection, the stack from ``build_reference_frames`` and its labels. Each
+        member of the stack is one conformer of the reference (one altloc, or one model of a
+        multi-model reference). A selection is left out if its stack could not be built. The
+        dictionary is empty if the file does not exist.
     """
     if not reference_structure_path.exists():
         logger.warning(f"Reference structure not found: {reference_structure_path}")
@@ -319,6 +350,38 @@ def parse_eval_args(description: str | None = None):
         "reflects just the selected residues and not the surrounding structure.",
     )
     return parser.parse_args()
+
+
+def protein_config_for(
+    trial: Trial, protein_configs: Mapping[str, ProteinConfig]
+) -> ProteinConfig | None:
+    """Find the protein configuration of a trial ignoring the case (upper, lower) of the
+    RCSB ID.
+
+    Parameters
+    ----------
+    trial
+        Trial to evaluate.
+    protein_configs
+        Protein configurations by protein, from ``ProteinConfig.from_csv``.
+
+    Returns
+    -------
+    ProteinConfig | None
+        The configuration, or ``None`` if the protein has none. A warning is logged then: the
+        protein configurations list the proteins that the user wants evaluated.
+    """
+    for protein in (trial.protein, trial.protein.upper(), trial.protein.lower()):
+        if protein in protein_configs:
+            protein_config = protein_configs[protein]
+            if protein_config.protein != protein:
+                raise ValueError(
+                    f"Protein name mismatch: expected {protein_config.protein}, got {protein}, "
+                    "make sure you loaded your protein configs with ProteinConfig.from_csv()."
+                )
+            return protein_config
+    logger.warning(f"Skipping protein with no configuration: {trial.protein}")
+    return None
 
 
 def results_json_paths(args: argparse.Namespace) -> list[Path]:

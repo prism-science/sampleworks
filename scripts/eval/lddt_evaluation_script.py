@@ -1,17 +1,23 @@
 import argparse
 import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
 
 import numpy as np
-import pandas as pd
 from atomworks.io.transforms.atom_array import ensure_atom_array_stack
 from atomworks.io.utils.io_utils import load_any
 from biotite.structure import AtomArray, AtomArrayStack
 from joblib import delayed, Parallel
 from loguru import logger
-from sampleworks.eval.eval_dataclasses import ProteinConfig, Trial
+from sampleworks.eval.eval_dataclasses import Reference, Trial
+from sampleworks.eval.export_utils import MetricStatus, MetricTable, Selection, write_export
 from sampleworks.eval.grid_search_eval_utils import (
     load_reference_conformers,
+    load_trial_tables,
     parse_eval_args,
+    protein_config_for,
+    results_json_paths,
     setup_evaluation_parameters,
     translate_selection,
 )
@@ -157,8 +163,10 @@ def nn_lddt_clustering(
     closest_ref_indices = np.argmax(cross_lddt_matrix, axis=0)
 
     # Compute the silhouette score assuming the nearest-reference neighbor clustering.
-    if len(np.unique(closest_ref_indices)) < 2:
-        sscore = np.nan  # All points are assigned to the same cluster, the score doesn't make sense
+    # The silhouette needs at least two occupied clusters, and more structures than clusters.
+    n_occupied_clusters = len(np.unique(closest_ref_indices))
+    if n_occupied_clusters < 2 or n_occupied_clusters >= len(closest_ref_indices):
+        sscore = np.nan
     else:
         lddt_distance = 1 - self_lddt_matrix
         ssamples = silhouette_samples(lddt_distance, closest_ref_indices, metric="precomputed")
@@ -187,126 +195,230 @@ def nn_lddt_clustering(
     }
 
 
+@dataclass
+class LddtTask:
+    """One trial and selection to evaluate against the altloc conformations of a
+    reference structure.
+
+    Attributes
+    ----------
+    trial
+        The trial to evaluate.
+    selection
+        The selection, as it is written in the protein configuration.
+    reference_conformers
+        The reference structure as a stack with one member per conformer, from
+        ``build_reference_frames``.
+    conformer_ids
+        The label of each member of ``reference_conformers``.
+    ids
+        ``output_id``, ``selection_id`` and ``reference_id`` of the rows of this task.
+    """
+
+    trial: Trial
+    selection: str
+    reference_conformers: AtomArrayStack
+    conformer_ids: list[str]
+    ids: dict[str, str | None]
+
+
+def unscored_rows(
+    ids: dict[str, str | None],
+    conformer_ids: list[str] | None,
+    status: MetricStatus,
+    reason: str,
+) -> tuple[dict, list[dict]]:
+    """Build the rows of a trial and selection that fail or skip (see LDDT section in
+    EVALUATION.md).
+
+    Parameters
+    ----------
+    ids
+        ``output_id``, ``selection_id`` and ``reference_id`` of the rows.
+    conformer_ids
+        Labels of the reference conformers, or ``None`` if the reference could not be read.
+    status
+        ``error`` or ``skipped``.
+    reason
+        Why there is no value.
+
+    Returns
+    -------
+    tuple[dict, list[dict]]
+        The ``silhouette`` row, and one ``predicted_occupancy`` row per reference conformer
+        (a single row without ``altloc_id`` if ``conformer_ids`` is ``None``).
+    """
+    unscored = {**ids, "status": status, "reason": reason}
+    occupancy_rows = [{**unscored, "altloc_id": altloc_id} for altloc_id in conformer_ids or [None]]
+    return {**unscored, "altloc_ids": conformer_ids}, occupancy_rows
+
+
 # TODO make more general: https://github.com/prism-science/sampleworks/issues/93
 def main(args: argparse.Namespace):
     all_trials, protein_configs = setup_evaluation_parameters(args)
 
     # Do the quick pass through all the "rows" of our output table to filter in those we can run.
-    filtered_trials = []
-    null_results = []
+    tasks: list[LddtTask] = []
+    selections: dict[tuple[Path, str], Selection] = {}
+    references: dict[str, Reference] = {}
+    # The silhouette row and the predicted_occupancy rows of each trial and selection.
+    results: list[tuple[dict, list[dict]]] = []
     for trial in all_trials:
-        if trial.protein in protein_configs:
-            protein = trial.protein
-        elif trial.protein.upper() in protein_configs:
-            protein = trial.protein.upper()
-        elif trial.protein.lower() in protein_configs:
-            protein = trial.protein.lower()
-        else:
-            # These we just skip over--we assume that the user has told us via the config file
-            # what results they are interested in.
-            logger.warning(f"Skipping protein with no configuration: {trial.protein}")
+        protein_config = protein_config_for(trial, protein_configs)
+        if protein_config is None:
             continue
 
-        protein_config = protein_configs[protein]
-        if protein_config.protein != protein:
-            raise ValueError(
-                f"Protein name mismatch: expected {protein_config.protein}, got {protein}, make"
-                f"sure you loaded your protein configs with ProteinConfig.from_csv()."
-            )
-
+        ids: dict[str, str | None] = {
+            "output_id": trial.output_id,
+            "selection_id": None,
+            "reference_id": None,
+        }
         reference_structure_path = trial.reference_structure_path
-        protein_reference_atom_arrays = (
-            load_reference_conformers(reference_structure_path, tuple(protein_config.selection))
-            if reference_structure_path is not None
-            else {}
+        if reference_structure_path is None or not reference_structure_path.exists():
+            reason = f"no reference structure: {reference_structure_path}"
+            logger.error(f"Skipping {trial.trial_dir}: {reason}")
+            results.append(unscored_rows(ids, None, MetricStatus.SKIPPED, reason))
+            continue
+        missing_files = [str(path) for path in trial.experiment_files if not path.exists()]
+        # The reference ids are file hashes, so every file of the reference is needed.
+        reference_id = None if missing_files else trial.reference.reference_id
+        if reference_id is not None:
+            references[reference_id] = trial.reference
+        protein_reference_atom_arrays = load_reference_conformers(
+            reference_structure_path, tuple(protein_config.selection)
         )
 
         for sel in protein_config.selection:
-            if sel not in protein_reference_atom_arrays:
-                logger.warning(
-                    f"Skipping {trial.protein_name}: no reference structure available "
-                    f"for selection '{sel}'."
+            if (reference_structure_path, sel) not in selections:
+                selections[(reference_structure_path, sel)] = Selection.of_structure(
+                    reference_structure_path, sel
                 )
-                trial_copy = trial.to_row()
-                trial_copy["selection"] = sel
-                null_results.append(trial_copy)
+            selection = selections[(reference_structure_path, sel)]
+            ids = {
+                "output_id": trial.output_id,
+                "selection_id": selection.selection_id,
+                "reference_id": reference_id,
+            }
+            if reference_id is None:
+                reason = f"experimental data file not found: {', '.join(missing_files)}"
+            elif sel not in protein_reference_atom_arrays:
+                reason = "the reference structure has no conformers for the selection"
+            else:
+                reason = None
+            if reason is not None:
+                logger.error(f"Skipping {trial.protein_name} selection '{sel}': {reason}.")
+                altloc_ids = list(selection.altloc_ids) or None
+                results.append(unscored_rows(ids, altloc_ids, MetricStatus.SKIPPED, reason))
                 continue
 
-            filtered_trials.append((trial, protein_config, protein_reference_atom_arrays[sel], sel))
+            reference_conformers, conformer_ids = protein_reference_atom_arrays[sel]
+            tasks.append(LddtTask(trial, sel, reference_conformers, conformer_ids, ids))
 
     # now we can more easily parallelize this loop.
     logger.debug("Starting LDDT evaluation loop. This may take a while...")
-    all_results = Parallel(n_jobs=args.n_jobs)(
-        delayed(process_trial_with_selection)(
-            trial, protein_config, px_seln_refernce_atom_array, selection
-        )
-        for trial, protein_config, px_seln_refernce_atom_array, selection in filtered_trials
+    results += Parallel(n_jobs=args.n_jobs)(
+        delayed(process_trial_with_selection)(task) for task in tasks
+    )
+    silhouette_rows = [silhouette_row for silhouette_row, _ in results]
+    predicted_occupancy_rows = [row for _, occupancy_rows in results for row in occupancy_rows]
+
+    write_export(
+        args.output_dir,
+        load_trial_tables(results_json_paths(args)),
+        job="lddt",
+        version=1,
+        settings={},
+        metrics=[
+            MetricTable(
+                name="silhouette",
+                version=1,
+                ids=("output_id", "selection_id", "altloc_ids", "reference_id"),
+                values={"avg_silhouette": "float64", "avg_silhouette_to_ref": "float64"},
+                rows=silhouette_rows,
+            ),
+            MetricTable(
+                name="predicted_occupancy",
+                version=1,
+                ids=("output_id", "selection_id", "altloc_id", "reference_id"),
+                values={"predicted_occupancy": "float64"},
+                rows=predicted_occupancy_rows,
+            ),
+        ],
+        selections=list(selections.values()),
+        references=list(references.values()),
+        strict=args.strict,
     )
 
-    df = pd.DataFrame(null_results + all_results)
-    df.to_csv(args.output_dir / "lddt_results.csv", index=False)
 
-
-def process_trial_with_selection(
-    trial: Trial,
-    protein_config: ProteinConfig,
-    px_seln_refernce_atom_array: AtomArrayStack,
-    selection_string: str,
-) -> dict[str, str | float | list[float]]:
-    """
+def process_trial_with_selection(task: LddtTask) -> tuple[dict, list[dict]]:
+    """Assign each ensemble member of a trial to its closest reference conformer.
 
     Parameters
     ----------
-    trial: Trial, a description of the structure generation trial
-    protein_config: ProteinConfig, specifying the locations of reference structures and maps
-    px_seln_refernce_atom_array: AtomArrayStack,
-        the atom array stack for the reference structure, which in principle could be fetched
-        using the protein_config, but for efficiency we load once previously and pass in here,
-        since this method will run many times in parallel using the same structure
-    selection_string: str, the selection string for the evaluation
+    task
+        The trial, the selection and the reference conformers. The reference structure is
+        loaded once and passed in here, since this method will run many times in parallel
+        using the same structure.
 
     Returns
     -------
-        A dictionary of results of LDDT-based clustering that can be collated in a dataframe.
-        In addition to the data in the `trial` object, this dictionary contains:
-        - occupancies: list[float], the occupancies of the selected atoms, computed as the
-            fraction of structures in the trial that are closest to one or the other
-            altloc of the reference structure. .
-        - avg_silhouette: float, the average silhouette score for the LDDT-based clustering
+        The row of the ``silhouette`` table, and the rows of the ``predicted_occupancy`` table
+        (one per reference conformer).
+        - predicted_occupancy: the fraction of structures in the trial that are closest to
+            the conformer of the reference structure.
+        - avg_silhouette: float, the average silhouette score for the LDDT-based clustering.
+            It is left out if every structure is closest to the same conformer, or if each
+            structure is closest to a different conformer.
         - avg_silhouette_to_ref: float,
             a sort of silhouette score, measuring each structure's relative "closeness" to the
             assigned reference altloc.
     """
-    logger.debug(f"Evaluating selection {selection_string} for protein {protein_config}")
-    result = trial.to_row()
-    result["error"] = None
-    result["selection"] = selection_string
-
+    trial, selection_string, ids, conformer_ids = (
+        task.trial,
+        task.selection,
+        task.ids,
+        task.conformer_ids,
+    )
+    logger.debug(f"Evaluating selection {selection_string} for {trial.protein_name}")
     try:
         # generated structures shouldn't have altlocs, don't need altloc="all".
         predicted_atom_array_stack = use_author_numbering(
             load_any(trial.refined_cif_path, extra_fields=["auth_seq_id", "auth_asym_id"])
         )
         clustering_results = nn_lddt_clustering(
-            px_seln_refernce_atom_array,
+            task.reference_conformers,
             ensure_atom_array_stack(predicted_atom_array_stack),
             translate_selection(selection_string),
         )
-
-        lddt_result_keys = ("occupancies", "avg_silhouette", "avg_silhouette_to_ref")
-        result.update({k: clustering_results[k] for k in lddt_result_keys})
-
-        logger.info(f"Successfully processed {trial.protein_name} w/ selection {selection_string}")
-
     except Exception as e:
         logger.error(f"Error processing trial {trial.trial_dir}: {e}")
         logger.error(f"  Traceback: {traceback.format_exc()}")
-        result["error"] = str(e)
-        result["avg_silhouette"] = np.nan
-        result["avg_silhouette_to_ref"] = np.nan
-        result["occupancies"] = []
+        return unscored_rows(ids, conformer_ids, MetricStatus.ERROR, str(e))
 
-    return result
+    logger.info(f"Successfully processed {trial.protein_name} w/ selection {selection_string}")
+    occupancies = cast("list[float]", clustering_results["occupancies"])
+    occupancy_rows = [
+        {
+            **ids,
+            "altloc_id": altloc_id,
+            "status": MetricStatus.SUCCESS,
+            "predicted_occupancy": float(occupancy),
+        }
+        for altloc_id, occupancy in zip(conformer_ids, occupancies)
+    ]
+    # NaN marks a score that does not exist.
+    scores = {
+        name: clustering_results[name]
+        for name in ("avg_silhouette", "avg_silhouette_to_ref")
+        if not np.isnan(clustering_results[name])
+    }
+    silhouette_row: dict = {**ids, "altloc_ids": conformer_ids, **scores}
+    if scores:
+        silhouette_row["status"] = MetricStatus.SUCCESS
+    else:
+        silhouette_row["status"] = MetricStatus.UNDEFINED
+        silhouette_row["reason"] = "neither silhouette score exists for this ensemble"
+    return silhouette_row, occupancy_rows
 
 
 if __name__ == "__main__":

@@ -1170,6 +1170,22 @@ def build_pairwise_altloc_arrays(
     return pairs
 
 
+def model_conformer_ids(n_models: int) -> list[str]:
+    """Label the conformers of a multi-model reference structure.
+
+    Parameters
+    ----------
+    n_models
+        Number of models in the structure file. Each model is one conformer.
+
+    Returns
+    -------
+    list[str]
+        ``model_0``, ``model_1`` and so on, in the order of the models in the file.
+    """
+    return [f"model_{i}" for i in range(n_models)]
+
+
 def load_conformer_pairs(
     path: Path,
 ) -> tuple[AtomArray, list[str], dict[tuple[str, str], tuple[AtomArrayStack, AtomArrayStack]]]:
@@ -1198,7 +1214,7 @@ def load_conformer_pairs(
     """
     structure = load_with_author_numbering(path)
     if isinstance(structure, AtomArrayStack) and structure.stack_depth() > 1:
-        conformer_ids = [f"model_{i}" for i in range(structure.stack_depth())]
+        conformer_ids = model_conformer_ids(structure.stack_depth())
         pair_arrays = {
             (conformer_ids[i], conformer_ids[j]): (structure[i : i + 1], structure[j : j + 1])
             for i in range(len(conformer_ids))
