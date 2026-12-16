@@ -185,7 +185,7 @@ pixi run -e protenix sampleworks-guidance \
 `--model` (and their checkpoint). Not every model supports every `--guidance-type`; latent
 optimization (`latent_opt`), for instance, is available for `protenix`, `rf3`, and `boltz1`.
 
-MSAs fetched from the MSA server are cached in `~/.sampleworks/msa`; set `MSA_CACHE_DIR` to cache them elsewhere. BioEmu2 fetches through its own client and cache instead (`BIOEMU2_MSA_CACHE`; see [docs/BIOEMU2_INTEGRATION.md](docs/BIOEMU2_INTEGRATION.md)).
+MSAs fetched from the MSA server are cached in `~/.sampleworks/msa`; set `MSA_CACHE_DIR` to cache them elsewhere. Every model, BioEmu2 included, shares this cache.
 
 ### Latent optimization (IT-opt)
 
