@@ -25,10 +25,15 @@ PORTED_SCRIPTS = {
         "bond_angle_outliers",
     },
     "run_and_process_tortoize.py": {"tortoize_residues", "tortoize_protein_stats"},
+    "run_and_process_phenix_clashscore.py": {"clashscore"},
 }
 # Tables that a job writes only if it uses selections and references.
 REFERENCE_TABLES = {"selections", "references", "reference_occupancy"}
-SCRIPTS_WITHOUT_REFERENCES = {"bond_geometry_eval.py", "run_and_process_tortoize.py"}
+SCRIPTS_WITHOUT_REFERENCES = {
+    "bond_geometry_eval.py",
+    "run_and_process_tortoize.py",
+    "run_and_process_phenix_clashscore.py",
+}
 # Tables that every export of a job with trials, selections and references holds.
 SHARED_TABLES = {
     "trials",
@@ -61,6 +66,11 @@ def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_
         pytest.importorskip("peppr", reason="peppr is installed in the analysis environments")
     if script_name == "run_and_process_tortoize.py" and shutil.which("tortoize") is None:
         pytest.skip("tortoize is installed in the analysis environments")
+    if (
+        script_name == "run_and_process_phenix_clashscore.py"
+        and shutil.which("phenix.clashscore") is None
+    ):
+        pytest.skip("phenix is not installed")
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1)
 
     load_script(_EVAL_SCRIPTS / script_name).main(fx)

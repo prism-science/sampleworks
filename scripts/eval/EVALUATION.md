@@ -186,11 +186,13 @@ neither z-score. If tortoize fails on a CIF file, each model in the file gets on
 table.
 
 ### `run_and_process_phenix_clashscore.py`
-Uses the phenix.clashscore program to compute the clashscore of the protein. It produces a single
-file in `--output-dir`: `clashscore_metrics.csv`, which contains one row per
-_model_ in the CIF file. (If there are 8 models in the CIF file, that CIF file will have 8 rows in
-the output file.) For each model, we report the clashscore as defined by the phenix.clashscore
+Uses the phenix.clashscore program to compute the clashscore of the protein. It writes one metric
+table, `clashscore.csv`, which contains one row per _model_ in the CIF file. (If there are 8 models in the CIF file, that CIF file will have
+8 rows in the table.) For each model, we report the clashscore as defined by the phenix.clashscore
 program, and the number of clashes.
+
+A row is `undefined` when phenix.clashscore reports no clashscore for the model. If phenix.clashscore fails on a CIF file, each model in the file gets one
+`error` row.
 
 ### `bond_geometry_eval.py`
 This script computes bond-length and bond-angle outliers for every bond and angle in every model in
