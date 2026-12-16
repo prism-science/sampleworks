@@ -311,6 +311,9 @@ class MSAManager:
 
         self._api_calls = 0
         self._cache_hits = 0
+        # MSA files and folders returned by get_msa; a caller clears this to see what one
+        # trial used.
+        self.served_msa_paths: list[Path] = []
 
     @staticmethod
     def _hash_arguments(data: MSAData, msa_pairing_strategy: str) -> str:
@@ -409,6 +412,7 @@ class MSAManager:
 
         else:
             raise ValueError(f"Unknown structure predictor: {structure_predictor}")
+        self.served_msa_paths.extend(msa_path_dict.values())
         return msa_path_dict
 
     def report_on_usage(self):

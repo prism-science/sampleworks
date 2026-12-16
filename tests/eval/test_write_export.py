@@ -19,6 +19,7 @@ from sampleworks.eval.export_utils import (
 )
 from sampleworks.eval.occupancy_utils import altloc_occupancies
 from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
+from sampleworks.utils.tracking import source_md5
 
 from tests.eval.export_reading import merge_jsonl, read_table
 
@@ -150,6 +151,7 @@ def test_manifest_lists_the_tables_and_defines_the_metrics(
 
     assert manifest["contract_version"] == 1
     assert manifest["written_by"]["job"] == "rscc"
+    assert manifest["written_by"]["source_md5"] == source_md5()
     assert {path.stem for path in export.iterdir()} == {*manifest["tables"], "manifest"}
     assert manifest["metrics"]["rscc"] == {
         "version": 1,

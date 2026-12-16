@@ -306,6 +306,9 @@ class GuidanceConfig:
     deposit_cif: Path | str | None = None
     # Altloc label to its occupancy in the experimental data, recorded for evaluation.
     altloc_occupancies: dict[str, float] | None = None
+    # Seed of every global random number generator. Left as None, the run picks one and
+    # records it here, so the trial can be repeated.
+    seed: int | None = None
 
     # DO NOT remove the **kwargs, it is for compatibility with argparse.
     def add_argument(self, name: str, default: Any = None, **kwargs):
@@ -441,6 +444,7 @@ class GuidanceConfig:
             sequence=resolve_sequence_arg(args.sequence),
             deposit_cif=args.deposit_cif,
             altloc_occupancies=altloc_occupancies,
+            seed=args.seed,
         )
 
         # __post_init__ already set defaults for model/guidance-specific
@@ -854,6 +858,13 @@ def add_generic_args(parser: argparse.ArgumentParser | GuidanceConfig):
         "job_metadata.json, where evaluation reads the reference occupancies from.",
     )
     parser.add_argument("--output-dir", type=str, default="output", help="Output directory")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed. Without it, the run picks a random seed and records it in "
+        "job_metadata.json. Pass a recorded seed to repeat a trial.",
+    )
     parser.add_argument(
         "--log-path", type=str, default="", help="Log file path (default: output-dir/run.log)"
     )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import secrets
 import traceback
 from collections import Counter
 from collections.abc import Iterator
@@ -71,6 +72,7 @@ from sampleworks.utils.guidance_script_arguments import (
 )
 from sampleworks.utils.msa import MSAManager
 from sampleworks.utils.sequence import apply_sequence_override, infer_sequence_override
+from sampleworks.utils.tracking import write_job_metadata
 
 
 # The following imports aren't compatible with each other and are supported in separate
@@ -106,7 +108,7 @@ except ImportError:
     BioEmu2Wrapper = None  # ty:ignore[invalid-assignment]
     logger.warning("Failed to import BioEmu2, hopefully you're running a different model")
 
-from sampleworks.utils.torch_utils import try_gpu
+from sampleworks.utils.torch_utils import seed_all_rngs, try_gpu
 
 
 _RCSB_CACHE = Path("~/.sampleworks/rcsb").expanduser()
@@ -774,6 +776,13 @@ def run_guidance(args: GuidanceConfig, model_wrapper, device) -> JobResult:
     handle = logger.add(
         log_path, level="INFO", filter=lambda rec: rec["extra"].get("special", False) is True
     )
+    # Side effect: a run without a seed gets one here, so that the seed is recorded with it.
+    if args.seed is None:
+        args.seed = secrets.randbits(32)
+    seed_all_rngs(args.seed)
+    msa_manager = getattr(model_wrapper, "msa_manager", None)
+    if msa_manager is not None:
+        msa_manager.served_msa_paths.clear()
     started_at = datetime.now()
     try:
         with logger.contextualize(special=True):
@@ -787,7 +796,8 @@ def run_guidance(args: GuidanceConfig, model_wrapper, device) -> JobResult:
     finally:
         logger.remove(handle)
 
-    _write_job_metadata(args.output_dir, args, job_result)
+    served_msa_paths = msa_manager.served_msa_paths if msa_manager is not None else ()
+    write_job_metadata(args.output_dir, args, job_result, served_msa_paths)
     return job_result
 
 
@@ -1100,51 +1110,6 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
         with open(stats_path, "w") as f:
             json.dump(model_wrapper._chiral_grad_stats, f, indent=2)
         logger.info(f"Saved chiral gradient stats to {stats_path}")
-
-
-def _write_job_metadata(
-    output_dir: str | Path,
-    args: GuidanceConfig,
-    job_result: JobResult,
-) -> None:
-    """Write ``job_metadata.json`` merging GuidanceConfig and JobResult fields.
-
-    Both :py:meth:`GuidanceConfig.as_dict` and :py:meth:`JobResult.as_dict` apply
-    container-to-host path remapping, so the merged file is consistent regardless of
-    where the run executed.
-
-    Parameters
-    ----------
-    output_dir : str | Path
-        Directory in which to write ``job_metadata.json``. Created if missing.
-    args : GuidanceConfig
-        Configuration used for the guidance run. Provides the base metadata payload.
-    job_result : JobResult
-        Completed job result. Its fields (notably ``started_at``, ``finished_at``,
-        ``runtime_seconds``, ``status``, ``exit_code``) are merged on top of the
-        ``GuidanceConfig`` payload.
-
-    Notes
-    -----
-    ``args.protein`` is the grid-search protein name, which may carry occupancy tokens
-    (``3T94_1.0occA``). ``protein`` records the RCSB id parsed from it, so evaluation can match
-    protein configurations keyed by id, and ``protein_name`` keeps the full name. Names that
-    are not an RCSB id plus occupancy tokens are recorded unchanged in both keys.
-    ``altloc_occupancies`` is recorded from ``args.altloc_occupancies``, as a JSON object or
-    ``null`` when not given, and never parsed from the protein name.
-    """
-    metadata = args.as_dict()
-    metadata.update(job_result.as_dict())
-    # as_dict() writes the occupancies as a string for the CIF.
-    # Evaluation reads them as a JSON object.
-    metadata["altloc_occupancies"] = args.altloc_occupancies
-    protein_name = str(args.protein)
-    metadata["protein"] = rcsb_id_from_protein_name(protein_name) or protein_name
-    metadata["protein_name"] = protein_name
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with open(output_dir / "job_metadata.json", "w") as fp:
-        json.dump(metadata, fp)
 
 
 def epoch_seconds(time_to_convert: datetime) -> float:
