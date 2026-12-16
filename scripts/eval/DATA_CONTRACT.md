@@ -188,7 +188,7 @@ Every metric table has the IDs listed in the metric ID table (a list of `altloc_
 | `bond_length`, `bond_angle` | `bond_geometry` | `outlier_fraction` |
 | `bond_length_outliers` | `bond_geometry` | the two atoms, `bond_length`, `lower_bound`, `upper_bound` |
 | `bond_angle_outliers` | `bond_geometry` | the three atoms, `outer_atom_distance` (the distance between the two outer atoms), `lower_bound`, `upper_bound` |
-| `tortoize_residues` | `tortoize` | `ramachandran_z_score`, `torsion_z_score`. The residue columns `asymID`, `compID` and `seqID` identify the row. They are empty only in the `error` row that an ensemble member gets when tortoize fails on its CIF file. |
+| `tortoize_residues` | `tortoize` | `strandID` (the author chain), `insCode` (the insertion code), `ss_type` (the secondary structure that tortoize assigns to the residue), `ramachandran_z_score`, `torsion_z_score`. The residue columns `asymID`, `compID` and `seqID` identify the row. They are empty only in the `error` row that an ensemble member gets when tortoize fails on its CIF file. |
 | `tortoize_protein_stats` | `tortoize` | `ramachandran_z_score`, `ramachandran_jackknife_sd`, `torsion_z_score`, `torsion_jackknife_sd` |
 | `training_cluster` | `count_cluster_within_rmsd.py` | `n_assigned` (a JSON dictionary from `altloc_id` to the number of members assigned to it), `n_cluster_evaluated`, `n_unassigned`, `n_selected_resids_missing_in_reference` |
 | `altloc_classification` | `classify_altloc_regions` | `change_class` |
@@ -417,6 +417,9 @@ Each column’s type is written down here and in the export’s `manifest.json`.
 | `tortoize_residues` | `seqID` | string |
 | `tortoize_residues` | `status` | string |
 | `tortoize_residues` | `reason` | string |
+| `tortoize_residues` | `strandID` | string |
+| `tortoize_residues` | `insCode` | string |
+| `tortoize_residues` | `ss_type` | string |
 | `tortoize_residues` | `ramachandran_z_score` | float64 |
 | `tortoize_residues` | `torsion_z_score` | float64 |
 | `tortoize_protein_stats` | `evaluation_id` | string |
