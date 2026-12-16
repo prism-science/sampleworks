@@ -349,32 +349,87 @@ def test_analysis_preset_builds_eval_script_invocations(monkeypatch: pytest.Monk
     ]
 
 
-def test_pre_jobs_run_before_main_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sequential pre-jobs complete before regular jobs are launched."""
+@pytest.mark.parametrize(
+    ("first_pre_exit", "main_exit", "expected_exit", "expected_marker", "main_runs"),
+    [
+        pytest.param(0, 0, 0, "pre1 pre2", True, id="all-succeed"),
+        pytest.param(3, 0, 1, "pre1", False, id="first-pre-job-fails"),
+        pytest.param(0, 3, 1, "pre1 pre2", True, id="main-job-fails"),
+    ],
+)
+def test_pre_jobs_run_before_main_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_pre_exit: int,
+    main_exit: int,
+    expected_exit: int,
+    expected_marker: str,
+    main_runs: bool,
+) -> None:
+    """Run pre-jobs in order before main jobs, and stop at the first failure.
+
+    Two pre-jobs append to a shared marker file; the main job checks both ran
+    before it. A failing pre-job must stop the remaining pre-jobs and every main
+    job, and any failure must make ``run`` return 1.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Project directory the jobs run in, and parent of the results directory.
+    monkeypatch : pytest.MonkeyPatch
+        Points the runner at ``tmp_path`` and the current Python interpreter.
+    first_pre_exit : int
+        Exit code of the first pre-job, after it writes the marker.
+    main_exit : int
+        Exit code of the main job, after it writes its own marker.
+    expected_exit : int
+        Exit code ``run`` must return.
+    expected_marker : str
+        Marker contents once the run ends: which pre-jobs ran, in order.
+    main_runs : bool
+        Whether the main job must have been launched.
+    """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SAMPLEWORKS_PIXI_PROJECT_DIR", str(tmp_path))
     monkeypatch.delenv("SAMPLEWORKS_FORCE_PIXI", raising=False)
     monkeypatch.setenv("SAMPLEWORKS_ANALYSIS_PYTHON", sys.executable)
-    pre_script = tmp_path / "pre.py"
+    first_pre_script = tmp_path / "pre1.py"
+    second_pre_script = tmp_path / "pre2.py"
     main_script = tmp_path / "main.py"
-    pre_script.write_text("from pathlib import Path\nPath('marker').write_text('pre')\n")
+    first_pre_script.write_text(
+        "from pathlib import Path\n"
+        "Path('marker').write_text('pre1')\n"
+        f"raise SystemExit({first_pre_exit})\n"
+    )
+    second_pre_script.write_text(
+        "from pathlib import Path\n"
+        "marker = Path('marker')\n"
+        "marker.write_text(marker.read_text() + ' pre2')\n"
+    )
     main_script.write_text(
         "from pathlib import Path\n"
-        "assert Path('marker').read_text() == 'pre'\n"
+        "assert Path('marker').read_text() == 'pre1 pre2'\n"
         "Path('main').write_text('main')\n"
+        f"raise SystemExit({main_exit})\n"
     )
     custom = tmp_path / "custom.toml"
     custom.write_text(
         'description = "custom"\n'
-        '[[pre_jobs]]\nname = "pre"\nenv = "analysis"\ngpus = "none"\n'
-        f'script = "{pre_script}"\noutput_subdir = "pre"\noutput_arg = ""\n'
+        '[[pre_jobs]]\nname = "pre1"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{first_pre_script}"\noutput_subdir = "pre1"\noutput_arg = ""\n'
+        '[[pre_jobs]]\nname = "pre2"\nenv = "analysis"\ngpus = "none"\n'
+        f'script = "{second_pre_script}"\noutput_subdir = "pre2"\noutput_arg = ""\n'
         '[[jobs]]\nname = "main"\nenv = "analysis"\ngpus = "none"\n'
         f'script = "{main_script}"\noutput_subdir = "main"\noutput_arg = ""\n'
     )
     preset = loader.load_preset(str(custom))
+    results_dir = tmp_path / "results"
 
-    assert runner.run(preset, results_dir=tmp_path / "results") == 0
-    assert (tmp_path / "main").read_text() == "main"
+    assert runner.run(preset, results_dir=results_dir) == expected_exit
+    assert (tmp_path / "marker").read_text() == expected_marker
+    assert (tmp_path / "main").exists() == main_runs
+    assert (results_dir / "pre1").is_dir()
+    assert (results_dir / "main").is_dir() == main_runs
 
 
 def test_analysis_cli_lists_analysis_presets(capsys: pytest.CaptureFixture[str]) -> None:
