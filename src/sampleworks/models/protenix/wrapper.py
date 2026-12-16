@@ -237,9 +237,7 @@ class ProtenixWrapper:
         self.checkpoint_path = checkpoint_path
         self.device = torch.device(device)
 
-        # Protenix puts extra required information in the .a3m files about species/taxonomy,
-        # easiest to just use their server for now, but I'm not a fan.
-        self.msa_manager = MSAManager(msa_server_url="https://protenix-server.com/api/msa")
+        self.msa_manager = MSAManager()
 
         self.cache_path = Path(checkpoint_path).parent.expanduser().resolve()
 
@@ -357,7 +355,7 @@ class ProtenixWrapper:
             }
             msa_paths = self.msa_manager.get_msa(
                 sequence_data,
-                msa_pairing_strategy="complete",  # not actually passed through for Protenix
+                msa_pairing_strategy="greedy",
                 structure_predictor=StructurePredictor.PROTENIX,
             )
 
