@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Generic, Protocol, runtime_checkable, TYPE_CHECKING, TypeVar
+from collections.abc import Mapping
+from typing import Any, Generic, NamedTuple, Protocol, runtime_checkable, TYPE_CHECKING, TypeVar
 
 import torch
 from jaxtyping import Float
@@ -173,6 +174,45 @@ ModelWrapperT = TypeVar(
 )
 
 
+class StepPerturbation(NamedTuple):
+    """The random draw one sampling step makes, kept so the step can be repeated exactly.
+
+    A step centers the structure, optionally rotates and translates it into a random frame
+    ("augmentation"), and adds Gaussian noise. Both are drawn fresh on every call, so two
+    calls on the same state give different results. Carrying them lets a caller run the
+    same step twice -- once to see the prediction, once to backpropagate through it one
+    ensemble member at a time -- and get an identical trajectory.
+
+    ``transform`` holds the augmentation's rotation and translation, or None when
+    augmentation is off. ``eps`` is the Gaussian noise already scaled by the step's noise
+    level, shaped like the coordinates.
+    """
+
+    transform: Mapping[str, Any] | None
+    eps: Any
+
+    def select(self, index: int) -> StepPerturbation:
+        """Return this draw restricted to one ensemble member.
+
+        Parameters
+        ----------
+        index
+            Position along the leading batch axis.
+
+        Returns
+        -------
+        StepPerturbation
+            That member's own rotation, translation and noise, keeping a leading axis of
+            length one so it still steps like a batch.
+        """
+        transform = (
+            None
+            if self.transform is None
+            else {key: value[index : index + 1] for key, value in self.transform.items()}
+        )
+        return StepPerturbation(transform=transform, eps=self.eps[index : index + 1])
+
+
 @dataclass(frozen=True, slots=True)
 class SamplerStepOutput(Generic[StateT]):  # noqa: UP046
     """Output from a single sampler step.
@@ -195,6 +235,9 @@ class SamplerStepOutput(Generic[StateT]):  # noqa: UP046
     :math:`\log q_{\text{base}}(x_{t+1}|x_t) - \log q_{\text{guided}}(x_{t+1}|x_t)`.
 
     None if: deterministic step, no guidance applied, or correction not computable."""
+
+    perturbation: StepPerturbation | None = None
+    """The random draw this step made, for a caller that needs to repeat the same step."""
 
 
 @runtime_checkable

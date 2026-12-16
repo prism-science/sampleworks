@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 from jaxtyping import Float, Int
 
-from sampleworks.core.losses.protocol import LossFunctionProtocol, prepare_loss_if_needed
+from sampleworks.core.losses.protocol import (
+    accumulable_or_none,
+    LossFunctionProtocol,
+    prepare_loss_if_needed,
+)
 
 
 if TYPE_CHECKING:
@@ -89,6 +93,9 @@ class CompositeLoss:
         self.losses = list(losses)
         self.weights = [float(w) for w in weights]
         self.schedules = list(schedules)
+        # How many tensors each term's member_contributions returned, so
+        # reduce_contributions can split a slice's flat tuple back up by term.
+        self._arities: list[int] | None = None
 
     def __call__(
         self,
@@ -118,6 +125,97 @@ class CompositeLoss:
         total = torch.zeros((), dtype=coordinates.dtype, device=coordinates.device)
         for loss, weight in zip(self.losses, self.weights, strict=True):
             total = total + weight * loss(coordinates, elements, b_factors, occupancies)
+        return total
+
+    @property
+    def supports_accumulation(self) -> bool:
+        """Whether every combined term can be scored one ensemble member at a time."""
+        return all(accumulable_or_none(loss) is not None for loss in self.losses)
+
+    def member_contributions(
+        self,
+        coordinates: Float[torch.Tensor, "batch n_atoms 3"],
+        elements: Int[torch.Tensor, "batch n_atoms"],
+        b_factors: Float[torch.Tensor, "batch n_atoms"],
+        occupancies: Float[torch.Tensor, "batch n_atoms"],
+    ) -> tuple[torch.Tensor, ...]:
+        """Every term's contributions for one slice of the ensemble, concatenated.
+
+        The terms' results are flattened into one tuple, and how many tensors each
+        term produced is recorded so :meth:`reduce_contributions` can hand each term
+        back its own. A term's arity is fixed by the loss, so the two methods agree
+        for any slice. See
+        :class:`~sampleworks.core.losses.protocol.AccumulableLossFunctionProtocol`.
+
+        Parameters
+        ----------
+        coordinates, elements, b_factors, occupancies
+            As :meth:`__call__`, with a batch axis covering only this slice.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            The terms' contributions in term order.
+
+        Raises
+        ------
+        TypeError
+            If any combined term cannot be scored member by member.
+        """
+        parts: list[torch.Tensor] = []
+        arities: list[int] = []
+        for loss in self.losses:
+            accumulable = accumulable_or_none(loss)
+            if accumulable is None:
+                raise TypeError(
+                    f"{type(loss).__name__} cannot be scored one ensemble member at a time, "
+                    "so this combination cannot be either. Check supports_accumulation before "
+                    "asking for per-member scoring."
+                )
+            contribution = accumulable.member_contributions(
+                coordinates, elements, b_factors, occupancies
+            )
+            parts.extend(contribution)
+            arities.append(len(contribution))
+        self._arities = arities
+        return tuple(parts)
+
+    def reduce_contributions(
+        self, contributions: Sequence[tuple[torch.Tensor, ...]]
+    ) -> Float[torch.Tensor, ""]:
+        """Reduce each term over the slices, then take the weighted sum.
+
+        Parameters
+        ----------
+        contributions
+            One :meth:`member_contributions` result per slice, in batch order.
+
+        Returns
+        -------
+        Float[torch.Tensor, ""]
+            The scalar ``__call__`` would have returned for the whole batch.
+
+        Raises
+        ------
+        RuntimeError
+            If :meth:`member_contributions` has not run, so the terms' arities are unknown.
+        """
+        if self._arities is None:
+            raise RuntimeError(
+                "CompositeLoss.reduce_contributions needs the term shapes that "
+                "member_contributions records; call that first."
+            )
+        total = None
+        start = 0
+        for loss, weight, arity in zip(self.losses, self.weights, self._arities, strict=True):
+            accumulable = accumulable_or_none(loss)
+            assert accumulable is not None  # member_contributions already rejected the others
+            term = accumulable.reduce_contributions(
+                [part[start : start + arity] for part in contributions]
+            )
+            total = weight * term if total is None else total + weight * term
+            start += arity
+        assert total is not None  # __init__ rejects an empty combination
         return total
 
     def at_progress(self, progress: float) -> CompositeLoss:
