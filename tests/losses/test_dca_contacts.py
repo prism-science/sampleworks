@@ -239,3 +239,63 @@ def test_builder_requires_contacts_path():
     """The loss cannot be built without restraints."""
     with pytest.raises(ValueError, match="contacts-path"):
         build_dca_contacts_loss(DCAContactsOptions(), context=None)
+
+
+def write_restraints_with_sequence(tmp_path, sequence, attractive=()):
+    """Write a restraints JSON recording the sequence its indices count along."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "contacts.json"
+    path.write_text(
+        json.dumps(
+            {
+                "atom_type": "CB",
+                "index_base": 1,
+                "sequence": sequence,
+                "attractive": list(attractive),
+                "repulsive": [],
+            }
+        )
+    )
+    return path
+
+
+def test_matching_sequence_is_accepted(tmp_path):
+    """A model whose residues match the recorded sequence prepares normally."""
+    atom_array = poly_alanine(6)
+    path = write_restraints_with_sequence(
+        tmp_path, "A" * 6, attractive=[{"i": 1, "j": 4, "lower": 3.2, "upper": 8.0}]
+    )
+    loss = DCAContactsLossFunction(contacts_path=path)
+    loss.prepare(loss_inputs_for(atom_array))
+    assert loss._pairs.shape[0] == 1
+
+
+def test_model_with_extra_residues_is_rejected(tmp_path):
+    """A predictor that models residues the deposit lacks shifts every later index."""
+    atom_array = poly_alanine(8)
+    path = write_restraints_with_sequence(
+        tmp_path, "A" * 6, attractive=[{"i": 1, "j": 4, "lower": 3.2, "upper": 8.0}]
+    )
+    loss = DCAContactsLossFunction(contacts_path=path)
+    with pytest.raises(ValueError, match="6-residue chain but chain A of the model has 8"):
+        loss.prepare(loss_inputs_for(atom_array))
+
+
+def test_same_length_different_sequence_is_rejected(tmp_path):
+    """Equal residue counts do not mean the same residues."""
+    atom_array = poly_alanine(6)
+    path = write_restraints_with_sequence(
+        tmp_path, "AAGGAA", attractive=[{"i": 1, "j": 4, "lower": 3.2, "upper": 8.0}]
+    )
+    loss = DCAContactsLossFunction(contacts_path=path)
+    with pytest.raises(ValueError, match="differs from the sequence"):
+        loss.prepare(loss_inputs_for(atom_array))
+
+
+def test_restraints_without_a_recorded_sequence_still_prepare(tmp_path):
+    """Files built before the sequence was recorded keep working, with a warning."""
+    atom_array = poly_alanine(6)
+    loss = prepared_loss(
+        tmp_path, atom_array, attractive=[{"i": 1, "j": 4, "lower": 3.2, "upper": 8.0}]
+    )
+    assert loss._pairs.shape[0] == 1

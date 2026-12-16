@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import biotite.structure as struc
 import numpy as np
 import torch
+from biotite.sequence import ProteinSequence
 from jaxtyping import Float, Int
 from loguru import logger
 from torch import Tensor
@@ -71,6 +72,73 @@ def _polymer_residue_atom_lookup(
         lookup[(chain_id, ordinal)] = atom_idx
 
     return lookup
+
+
+def _one_letter(residue_name: str) -> str:
+    """One-letter code for a residue name, ``X`` for anything the CCD alphabet lacks."""
+    try:
+        return ProteinSequence.convert_letter_3to1(residue_name)
+    except KeyError:
+        return "X"
+
+
+def _check_sequence_matches(
+    spec: dict,
+    atom_array: AtomArray,
+    lookup: dict[tuple[str, int], int],
+    chain_id: str,
+) -> None:
+    """Fail if the model's residues are not the ones the pair indices count along.
+
+    Pair indices are ordinals into the sequence the Potts model was fitted to, which is
+    the deposited structure's. A predictor that models residues the deposit leaves out,
+    or that drops some, shifts every later ordinal, and the pairs would still resolve --
+    onto the wrong residues. Comparing the recorded sequence to the model's catches that.
+
+    Restraint files written before the sequence was recorded carry none, and are passed
+    with a warning rather than rejected.
+
+    Raises
+    ------
+    ValueError
+        If the model's residues disagree with the recorded sequence.
+    """
+    reference = str(spec.get("sequence", ""))
+    if not reference:
+        logger.warning(
+            "dca_contacts: this restraints file records no sequence, so there is no check "
+            "that the model's residues are the ones its pair indices count along. Rebuild "
+            "it with scripts/potts/build_dca_contacts.py to get that check."
+        )
+        return
+
+    ordinals = sorted(ordinal for chain, ordinal in lookup if chain == chain_id)
+    model_sequence = "".join(
+        _one_letter(str(atom_array.res_name[lookup[(chain_id, o)]])) for o in ordinals
+    )
+    # A residue either side reads as X, which matches anything, so a modified residue named
+    # differently by the predictor and the deposit is not a mismatch.
+    if len(model_sequence) == len(reference) and all(
+        model == ref or "X" in (model, ref)
+        for model, ref in zip(model_sequence, reference, strict=True)
+    ):
+        return
+
+    if len(model_sequence) != len(reference):
+        raise ValueError(
+            f"dca_contacts: the restraints were built for a {len(reference)}-residue chain "
+            f"but chain {chain_id} of the model has {len(model_sequence)}. Its pair indices "
+            "would land on the wrong residues."
+        )
+    n_differing = sum(
+        model != ref and "X" not in (model, ref)
+        for model, ref in zip(model_sequence, reference, strict=True)
+    )
+    raise ValueError(
+        f"dca_contacts: chain {chain_id} of the model differs from the sequence the "
+        f"restraints were built for at {n_differing} of {len(reference)} positions. Its "
+        "pair indices would land on the wrong residues."
+    )
 
 
 class DCAContactsLossFunction:
@@ -143,6 +211,7 @@ class DCAContactsLossFunction:
         if not available_chains:
             raise ValueError("dca_contacts found no polymer residues in model atom array.")
         default_chain = available_chains[0]
+        _check_sequence_matches(self._spec, atom_array, lookup, default_chain)
 
         pairs: list[tuple[int, int]] = []
         lowers: list[float] = []
