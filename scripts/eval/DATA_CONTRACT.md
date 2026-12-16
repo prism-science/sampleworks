@@ -2,7 +2,7 @@
 
 Contract version: 1.
 
-This document is the contract from [RFC 0001](https://rfcs.sampleworks.dev/rfc/0001), which has the reasoning behind it, along with [adding a metric](https://rfcs.sampleworks.dev/rfc/0001#adding-a-metric) and [when a metric needs a new ID](https://rfcs.sampleworks.dev/rfc/0001#when-a-metric-needs-a-new-id). This contract is how we expect exports to be written and read. Extra columns are allowed, and no code enforces the contract by default.
+This document is the contract from [RFC 0001](https://rfcs.sampleworks.dev/rfc/0001), which has the reasoning behind it, along with [adding a metric](https://rfcs.sampleworks.dev/rfc/0001#adding-a-metric) and [when a metric needs a new ID](https://rfcs.sampleworks.dev/rfc/0001#when-a-metric-needs-a-new-id). This contract is how we expect exports to be written and read. Extra columns are allowed, and no code enforces the contract by default. With `--strict`, an analysis job fails when its export breaks the contract.
 
 ## The contract
 
@@ -97,6 +97,16 @@ Every export contains the shared tables connected to each metric table:
 
 Every column of these tables and of the metric tables is listed in [column types](#column-types).
 
+Each ID is a hash of the information in the row. So two analysis jobs that describe the same exact results produce the same ID, and merging is a union:
+
+- `file_id`: the MD5 of the file’s bytes, so a moved file keeps its ID. `path` records where the writing job found the file.
+- `output_id`: the `trial_id` plus the output file’s name, so a refined CIF has one ID however many ensemble members it holds.
+- `selection_id`: the structure’s `file_id` plus the selection text.
+- `reference_id`: the `file_id`s of its experimental data files and structure plus its `settings`.
+- `evaluation_id`: the job name, its version and its `settings`.
+
+`selection_id`, `reference_id` and `evaluation_id` are the MD5 of a JSON list written with `json.dumps(parts, sort_keys=True)`. The lists are `[file_id, selection_text]`, `[sorted experiment_file_ids, structure_file_id, settings]` and `[job, version, settings]`.
+
 Each metric gets its own table with one row per applied measurement. Its primary key is the combination of the IDs in the metric ID table (a composite key), and each of those IDs is a foreign key to the shared table it names. `reason` explains any `status` other than `success`, and the value columns are empty unless the `status` is `success`. In a table with more than one value column, a `success` row can still have one empty value, which means that value alone doesn’t exist for the row. An ID can be empty only when the `status` isn’t `success` and its target doesn’t exist, e.g. a `skipped` row for a protein with no reference structure has no `reference_id`. A failed selection therefore shows up as a row with a reason, instead of a NaN or a missing row. `status` is an enum column with four values:
 
 - `success`: the value columns hold the result.
@@ -188,8 +198,9 @@ Every metric table has the IDs listed in the metric ID table (a list of `altloc_
 
 Occupancy is a property of the reference. We have no way to read occupancy directly from a map without a modeled structure, and for synthetic data the map is defined by its generation occupancies. The occupancies are rows of the `reference_occupancy` table, one row per reference, selection and `altloc_id`:
 
-- **Synthetic map:** the map’s generation occupancies. They are part of the reference’s settings, because they define how the map was prepared, and the analysis job copies them into `reference_occupancy`. `generate_synthetic_density.py` applies them in memory and saves the structure only with `--save-structure`, so a reference mmCIF is not a reliable record of them.
-- **Experimental data:** the occupancies in the reference structure’s mmCIF. These were refined against the map, and they can differ from the occupancies produced by a trial, which is what we want to evaluate.
+- **Synthetic map:** the map’s generation occupancies. They are part of the reference’s `settings`, as `occupancies`, because they define how the map was prepared, and the analysis job copies them into `reference_occupancy`. `generate_synthetic_density.py` applies them in memory and saves the structure only with `--save-structure`, so a reference mmCIF is not a reliable record of them.
+- **Experimental data:** the occupancies in the reference structure’s mmCIF. Each altloc’s value is the occupancy that the selected atoms with that altloc label share. If they do not all share one occupancy, the value is a JSON dictionary with one entry per occupancy. Each key is a selection string of every selected residue of the altloc that has that occupancy, such as `{"chain_id == 'A' and ((res_id == 329) or (res_id == 331))": 0.5, "chain_id == 'A' and ((res_id == 330))": 0.6}`. These were refined against the map, and they can differ from the occupancies produced by a trial, which is what we want to evaluate.
+- **Multi-model reference structure:** each model gets the occupancy 1 / (number of models), because the generally the individual models don't have weights. Occupancies recorded in the `reference.csv` `settings` are used instead when the keys are the `model_<i>` labels. With any other keys the `reference_occupancy` row is `skipped`, and the recorded occupancies need to be edited.
 
 A metric row reaches the occupancy values through its `reference_id` and `selection_id`.
 
@@ -230,7 +241,7 @@ The `metrics` entry is each metric’s table definition, so a reader can give th
     "reference_occupancy": {
       "version": 1,
       "ids": ["reference_id", "selection_id", "altloc_id"],
-      "values": {"occupancy": "float64"}
+      "values": {"occupancy": "float64 or JSON dictionary"}
     }
   }
 }
@@ -435,6 +446,6 @@ Each column’s type is written down here and in the export’s `manifest.json`.
 | `reference_occupancy` | `altloc_id` | string |
 | `reference_occupancy` | `status` | string |
 | `reference_occupancy` | `reason` | string |
-| `reference_occupancy` | `occupancy` | float64 |
+| `reference_occupancy` | `occupancy` | float64 or JSON dictionary |
 
 </details>
