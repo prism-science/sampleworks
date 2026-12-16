@@ -18,6 +18,7 @@ _EVAL_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "eval"
 PORTED_SCRIPTS = {
     "rscc_grid_search_script.py": {"rscc"},
     "lddt_evaluation_script.py": {"silhouette", "predicted_occupancy"},
+    "rmsd_evaluation_script.py": {"min_altloc_rmsd"},
     "bond_geometry_eval.py": {
         "bond_length",
         "bond_angle",

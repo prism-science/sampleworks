@@ -311,6 +311,28 @@ does not exist either. The `predicted_occupancy` rows are `success` in both case
 exist or has no conformers for the selection, or when an experimental data file listed for
 the trial does not exist (see the `rscc` rows above).
 
+### `rmsd_evaluation_script.py`
+Like the LDDT script, this script compares the models in each CIF file with the altlocs of a
+reference structure, for every selection defined in the `--protein-configs-csv`. Each
+model is superimposed on each altloc of the reference structure, and the all-atom RMSD is computed
+over the selected atoms.
+
+This script writes one metric table, `min_altloc_rmsd.csv`. It contains one row per output CIF,
+selection and reference altloc:
+
+| column        | description                                                                    | example value  |
+|---------------|--------------------------------------------------------------------------------|----------------|
+| evaluation_id | the run of this script, a row of `evaluations.jsonl`                           |                |
+| output_id     | the output CIF, a row of `trial_outputs.csv`                                   |                |
+| selection_id  | the selection of the reference structure, a row of `selections.csv`            |                |
+| altloc_id     | the altloc of the reference structure (`model_<i>` for a multi-model ensemble) | A (or model_0) |
+| reference_id  | the reference structure, a row of `references.jsonl`                           |                |
+| status        | `success`, `error`, `undefined` or `skipped`                                   | success        |
+| reason        | why the status is not `success`                                                |                |
+| min_rmsd      | the lowest RMSD (Å) of any model in the output CIF to this altloc              | 0.42           |
+
+Rows are `error` when the calculation fails, and `skipped` in the same cases as the LDDT rows above.
+
 # Reading exports
 The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md). Read every CSV table as text and
 convert the value columns afterwards. For example, a function like `read_table` below works for both

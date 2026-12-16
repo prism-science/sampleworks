@@ -294,24 +294,28 @@ def test_rmsd_script_scores_label_moved_output(rscc_fixture_factory, rmsd_script
 
     rmsd_script.main(fx)
 
-    df = pd.read_csv(fx.output_dir / "min_altloc_rmsd_results.csv")
-    assert len(df) == 1
-    row = df.iloc[0]
-    assert row["min_rmsd_to_A"] == pytest.approx(0.0, abs=1e-4)
-    assert row["min_rmsd_to_B"] > 0.1
+    rows = read_table(fx.output_dir, "min_altloc_rmsd").set_index("altloc_id")
+    assert (rows["status"] == "success").all(), rows["reason"].tolist()
+    min_rmsd = rows["min_rmsd"].astype(float)
+    assert min_rmsd["A"] == pytest.approx(0.0, abs=1e-4)
+    assert min_rmsd["B"] > 0.1
 
 
 def test_rmsd_script_cannot_pair_author_moved_output(rscc_fixture_factory, rmsd_script):
     """With the author columns moved instead, the evaluator finds no atom to pair.
 
-    An evaluator reading the label columns would fail this way on the label-moved file and
-    score this one, so the two tests together pin which columns are read.
+    The RMSD script records a failed trial as error rows instead of raising. An evaluator
+    reading the label columns would fail this way on the label-moved file and score this
+    one, so the two tests together pin which columns are read.
     """
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1, selections=(_SELECTION,))
     _replace_every_refined_cif(fx, "auth")
 
-    with pytest.raises(RuntimeError, match="No common atoms"):
-        rmsd_script.main(fx)
+    rmsd_script.main(fx)
+
+    rows = read_table(fx.output_dir, "min_altloc_rmsd")
+    assert (rows["status"] == "error").all()
+    assert rows["reason"].str.contains("No common atoms").all()
 
 
 def test_lddt_script_scores_label_moved_output(rscc_fixture_factory, lddt_script):

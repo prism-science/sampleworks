@@ -2,7 +2,7 @@ import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import numpy as np
 from loguru import logger
@@ -102,25 +102,6 @@ class Trial:
     def altloc_occupancies(self) -> dict[str, float]:
         """The occupancies used to generate a synthetic map, by altloc label."""
         return cast("dict[str, float]", self.reference.settings.get("occupancies", {}))
-
-    def to_row(self) -> dict[str, Any]:
-        """Return the trial as the columns of a results CSV.
-
-        Returns
-        -------
-        dict[str, Any]
-            The fields of the trial, with ``reference_structure_path``, ``experiment_files``,
-            ``resolution`` and ``altloc_occupancies`` in place of ``reference``.
-            ``ensemble_members`` is left out.
-        """
-        left_out = ("reference", "ensemble_members")
-        row = {name: value for name, value in self.__dict__.items() if name not in left_out}
-        return row | {
-            "reference_structure_path": self.reference_structure_path,
-            "experiment_files": self.experiment_files,
-            "resolution": self.resolution,
-            "altloc_occupancies": self.altloc_occupancies,
-        }
 
 
 class TrialList(list[Trial]):
