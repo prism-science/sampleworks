@@ -77,6 +77,8 @@ class Trial:
     gd_steps: int | None
     trial_dir: Path
     refined_cif_path: Path
+    # Model numbers of the ensemble members in the refined CIF.
+    ensemble_members: tuple[int, ...]
     reference: Reference = field(default_factory=lambda: Reference(structure=None))
     # Comma-separated loss names the trial was guided with.
     loss_type: str = Losses.REAL_SPACE_DENSITY.value
@@ -109,8 +111,10 @@ class Trial:
         dict[str, Any]
             The fields of the trial, with ``reference_structure_path``, ``experiment_files``,
             ``resolution`` and ``altloc_occupancies`` in place of ``reference``.
+            ``ensemble_members`` is left out.
         """
-        row = {name: value for name, value in self.__dict__.items() if name != "reference"}
+        left_out = ("reference", "ensemble_members")
+        row = {name: value for name, value in self.__dict__.items() if name not in left_out}
         return row | {
             "reference_structure_path": self.reference_structure_path,
             "experiment_files": self.experiment_files,

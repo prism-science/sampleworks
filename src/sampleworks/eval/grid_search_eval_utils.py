@@ -285,6 +285,7 @@ def load_trials(results_paths: Iterable[Path], references_path: Path | None = No
                     gd_steps=row.get("num_gd_steps"),
                     trial_dir=results_path.parent / row["output_dir"],
                     refined_cif_path=results_path.parent / file_paths[refined_cif["file_id"]],
+                    ensemble_members=tuple(refined_cif["ensemble_members"]),
                     reference=reference,
                     loss_type=row.get("loss_type", Losses.REAL_SPACE_DENSITY.value),
                 )
@@ -348,6 +349,13 @@ def parse_eval_args(description: str | None = None):
         help="Compute the refined structure's density from only the atoms in each "
         "selection (rather than the whole structure) before correlating, so RSCC "
         "reflects just the selected residues and not the surrounding structure.",
+    )
+    parser.add_argument(
+        "--bond-tolerance",
+        type=float,
+        default=0.1,
+        help="For bond_geometry_eval.py: a bond length, or the distance spanned by a bond "
+        "angle, is an outlier when it is outside its RDKit bounds by more than this fraction.",
     )
     return parser.parse_args()
 

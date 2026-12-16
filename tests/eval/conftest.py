@@ -102,6 +102,7 @@ def _populate(
         n_jobs=1,  # keep joblib in-process so test monkeypatches reach the work
         selected_residues_only=False,  # matches the --selected-residues-only store_true default
         strict=True,
+        bond_tolerance=0.1,  # matches the --bond-tolerance default
         selections=tuple(selections),
         grid_search_results_path=results_root,
     )

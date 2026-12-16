@@ -17,7 +17,16 @@ _EVAL_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "eval"
 PORTED_SCRIPTS = {
     "rscc_grid_search_script.py": {"rscc"},
     "lddt_evaluation_script.py": {"silhouette", "predicted_occupancy"},
+    "bond_geometry_eval.py": {
+        "bond_length",
+        "bond_angle",
+        "bond_length_outliers",
+        "bond_angle_outliers",
+    },
 }
+# Tables that a job writes only if it uses selections and references.
+REFERENCE_TABLES = {"selections", "references", "reference_occupancy"}
+SCRIPTS_WITHOUT_REFERENCES = {"bond_geometry_eval.py"}
 # Tables that every export of a job with trials, selections and references holds.
 SHARED_TABLES = {
     "trials",
@@ -46,12 +55,17 @@ def documented_columns() -> dict[str, set[str]]:
 def test_export_has_the_documented_tables_and_columns(script_name, rscc_fixture_factory):
     if script_name == "lddt_evaluation_script.py":
         pytest.importorskip("sklearn", reason="scikit-learn not installed")
+    if script_name == "bond_geometry_eval.py":
+        pytest.importorskip("peppr", reason="peppr is installed in the analysis environments")
     fx = rscc_fixture_factory(n_groups=1, trials_per_group=1)
 
     load_script(_EVAL_SCRIPTS / script_name).main(fx)
 
     written_tables = {path.stem for path in fx.output_dir.iterdir()} - {"manifest"}
-    assert written_tables == SHARED_TABLES | PORTED_SCRIPTS[script_name]
+    expected_shared = SHARED_TABLES
+    if script_name in SCRIPTS_WITHOUT_REFERENCES:
+        expected_shared = SHARED_TABLES - REFERENCE_TABLES
+    assert written_tables == expected_shared | PORTED_SCRIPTS[script_name]
     documented = documented_columns()
     for table in written_tables:
         rows = read_table(fx.output_dir, table)
