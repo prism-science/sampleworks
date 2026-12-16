@@ -88,7 +88,7 @@ class AttrLatentIO:
         return getattr(conditioning, self.single_attr)
 
     def write_single(self, conditioning, single: Tensor):
-        return dataclasses.replace(conditioning, **{self.single_attr: single})  # ty: ignore
+        return dataclasses.replace(conditioning, **{self.single_attr: single})
 
     def read_pair(self, conditioning) -> Tensor | None:
         # None here means "this io addresses no pair rep", which is a supported configuration --
@@ -100,7 +100,7 @@ class AttrLatentIO:
     def write_pair(self, conditioning, pair: Tensor):
         if self.pair_attr is None:
             return conditioning
-        return dataclasses.replace(conditioning, **{self.pair_attr: pair})  # ty: ignore
+        return dataclasses.replace(conditioning, **{self.pair_attr: pair})
 
 
 # ============================ protocol (template / interface) ============================
