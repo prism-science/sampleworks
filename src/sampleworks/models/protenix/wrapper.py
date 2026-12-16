@@ -1,4 +1,5 @@
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -100,12 +101,17 @@ class ProtenixConfig:
         Whether to generate MSA features.
     enable_diffusion_shared_vars_cache : bool
         Enable caching of shared variables in diffusion module.
+    msa_path : str | Path | dict[str | int, str | Path] | None
+        Optional custom MSA specification: a ``.a3m`` file, a precomputed MSA
+        directory containing ``non_pairing.a3m``, a ``{chain_id_or_idx: path}``
+        mapping, or a JSON file holding that mapping. Skips ``msa_manager`` when set.
     """
 
     out_dir: str | Path | None = None
     recycling_steps: int | None = None
     use_msa: bool = True
     enable_diffusion_shared_vars_cache: bool = True
+    msa_path: str | Path | dict[str | int, str | Path] | None = None
 
 
 def annotate_structure_for_protenix(
@@ -115,6 +121,7 @@ def annotate_structure_for_protenix(
     recycling_steps: int | None = None,
     use_msa: bool = True,
     enable_diffusion_shared_vars_cache: bool = True,
+    msa_path: str | Path | dict[str | int, str | Path] | None = None,
 ) -> dict:
     """Annotate an Atomworks structure with Protenix-specific configuration.
 
@@ -131,6 +138,8 @@ def annotate_structure_for_protenix(
         Whether to generate MSA features.
     enable_diffusion_shared_vars_cache : bool
         Enable caching of shared variables in diffusion module.
+    msa_path : str | Path | dict[str | int, str | Path] | None
+        Optional custom MSA specification (see :class:`ProtenixConfig`).
 
     Returns
     -------
@@ -142,8 +151,97 @@ def annotate_structure_for_protenix(
         recycling_steps=recycling_steps,
         use_msa=use_msa,
         enable_diffusion_shared_vars_cache=enable_diffusion_shared_vars_cache,
+        msa_path=msa_path,
     )
     return {**structure, "_protenix_config": config}
+
+
+def _stage_custom_protenix_msas(
+    msa_path: str | Path | dict[str | int, str | Path],
+    sequence_data: dict[str | int, str],
+    out_dir: str | Path,
+    chain_info: dict[str, Any] | None = None,
+) -> dict[str | int, Path]:
+    """Resolve and stage custom MSAs into Protenix ``precomputed_msa_dir`` folders.
+
+    For a ``.a3m`` file, stages ``non_pairing.a3m`` (copy of the input file) and
+    a query-only ``pairing.a3m`` inside ``<out_dir>/custom_msa/entity_<idx>/``.
+    For a directory already containing ``non_pairing.a3m``, uses it directly.
+    """
+    spec: str | Path | dict[str | int, str | Path] = msa_path
+    if isinstance(spec, (str, Path)):
+        candidate = Path(spec).expanduser().resolve()
+        if candidate.suffix.lower() == ".json":
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Custom MSA mapping file not found: {candidate}")
+            with candidate.open() as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"Custom MSA JSON must map chain/entity -> path, got {type(loaded)}"
+                )
+            spec = loaded
+        else:
+            if not candidate.exists():
+                raise FileNotFoundError(f"Custom MSA path not found: {candidate}")
+            spec = candidate
+
+    seq_to_chains: dict[str, list[str]] = {}
+    if chain_info:
+        for cid, info in chain_info.items():
+            if info["chain_type"].is_polymer():
+                canonical = info.get("processed_entity_canonical_sequence", "")
+                if canonical:
+                    seq_to_chains.setdefault(canonical, []).append(cid)
+
+    stage_root = Path(out_dir).expanduser().resolve() / "custom_msa"
+    staged_dirs: dict[str | int, Path] = {}
+
+    for idx, seq in sequence_data.items():
+        if isinstance(spec, dict):
+            entry = None
+            if idx in spec:
+                entry = spec[idx]
+            elif str(idx) in spec:
+                entry = spec[str(idx)]
+            else:
+                for cid in seq_to_chains.get(seq, []):
+                    if cid in spec:
+                        entry = spec[cid]
+                        break
+                if entry is None and chain_info:
+                    for cid, info in chain_info.items():
+                        canonical = info.get("processed_entity_canonical_sequence", "")
+                        if cid in spec and canonical and seq in canonical:
+                            entry = spec[cid]
+                            break
+                if entry is None and len(spec) == 1 and len(sequence_data) == 1:
+                    entry = next(iter(spec.values()))
+            if entry is None:
+                raise ValueError(
+                    f"Custom MSA mapping has no entry for Protenix entity {idx} "
+                    f"(available keys: {list(spec.keys())})"
+                )
+            src = Path(entry).expanduser().resolve()
+            if not src.exists():
+                raise FileNotFoundError(f"Custom MSA path for entity {idx} not found: {src}")
+        else:
+            src = Path(spec).expanduser().resolve()
+
+        if src.is_dir():
+            if not (src / "non_pairing.a3m").is_file():
+                raise FileNotFoundError(
+                    f"Precomputed Protenix MSA directory {src} does not contain non_pairing.a3m"
+                )
+            staged_dirs[idx] = src
+        else:
+            entity_dir = stage_root / f"entity_{idx}"
+            entity_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, entity_dir / "non_pairing.a3m")
+            (entity_dir / "pairing.a3m").write_text(f">query\n{seq}\n")
+            staged_dirs[idx] = entity_dir
+
+    return staged_dirs
 
 
 def _has_ccd_components(json_dict: dict) -> bool:
@@ -260,17 +358,31 @@ class ProtenixWrapper:
         )
 
         # Protenix inference logging
-        self.configs.model_name = str(self.checkpoint_path).split("/")[-1].replace(".pt", "")
+        self.configs.model_name = Path(self.checkpoint_path).stem
         self.configs.load_checkpoint_dir = str(self.cache_path)
         model_name = self.configs.model_name
-        _, model_size, model_feature, model_version = model_name.split("_")
-        logger.info(
-            f"Inference by Protenix: model_size: {model_size}, with_feature: "
-            f"{model_feature.replace('-', ', ')}, model_version: {model_version}"
-        )
+        name_parts = model_name.split("_")
+        if len(name_parts) == 4:
+            _, model_size, model_feature, model_version = name_parts
+            logger.info(
+                f"Inference by Protenix: model_size: {model_size}, with_feature: "
+                f"{model_feature.replace('-', ', ')}, model_version: {model_version}"
+            )
+        else:
+            logger.info(f"Inference by Protenix: model_name: {model_name}")
+        if model_name not in model_configs:
+            raise ValueError(
+                f"Unknown Protenix checkpoint model name {model_name!r}. "
+                f"Supported models: {sorted(model_configs)}"
+            )
         model_specifics_configs = ConfigDict(model_configs[model_name])
         # update model specific configs
         self.configs.update(model_specifics_configs)
+        import os
+        tri_kernel = os.environ.get("PROTENIX_TRIANGLE_KERNEL")
+        if tri_kernel:
+            self.configs.triangle_multiplicative = tri_kernel
+            self.configs.triangle_attention = tri_kernel
         logger.info(
             f"Triangle_multiplicative kernel: {self.configs.triangle_multiplicative}, "
             f"Triangle_attention kernel: {self.configs.triangle_attention}"
@@ -355,11 +467,19 @@ class ProtenixWrapper:
                 for n, seq_data in enumerate(json_dict["sequences"])
                 if "proteinChain" in seq_data
             }
-            msa_paths = self.msa_manager.get_msa(
-                sequence_data,
-                msa_pairing_strategy="complete",  # not actually passed through for Protenix
-                structure_predictor=StructurePredictor.PROTENIX,
-            )
+            if config.msa_path is not None:
+                msa_paths = _stage_custom_protenix_msas(
+                    config.msa_path,
+                    sequence_data,
+                    out_dir=out_dir,
+                    chain_info=structure.get("chain_info"),
+                )
+            else:
+                msa_paths = self.msa_manager.get_msa(
+                    sequence_data,
+                    msa_pairing_strategy="complete",  # not actually passed through for Protenix
+                    structure_predictor=StructurePredictor.PROTENIX,
+                )
 
             for idx in sequence_data:
                 # see https://github.com/bytedance/Protenix/blob/main/runner/msa_search.py#L57

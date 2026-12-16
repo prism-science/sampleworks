@@ -310,6 +310,50 @@ class MolProbityOptions:
     )
 
 
+@dataclass(frozen=True)
+class DCAContactsOptions:
+    """Options for the DCA / coevolutionary pairwise contact-restraint loss.
+
+    See :class:`~sampleworks.core.losses.dca_contacts.DCAContactsLossFunction`.
+    """
+
+    contacts_path: str | None = opt(
+        None,
+        help="Path to JSON file containing attractive and repulsive DCA residue pairs",
+        path=True,
+    )
+    attractive_weight: float = opt(
+        1.0, help="Global multiplier on attractive contact penalties"
+    )
+    repulsive_weight: float = opt(
+        0.5, help="Global multiplier on repulsive contact penalties"
+    )
+    loss_power: int = opt(
+        2, help="Exponent on flat-bottom distance violation (1 or 2)", choices=(1, 2)
+    )
+    stop_progress: float = opt(
+        1.0,
+        help="Guided-step progress (in (0, 1]) by which DCA contact guidance anneals off to 0 "
+        "(1.0 keeps full weight to the end; e.g. 0.80 ramps linearly down over [0.65, 0.80])",
+    )
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.loss_power, int)
+            or isinstance(self.loss_power, bool)
+            or self.loss_power not in (1, 2)
+        ):
+            raise ValueError(f"loss_power must be 1 or 2; got {self.loss_power!r}.")
+        for name in ("attractive_weight", "repulsive_weight"):
+            value = getattr(self, name)
+            if not (_is_finite_number(value) and value >= 0.0):
+                raise ValueError(f"{name} must be finite and non-negative; got {value!r}.")
+        if not (_is_finite_number(self.stop_progress) and 0.0 < self.stop_progress <= 1.0):
+            raise ValueError(
+                f"stop_progress must be in (0, 1]; got {self.stop_progress!r}."
+            )
+
+
 def option_type(options_cls: type, name: str) -> Any:
     """Return the declared type of one option, with ``None`` stripped from unions.
 

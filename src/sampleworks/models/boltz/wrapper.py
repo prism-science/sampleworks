@@ -4,6 +4,7 @@ Follows the protocol in model_wrapper_protocol.py
 to allow dependency injection/interchangeable use in sampling pipelines.
 """
 
+import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -319,12 +320,18 @@ class BoltzConfig:
         Number of parallel workers for preprocessing.
     recycling_steps : int
         Number of recycling steps to perform during featurization Pairformer pass.
+    msa_path : str | Path | dict[str, str | Path] | None
+        Optional custom MSA specification. Can be a path to a ``.a3m`` or ``.csv``
+        file applied to all protein chains, ``"empty"`` for single-sequence mode,
+        a ``{chain_id: path}`` mapping, or a JSON file holding that mapping.
+        When provided, ``msa_manager`` and the ColabFold MSA server are skipped.
 
     """
 
     out_dir: str | Path | None = None
     num_workers: int = 0
     recycling_steps: int = 3
+    msa_path: str | Path | dict[str, str | Path] | None = None
 
 
 def process_structure_for_boltz(
@@ -333,6 +340,7 @@ def process_structure_for_boltz(
     out_dir: str | Path | None = None,
     num_workers: int = 0,
     recycling_steps: int | None = 3,
+    msa_path: str | Path | dict[str, str | Path] | None = None,
 ) -> dict:
     """Annotate an Atomworks structure with Boltz-specific configuration.
 
@@ -348,6 +356,8 @@ def process_structure_for_boltz(
     recycling_steps : int | None
         Number of recycling steps to perform during featurization Pairformer pass.
         Will set to 3 if None.
+    msa_path : str | Path | dict[str, str | Path] | None
+        Optional custom MSA specification (see :class:`BoltzConfig`).
 
     Returns
     -------
@@ -370,6 +380,7 @@ def process_structure_for_boltz(
         out_dir=out_dir or structure.get("metadata", {}).get("id", "boltz_output"),
         num_workers=num_workers,
         recycling_steps=recycling_steps,
+        msa_path=msa_path,
     )
     return {**structure, "_boltz_config": config}
 
@@ -389,12 +400,65 @@ class PredictArgs:
     write_full_pde: bool = False
 
 
+def _resolve_custom_boltz_msas(
+    polymer_info: dict[str, dict[str, Any]],
+    msa_path: str | Path | dict[str, str | Path],
+) -> dict[str, str]:
+    """Resolve a custom MSA specification to per-chain Boltz YAML ``msa`` entries."""
+    spec: str | Path | dict[str, str | Path] = msa_path
+    if isinstance(spec, (str, Path)) and str(spec) != "empty":
+        candidate = Path(spec).expanduser().resolve()
+        if candidate.suffix.lower() == ".json":
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Custom MSA mapping file not found: {candidate}")
+            with candidate.open() as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Custom MSA JSON must map chain_id -> path, got {type(loaded)}")
+            spec = loaded
+        else:
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Custom MSA file not found: {candidate}")
+            spec = candidate
+
+    protein_chains = [
+        chain_id for chain_id, info in polymer_info.items() if info["entity_type"] == "protein"
+    ]
+    resolved: dict[str, str] = {}
+
+    if isinstance(spec, dict):
+        for chain_id in protein_chains:
+            if chain_id not in spec or spec[chain_id] is None:
+                continue
+            val = spec[chain_id]
+            if str(val) == "empty":
+                resolved[chain_id] = "empty"
+            else:
+                p = Path(val).expanduser().resolve()
+                if not p.is_file():
+                    raise FileNotFoundError(f"Custom MSA file for chain {chain_id} not found: {p}")
+                resolved[chain_id] = str(p)
+        missing = [c for c in protein_chains if c not in resolved]
+        if missing:
+            raise ValueError(
+                f"Custom MSA mapping is missing protein chain(s): {missing} "
+                "(Boltz does not allow mixing custom and auto-generated MSAs)."
+            )
+    else:
+        entry = "empty" if str(spec) == "empty" else str(spec)
+        for chain_id in protein_chains:
+            resolved[chain_id] = entry
+
+    return resolved
+
+
 # TODO move this so that it can be imported without requiring a Boltz installation
 def create_boltz_input_from_structure(
     structure: dict,
     out_dir: str | Path,
     msa_manager: MSAManager | None,
     msa_pairing_strategy: str,
+    msa_path: str | Path | dict[str, str | Path] | None = None,
 ) -> Path:
     """Creates Boltz YAML file from an Atomworks parsed structure file.
 
@@ -404,6 +468,13 @@ def create_boltz_input_from_structure(
         Atomworks parsed structure.
     out_dir: str | Path
         Path to write the YAML in.
+    msa_manager: MSAManager | None
+        Optional MSA manager used when ``msa_path`` is not supplied.
+    msa_pairing_strategy: str
+        MSA pairing strategy for ``msa_manager``.
+    msa_path: str | Path | dict[str, str | Path] | None
+        Optional custom MSA file (``.a3m`` / ``.csv``), ``"empty"``,
+        ``{chain_id: path}`` mapping, or JSON file. Skips ``msa_manager`` when set.
 
     Returns
     -------
@@ -448,7 +519,10 @@ def create_boltz_input_from_structure(
     # For homodimers (chains with identical sequences), Boltz requires all chains
     # with the same sequence to share the same MSA file. We deduplicate by sequence
     # and map all chains with identical sequences to the representative's MSA.
-    if msa_manager:
+    msa_paths: dict[str, Any] | None
+    if msa_path is not None:
+        msa_paths = _resolve_custom_boltz_msas(polymer_info, msa_path)
+    elif msa_manager:
         sequence_to_chains: dict[str, list[str]] = {}
         for chain_id, info in polymer_info.items():
             seq = info["sequence"]
@@ -465,7 +539,11 @@ def create_boltz_input_from_structure(
     else:
         msa_paths = None
 
+    protein_chains = {
+        chain_id for chain_id, info in polymer_info.items() if info["entity_type"] == "protein"
+    }
     chains = {chain_id for chain_id, _ in polymer_info.items()}
+    required_msa_chains = protein_chains if msa_path is not None else chains
 
     logger.debug(f"Should use msa_paths {msa_paths}")
 
@@ -480,9 +558,13 @@ def create_boltz_input_from_structure(
             # If we have MSAs for all chains, then send paths to them.
             # If we do not include these lines in the config, Boltz will fetch the MSAs itself
             # so we should only add them if we have all MSAs available.
-            if msa_paths and all(c in msa_paths for c in chains):
+            if (
+                msa_paths
+                and chain_id in msa_paths
+                and all(c in msa_paths for c in required_msa_chains)
+            ):
                 f.write(f"        msa: {str(msa_paths[chain_id])}\n")
-            elif msa_paths:
+            elif msa_paths and chain_id in required_msa_chains:
                 logger.warning("Missing MSA for at least one chain, skipping.")
             if info.get("cyclic", False):
                 f.write("        cyclic: true\n")
@@ -578,6 +660,7 @@ class Boltz2Wrapper:
         input_path: str | Path,
         out_dir: str | Path,
         num_workers: int = 0,
+        use_msa_server: bool | None = None,
     ):
         """Create the Lightning data module used by Boltz to serve data to the model.
 
@@ -591,6 +674,9 @@ class Boltz2Wrapper:
             Directory to output processed input.
         num_workers: int, optional
             Number of parallel workers for input data processing, by default 8
+        use_msa_server: bool | None, optional
+            Override whether Boltz may call the MSA server during preprocessing.
+            Defaults to ``self.use_msa_manager``.
         """
         input_path = Path(input_path) if isinstance(input_path, str) else input_path
         out_dir = Path(out_dir) if isinstance(out_dir, str) else out_dir
@@ -605,12 +691,16 @@ class Boltz2Wrapper:
         else:
             msa_server_url = "https://api.colabfold.com"
 
+        effective_use_msa_server = (
+            self.use_msa_manager if use_msa_server is None else use_msa_server
+        )
+
         process_inputs(  # <-- writes processed files to out_dir
             data=data,
             out_dir=out_dir,
             ccd_path=ccd_path,
             mol_dir=mol_dir,
-            use_msa_server=self.use_msa_manager,
+            use_msa_server=effective_use_msa_server,
             msa_server_url=msa_server_url,
             msa_pairing_strategy=self.msa_pairing_strategy,
             boltz2=True,
@@ -687,10 +777,14 @@ class Boltz2Wrapper:
             out_dir,
             msa_manager=self.msa_manager,
             msa_pairing_strategy=self.msa_pairing_strategy,
+            msa_path=config.msa_path,
         )
 
         # side effect of creating "processed" files in out_dir
-        self._setup_data_module(input_path, out_dir, num_workers=num_workers)
+        use_msa_server = False if config.msa_path is not None else self.use_msa_manager
+        self._setup_data_module(
+            input_path, out_dir, num_workers=num_workers, use_msa_server=use_msa_server
+        )
 
         batch = self.data_module.transfer_batch_to_device(
             next(iter(self.data_module.predict_dataloader())), self.device, 0
@@ -1059,6 +1153,7 @@ class Boltz1Wrapper:
         input_path: str | Path,
         out_dir: str | Path,
         num_workers: int = 0,
+        use_msa_server: bool | None = None,
     ):
         """Create the Lightning data module used by Boltz to serve data to the model.
 
@@ -1070,6 +1165,9 @@ class Boltz1Wrapper:
             Directory to output processed input.
         num_workers: int, optional
             Number of parallel workers for input data processing, by default 2
+        use_msa_server: bool | None, optional
+            Override whether Boltz may call the MSA server during preprocessing.
+            Defaults to ``self.use_msa_manager``.
         """
         input_path = Path(input_path) if isinstance(input_path, str) else input_path
         out_dir = Path(out_dir) if isinstance(out_dir, str) else out_dir
@@ -1084,12 +1182,16 @@ class Boltz1Wrapper:
         else:
             msa_server_url = "https://api.colabfold.com"
 
+        effective_use_msa_server = (
+            self.use_msa_manager if use_msa_server is None else use_msa_server
+        )
+
         process_inputs(
             data=data,
             out_dir=out_dir,
             ccd_path=ccd_path,
             mol_dir=mol_dir,
-            use_msa_server=self.use_msa_manager,
+            use_msa_server=effective_use_msa_server,
             msa_server_url=msa_server_url,
             msa_pairing_strategy=self.msa_pairing_strategy,
             boltz2=False,
@@ -1161,9 +1263,13 @@ class Boltz1Wrapper:
             out_dir,
             msa_manager=self.msa_manager,
             msa_pairing_strategy=self.msa_pairing_strategy,
+            msa_path=config.msa_path,
         )
 
-        self._setup_data_module(input_path, out_dir, num_workers=num_workers)
+        use_msa_server = False if config.msa_path is not None else self.use_msa_manager
+        self._setup_data_module(
+            input_path, out_dir, num_workers=num_workers, use_msa_server=use_msa_server
+        )
 
         batch = self.data_module.transfer_batch_to_device(
             next(iter(self.data_module.predict_dataloader())), self.device, 0

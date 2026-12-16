@@ -24,6 +24,7 @@ from typing import Any, TYPE_CHECKING
 from sampleworks.core.losses.options import (
     BondGeometryOptions,
     CCDBoundsOptions,
+    DCAContactsOptions,
     DiffuseBraggOptions,
     MolProbityOptions,
     option_type,
@@ -171,6 +172,13 @@ LOSS_SPECS: dict[Losses, LossSpec] = {
         options_cls=MolProbityOptions,
         builder_path="sampleworks.core.losses.molprobity:build_molprobity_loss",
         description="Soft heavy-atom MolProbity score: clashes, rotamers, Ramachandran (no data).",
+    ),
+    Losses.DCA_CONTACTS: LossSpec(
+        name=Losses.DCA_CONTACTS,
+        options_cls=DCAContactsOptions,
+        builder_path="sampleworks.core.losses.dca_contacts:build_dca_contacts_loss",
+        description="Flat-bottom pairwise distance loss on attractive/repulsive DCA contacts.",
+        required_options=("contacts_path",),
     ),
 }
 

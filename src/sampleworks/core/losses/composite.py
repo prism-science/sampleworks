@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 from jaxtyping import Float, Int
 
-from sampleworks.core.losses.protocol import LossFunctionProtocol, prepare_loss_if_needed
+from sampleworks.core.losses.protocol import (
+    LossFunctionProtocol,
+    loss_at_progress,
+    prepare_loss_if_needed,
+)
 
 
 if TYPE_CHECKING:
@@ -136,13 +140,17 @@ class CompositeLoss:
             combination of the same (already prepared) loss objects whose
             scheduled weights are scaled by their schedule's fraction.
         """
-        if all(schedule is None for schedule in self.schedules):
+        scheduled_losses = [loss_at_progress(loss, progress) for loss in self.losses]
+        has_child_change = any(
+            new_l is not old_l for new_l, old_l in zip(scheduled_losses, self.losses, strict=True)
+        )
+        if all(schedule is None for schedule in self.schedules) and not has_child_change:
             return self
         weights = [
             weight if schedule is None else weight * schedule.fraction(progress)
             for weight, schedule in zip(self.weights, self.schedules, strict=True)
         ]
-        return CompositeLoss(self.losses, weights)
+        return CompositeLoss(scheduled_losses, weights)
 
     def prepare(self, loss_inputs: LossInputs, *, device: torch.device | str = "cpu") -> None:
         """Prepare each component loss that needs binding to the loss inputs.

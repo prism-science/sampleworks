@@ -1,0 +1,21 @@
+# Oracle variant of density_with_dca_contacts.yaml, for 6DUR only.
+#
+# NOT A BLIND TEST. The restraint file this points at holds the four 6DUR restraints that
+# were checked against the deposited alternative state and found to close toward it. Picking
+# them used knowledge of state B, which guidance does not have, so a result here is an upper
+# bound on what the restraint machinery can do, not a measure of the Potts selection. The
+# blind counterpart is density_with_dca_contacts.yaml with the full contacts.json.
+#
+# The weight differs from the blind config because dca_contacts normalizes its pair weights
+# to sum to one: the same restraint pull costs more per pair when there are fewer pairs. The
+# four oracle restraints score 88 at state A against 270 for all forty, so 1.25e-4 here puts
+# the same absolute restraint contribution (about 0.011, against 0.021 for density plus bond
+# geometry) into the total as 4e-5 does there, and the two runs are comparable.
+real_space_density:
+  weight: 1.0
+bond_geometry:
+  weight: 5.0e-5
+dca_contacts:
+  weight: 1.25e-4
+  loss_options:
+    contacts_path: /mnt/diffuse-shared/marcus/itopt_potts_2026-12/potts_12A/6DUR/contacts_oracle4.json

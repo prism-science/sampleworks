@@ -83,6 +83,30 @@ class TestFromCliUnified:
         config = GuidanceConfig.from_cli(argv)
         assert getattr(config, "msa_path") == "/data/msa.a3m"
 
+    def test_model_specific_args_boltz2_msa(self):
+        argv = [
+            "--model",
+            "boltz2",
+            "--guidance-type",
+            "pure_guidance",
+            "--msa-path",
+            "/data/msa.a3m",
+        ] + COMMON_ARGS
+        config = GuidanceConfig.from_cli(argv)
+        assert getattr(config, "msa_path") == "/data/msa.a3m"
+
+    def test_model_specific_args_protenix_msa(self):
+        argv = [
+            "--model",
+            "protenix",
+            "--guidance-type",
+            "pure_guidance",
+            "--msa-path",
+            "/data/msa.a3m",
+        ] + COMMON_ARGS
+        config = GuidanceConfig.from_cli(argv)
+        assert getattr(config, "msa_path") == "/data/msa.a3m"
+
     def test_model_specific_args_protpardelle_sampling(self):
         argv = [
             "--model",
@@ -318,17 +342,6 @@ class TestCrossModelArgRejection:
         with pytest.raises(SystemExit):
             GuidanceConfig.from_cli(argv)
 
-    def test_msa_path_rejected_for_boltz1(self):
-        argv = [
-            "--model",
-            "boltz1",
-            "--guidance-type",
-            "pure_guidance",
-            "--msa-path",
-            "/data/msa.a3m",
-        ] + COMMON_ARGS
-        with pytest.raises(SystemExit):
-            GuidanceConfig.from_cli(argv)
 
     def test_conflicting_model_in_preset_mode(self):
         argv = ["--model", "boltz2"] + COMMON_ARGS
@@ -364,17 +377,6 @@ class TestCrossModelArgRejection:
         with pytest.raises(SystemExit):
             GuidanceConfig.from_cli(argv)
 
-    def test_msa_path_rejected_for_boltz2(self):
-        argv = [
-            "--model",
-            "boltz2",
-            "--guidance-type",
-            "pure_guidance",
-            "--msa-path",
-            "/data/msa.a3m",
-        ] + COMMON_ARGS
-        with pytest.raises(SystemExit):
-            GuidanceConfig.from_cli(argv)
 
     def test_chiral_flags_rejected_for_boltz1(self):
         argv = [

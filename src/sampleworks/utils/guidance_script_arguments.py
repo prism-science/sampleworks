@@ -970,6 +970,13 @@ def add_boltz2_specific_args(parser: argparse.ArgumentParser | GuidanceConfig):
         default="X-RAY DIFFRACTION",
         help="Boltz2 sampling method",
     )
+    parser.add_argument(
+        "--msa-path",
+        type=str,
+        default=None,
+        help="Path to custom MSA file (.a3m, .csv, or JSON {chain_id: path}); "
+        "skips ColabFold MSA server",
+    )
 
 
 def add_protenix_specific_args(parser: argparse.ArgumentParser | GuidanceConfig):
@@ -980,6 +987,13 @@ def add_protenix_specific_args(parser: argparse.ArgumentParser | GuidanceConfig)
         default=None,
         help="Path to Protenix checkpoint (default: auto-resolved from /checkpoints/ or pixi env)",
     )
+    parser.add_argument(
+        "--msa-path",
+        type=str,
+        default=None,
+        help="Path to custom MSA (.a3m file, precomputed MSA directory with "
+        "non_pairing.a3m, or JSON mapping); skips Protenix MSA server",
+    )
 
 
 def add_boltz1_specific_args(parser: argparse.ArgumentParser | GuidanceConfig):
@@ -989,6 +1003,13 @@ def add_boltz1_specific_args(parser: argparse.ArgumentParser | GuidanceConfig):
         type=str,
         default=None,
         help="Path to Boltz1 checkpoint (default: auto-resolved from /checkpoints/ or ~/.boltz/)",
+    )
+    parser.add_argument(
+        "--msa-path",
+        type=str,
+        default=None,
+        help="Path to custom MSA file (.a3m, .csv, or JSON {chain_id: path}); "
+        "skips ColabFold MSA server",
     )
 
 

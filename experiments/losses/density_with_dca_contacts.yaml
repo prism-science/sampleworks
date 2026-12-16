@@ -1,0 +1,20 @@
+# Real-space density, the bond-geometry restraint, and coevolutionary contact restraints.
+# The density map and resolution come from each protein's row in the proteins CSV; the
+# restraints come from --contacts-path, which is per-target and must be built at
+# --far-in-state-a 12.0 (at 8.0 the selected pairs sit a median 1.5 A outside contact and
+# carry no information about an alternative state).
+#
+# dca_contacts normalizes its pair weights to sum to one, so its scale is a weighted mean
+# squared violation in square Angstroms and does not grow with the number of restraints.
+# On 6DUR it starts near 270 against 0.021 for density plus bond geometry, so 4e-5 opens
+# the run with the restraints at roughly half the total loss and lets them fall away as
+# pairs enter their windows. Treat it as the centre of a sweep, not a tuned value.
+#
+# stop_progress is left at its default: the restraints are a prior on where the chain
+# should go, and annealing them off early hands the end of the trajectory to the data term.
+real_space_density:
+  weight: 1.0
+bond_geometry:
+  weight: 5.0e-5
+dca_contacts:
+  weight: 4.0e-5

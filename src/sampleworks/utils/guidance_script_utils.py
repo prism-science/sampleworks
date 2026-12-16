@@ -886,6 +886,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             structure,
             out_dir=Path(args.output_dir) / "protenix_input",
             recycling_steps=recycling_steps,
+            msa_path=getattr(args, "msa_path", None),
             # Disable diffusion shared-vars cache for LATENT_OPT so gradients can
             # flow to z_trunk; cached tensors can otherwise become stale.
             # Keep cache enabled for other guidance types.
@@ -911,6 +912,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             structure,
             out_dir=args.output_dir,
             recycling_steps=recycling_steps,
+            msa_path=getattr(args, "msa_path", None),
         )
     elif "Protpardelle" in wrapper_class_name:
         from sampleworks.models.protpardelle.wrapper import annotate_structure_for_protpardelle
