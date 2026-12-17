@@ -67,6 +67,7 @@ class Losses(StrEnum):
     CCD_BOUNDS = "ccd_bounds"
     MOLPROBITY = "molprobity"
     DCA_CONTACTS = "dca_contacts"
+    ENSEMBLE_CONTACTS = "ensemble_contacts"
 
 
 class Boltz2Method(StrEnum):

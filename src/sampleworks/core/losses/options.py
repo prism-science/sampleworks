@@ -322,12 +322,8 @@ class DCAContactsOptions:
         help="Path to JSON file containing attractive and repulsive DCA residue pairs",
         path=True,
     )
-    attractive_weight: float = opt(
-        1.0, help="Global multiplier on attractive contact penalties"
-    )
-    repulsive_weight: float = opt(
-        0.5, help="Global multiplier on repulsive contact penalties"
-    )
+    attractive_weight: float = opt(1.0, help="Global multiplier on attractive contact penalties")
+    repulsive_weight: float = opt(0.5, help="Global multiplier on repulsive contact penalties")
     loss_power: int = opt(
         2, help="Exponent on flat-bottom distance violation (1 or 2)", choices=(1, 2)
     )
@@ -349,9 +345,68 @@ class DCAContactsOptions:
             if not (_is_finite_number(value) and value >= 0.0):
                 raise ValueError(f"{name} must be finite and non-negative; got {value!r}.")
         if not (_is_finite_number(self.stop_progress) and 0.0 < self.stop_progress <= 1.0):
+            raise ValueError(f"stop_progress must be in (0, 1]; got {self.stop_progress!r}.")
+
+
+@dataclass(frozen=True)
+class EnsembleContactsOptions:
+    """Options for the ensemble-coupled flat-bottom distance-restraint loss.
+
+    See :class:`~sampleworks.core.losses.ensemble_contacts.EnsembleContactsLossFunction`.
+    """
+
+    restraints_path: str | None = opt(
+        None,
+        help="Path to JSON file listing flat-bottom upper-bound residue-pair restraints",
+        path=True,
+    )
+    reduction: str = opt(
+        "r6",
+        help="How each restraint's per-member distances collapse to one distance: 'r6' is "
+        "the NMR ensemble average and lets different members satisfy different restraints, "
+        "'kth' holds min-satisfying-members members to each restraint, 'mean' scores every "
+        "member separately and so asks all of them to satisfy everything",
+        choices=("r6", "kth", "mean"),
+    )
+    min_satisfying_members: int = opt(
+        1, help="Members that must satisfy each restraint under the 'kth' reduction"
+    )
+    lower_bound: float = opt(
+        0.0, help="Single steric floor applied to every restraint, in Angstrom (0 disables)"
+    )
+    loss_power: int = opt(
+        2, help="Exponent on flat-bottom distance violation (1 or 2)", choices=(1, 2)
+    )
+    stop_progress: float = opt(
+        1.0,
+        help="Guided-step progress (in (0, 1]) by which the restraints anneal off to 0 "
+        "(1.0 keeps full weight to the end)",
+    )
+
+    def __post_init__(self):
+        if self.reduction not in ("r6", "kth", "mean"):
+            raise ValueError(f"reduction must be 'r6', 'kth' or 'mean'; got {self.reduction!r}.")
+        if (
+            not isinstance(self.loss_power, int)
+            or isinstance(self.loss_power, bool)
+            or self.loss_power not in (1, 2)
+        ):
+            raise ValueError(f"loss_power must be 1 or 2; got {self.loss_power!r}.")
+        if (
+            not isinstance(self.min_satisfying_members, int)
+            or isinstance(self.min_satisfying_members, bool)
+            or self.min_satisfying_members < 1
+        ):
             raise ValueError(
-                f"stop_progress must be in (0, 1]; got {self.stop_progress!r}."
+                "min_satisfying_members must be an integer of at least 1; "
+                f"got {self.min_satisfying_members!r}."
             )
+        if not (_is_finite_number(self.lower_bound) and self.lower_bound >= 0.0):
+            raise ValueError(
+                f"lower_bound must be finite and non-negative; got {self.lower_bound!r}."
+            )
+        if not (_is_finite_number(self.stop_progress) and 0.0 < self.stop_progress <= 1.0):
+            raise ValueError(f"stop_progress must be in (0, 1]; got {self.stop_progress!r}.")
 
 
 def option_type(options_cls: type, name: str) -> Any:

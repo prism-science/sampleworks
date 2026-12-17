@@ -1,0 +1,26 @@
+# Two-state distance restraints scored across the ensemble, with NO density term, 5SOP only.
+#
+# The positive control for ensemble_contacts. The restraints are every contact present in
+# either deposited conformer, with nothing recording which conformer each came from: 21 are
+# exclusive to state A, 3 to state B and 60 are shared. No single structure satisfies the set,
+# so an ensemble that populates only one state must score worse than one that populates both.
+#
+# Scored directly on the deposited coordinates, this loss gives 0.770 for state A alone, 9.932
+# for state B alone and 0.018 for the two together, so the target is unambiguous and the run
+# either reaches it or does not.
+#
+# 5SOP rather than 6DUR because 6DUR has no contacts exclusive to state A: its state B alone
+# satisfies every restraint, so it cannot tell a two-state ensemble from a one-state one. Of
+# the 40 synthetic targets only five have exclusive contacts in both directions, and 5SOP has
+# the most.
+#
+# The weight puts the restraints at roughly 0.03 of the total at the input structure, which is
+# where density plus bond geometry opened the runs this is compared against, so one IT-opt
+# step size carries over.
+ensemble_contacts:
+  weight: 4.0e-2
+  loss_options:
+    restraints_path: /mnt/diffuse-shared/marcus/itopt_potts_2026-12/two_state_controls/5SOP_restraints.json
+    reduction: r6
+bond_geometry:
+  weight: 5.0e-5

@@ -21,6 +21,7 @@ from jaxtyping import Float, Int
 from loguru import logger
 from torch import Tensor
 
+
 MAX_SKIPPED_FRACTION = 0.25
 """Fraction of requested pairs that may name absent residues before this is an error."""
 
@@ -87,6 +88,7 @@ def _check_sequence_matches(
     atom_array: AtomArray,
     lookup: dict[tuple[str, int], int],
     chain_id: str,
+    loss_name: str = "dca_contacts",
 ) -> None:
     """Fail if the model's residues are not the ones the pair indices count along.
 
@@ -106,9 +108,9 @@ def _check_sequence_matches(
     reference = str(spec.get("sequence", ""))
     if not reference:
         logger.warning(
-            "dca_contacts: this restraints file records no sequence, so there is no check "
+            f"{loss_name}: this restraints file records no sequence, so there is no check "
             "that the model's residues are the ones its pair indices count along. Rebuild "
-            "it with scripts/potts/build_dca_contacts.py to get that check."
+            "it with the script under scripts/potts/ that writes it to get that check."
         )
         return
 
@@ -126,7 +128,7 @@ def _check_sequence_matches(
 
     if len(model_sequence) != len(reference):
         raise ValueError(
-            f"dca_contacts: the restraints were built for a {len(reference)}-residue chain "
+            f"{loss_name}: the restraints were built for a {len(reference)}-residue chain "
             f"but chain {chain_id} of the model has {len(model_sequence)}. Its pair indices "
             "would land on the wrong residues."
         )
@@ -135,7 +137,7 @@ def _check_sequence_matches(
         for model, ref in zip(model_sequence, reference, strict=True)
     )
     raise ValueError(
-        f"dca_contacts: chain {chain_id} of the model differs from the sequence the "
+        f"{loss_name}: chain {chain_id} of the model differs from the sequence the "
         f"restraints were built for at {n_differing} of {len(reference)} positions. Its "
         "pair indices would land on the wrong residues."
     )

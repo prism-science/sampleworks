@@ -1,0 +1,14 @@
+# The control arm for ensemble_contacts_r6.yaml: identical restraints, per-member reduction.
+#
+# Averaging each member's violation asks every member to satisfy every restraint, which is
+# what the existing dca_contacts loss does. On the deposited coordinates this scores the
+# two-state pair at 5.351 against 0.770 for state A alone, so it actively prefers a
+# single-state ensemble. If the r6 arm splits and this one does not, the reduction is what
+# produced the split rather than the restraints, the schedule or the model.
+ensemble_contacts:
+  weight: 4.0e-2
+  loss_options:
+    restraints_path: /mnt/diffuse-shared/marcus/itopt_potts_2026-12/two_state_controls/5SOP_restraints.json
+    reduction: mean
+bond_geometry:
+  weight: 5.0e-5

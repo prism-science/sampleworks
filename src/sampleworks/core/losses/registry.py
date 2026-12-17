@@ -26,6 +26,7 @@ from sampleworks.core.losses.options import (
     CCDBoundsOptions,
     DCAContactsOptions,
     DiffuseBraggOptions,
+    EnsembleContactsOptions,
     MolProbityOptions,
     option_type,
     RealSpaceDensityOptions,
@@ -179,6 +180,16 @@ LOSS_SPECS: dict[Losses, LossSpec] = {
         builder_path="sampleworks.core.losses.dca_contacts:build_dca_contacts_loss",
         description="Flat-bottom pairwise distance loss on attractive/repulsive DCA contacts.",
         required_options=("contacts_path",),
+    ),
+    Losses.ENSEMBLE_CONTACTS: LossSpec(
+        name=Losses.ENSEMBLE_CONTACTS,
+        options_cls=EnsembleContactsOptions,
+        builder_path="sampleworks.core.losses.ensemble_contacts:build_ensemble_contacts_loss",
+        description=(
+            "Flat-bottom upper-bound distance restraints (NOE-style) scored across the "
+            "whole ensemble, so different members may satisfy different restraints."
+        ),
+        required_options=("restraints_path",),
     ),
 }
 
