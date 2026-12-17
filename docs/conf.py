@@ -14,6 +14,7 @@ extensions = [
     "myst_parser",
     "sphinx.ext.intersphinx",
     "sphinx.ext.napoleon",
+    "sphinxcontrib.mermaid",
 ]
 
 autoapi_dirs = ["../src/sampleworks"]
@@ -30,6 +31,10 @@ intersphinx_mapping = {
 }
 
 myst_enable_extensions = ["colon_fence", "dollarmath", "amsmath"]
+# GitHub draws ```mermaid fences itself; this makes Sphinx draw them too.
+myst_fence_as_directive = ["mermaid"]
+# Give headings the ids GitHub gives them, so in-page links work in both places.
+myst_heading_anchors = 2
 
 exclude_patterns = ["_build"]
 

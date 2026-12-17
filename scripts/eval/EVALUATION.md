@@ -1,5 +1,8 @@
 # Evaluation of SampleWorks Grid Search Results
 
+An export is the folder one `run_analysis` job writes: `manifest.json` and one table file per
+observational unit. The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md).
+
 # External software requirements
 ## tortoize
 SampleWorks relies on tortoize to compute backbone and sidechain dihedral angle outliers.
@@ -202,7 +205,7 @@ protein structure, but for now this requires the original PDB file (extracted ag
 config file.). An example row is:
 
 
-The output file, `rscc_metrics.csv`, contains one row per selection per output CIF.
+The output file, `rscc_results.csv`, contains one row per selection per output CIF.
 
 | column               | description                                                                        | value                                                                                                                   |
 |----------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
@@ -227,7 +230,7 @@ The output file, `rscc_metrics.csv`, contains one row per selection per output C
 Similarly to the RSCC script, this script computes the LDDT for every selection defined in the file
 passed to `--protein-configs-csv`, for every occupancy defined by `--occupancies`.
 
-This script produces a single file, `lddt_metrics.csv`, with each row as described in the table below.
+This script produces a single file, `lddt_results.csv`, with each row as described in the table below.
 
 The script attempts to assign selections in each of the models in the CIF file to the altlocs defined
 in the input reference structure, using as a
