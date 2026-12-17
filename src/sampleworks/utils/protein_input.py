@@ -51,7 +51,7 @@ class ProteinInput:
         Occupancy of each altloc (alternate conformation) in the experimental data, usually
         the occupancies a synthetic map was made with, recorded as the reference for
         evaluation. In the CSV it is written as ``0.25occA_0.75occB``. ``None`` (empty cell
-        or missing column) records no occupancies. 
+        or missing column) records no occupancies.
     loss_options : dict[str, Any]
         Loss option name to this protein's value, typed as the option declares.
         Path options are absolute in CSV-read instances, and must exist. Empty
