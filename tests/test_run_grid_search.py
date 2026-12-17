@@ -15,8 +15,8 @@ from run_grid_search import (
     parse_args,
     save_results,
 )
-from sampleworks.runs.schema import VALID_PIXI_ENVS
 from sampleworks.eval.occupancy_utils import occupancy_to_str
+from sampleworks.runs.schema import VALID_PIXI_ENVS
 from sampleworks.utils.guidance_constants import StructurePredictor
 from sampleworks.utils.guidance_script_arguments import JobResult
 
