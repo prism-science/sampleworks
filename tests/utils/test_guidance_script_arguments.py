@@ -517,6 +517,43 @@ def test_deposit_cif_flag_reaches_the_config(tmp_path: Path):
     assert config.as_dict()["deposit_cif"] == "deposit.cif"
 
 
+def _density_argv(tmp_path: Path) -> list[str]:
+    density = tmp_path / "d.ccp4"
+    density.touch()
+    return ["--protein", "1vme", "--structure", "s.cif", "--density", str(density)]
+
+
+def test_altloc_occupancies_flag_reaches_the_config(tmp_path: Path):
+    """--altloc-occupancies lands on the GuidanceConfig, and as JSON text in its CIF metadata."""
+    argv = _density_argv(tmp_path) + ["--resolution", "1.8"]
+    argv += ["--altloc-occupancies", "0.25occA_0.75occB"]
+
+    config = GuidanceConfig.from_cli(argv, model_name="boltz2", guidance_type="pure_guidance")
+
+    assert config.altloc_occupancies == {"A": 0.25, "B": 0.75}
+    assert json.loads(config.as_dict()["altloc_occupancies"]) == {"A": 0.25, "B": 0.75}
+
+
+def test_altloc_occupancies_flag_is_optional(tmp_path: Path):
+    """Without --altloc-occupancies no occupancies are recorded."""
+    argv = _density_argv(tmp_path) + ["--resolution", "1.8"]
+
+    config = GuidanceConfig.from_cli(argv, model_name="boltz2", guidance_type="pure_guidance")
+
+    assert config.altloc_occupancies is None
+    assert config.as_dict()["altloc_occupancies"] is None
+
+
+def test_an_invalid_altloc_occupancies_flag_is_a_usage_error(tmp_path: Path, capsys):
+    """Malformed occupancies stop the run at argument parsing, saying what is wrong."""
+    argv = _density_argv(tmp_path) + ["--resolution", "1.8", "--altloc-occupancies", "A=0.5"]
+
+    with pytest.raises(SystemExit):
+        GuidanceConfig.from_cli(argv, model_name="boltz2", guidance_type="pure_guidance")
+
+    assert "is not of the form" in capsys.readouterr().err
+
+
 def test_latent_opt_cli_flags_reach_the_config(tmp_path: Path):
     """Every --guidance-type latent_opt flag must land on the GuidanceConfig.
 

@@ -8,11 +8,12 @@ from sampleworks.core.losses.registry import (
     loss_option_names,
     option_from_text,
 )
+from sampleworks.eval.occupancy_utils import parse_altloc_occupancies
 from sampleworks.utils.sequence import resolve_sequence_arg
 
 
 # Columns describing the protein itself; every other column is a loss option.
-_PROTEIN_COLUMNS = ("name", "structure", "sequence", "deposit_cif")
+_PROTEIN_COLUMNS = ("name", "structure", "sequence", "deposit_cif", "altloc_occupancies")
 
 
 @dataclass
@@ -46,6 +47,11 @@ class ProteinInput:
         mmCIF whose ids we use to write our output (``--deposit-cif``). Relative CSV paths
         resolve against the CSV's directory. ``None`` (empty cell or missing column) uses the
         RCSB entry named by ``name``.
+    altloc_occupancies : dict[str, float] or None
+        Occupancy of each altloc (alternate conformation) in the experimental data, usually
+        the occupancies a synthetic map was made with, recorded as the reference for
+        evaluation. In the CSV it is written as ``0.25occA_0.75occB``. ``None`` (empty cell
+        or missing column) records no occupancies.
     loss_options : dict[str, Any]
         Loss option name to this protein's value, typed as the option declares.
         Path options are absolute in CSV-read instances, and must exist. Empty
@@ -56,6 +62,7 @@ class ProteinInput:
     structure: Path
     sequence: str | None = None
     deposit_cif: Path | None = None
+    altloc_occupancies: dict[str, float] | None = None
     loss_options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -88,8 +95,9 @@ class ProteinInput:
         Parameters
         ----------
         csv_path : Path
-            CSV with ``name`` and ``structure`` columns, optional ``sequence`` and
-            ``deposit_cif`` columns, and any number of loss-option columns.
+            CSV with ``name`` and ``structure`` columns, optional ``sequence``,
+            ``deposit_cif`` and ``altloc_occupancies`` columns, and any number of
+            loss-option columns.
 
         Returns
         -------
@@ -138,6 +146,7 @@ class ProteinInput:
                 structure_raw = (row.get("structure") or "").strip()
                 sequence_raw = (row.get("sequence") or "").strip()
                 deposit_raw = (row.get("deposit_cif") or "").strip()
+                occupancies_raw = (row.get("altloc_occupancies") or "").strip()
 
                 structure = Path(structure_raw)
                 if not structure.is_absolute():
@@ -163,6 +172,12 @@ class ProteinInput:
                         ) from err
 
                 sequence = resolve_sequence_arg(sequence_raw, csv_dir)
+                try:
+                    altloc_occupancies = (
+                        parse_altloc_occupancies(occupancies_raw) if occupancies_raw else None
+                    )
+                except ValueError as err:
+                    raise ValueError(f"Row {row_idx}: protein '{name}': {err}") from err
 
                 protein_inputs.append(
                     cls(
@@ -170,6 +185,7 @@ class ProteinInput:
                         structure=structure,
                         sequence=sequence,
                         deposit_cif=csv_dir / deposit_raw if deposit_raw else None,
+                        altloc_occupancies=altloc_occupancies,
                         loss_options=loss_options,
                     )
                 )
