@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from sampleworks.eval.occupancy_utils import occupancy_to_str
 from sampleworks.utils.protein_input import ProteinInput
 
 
@@ -112,15 +113,16 @@ class TestAltlocOccupanciesColumn:
         assert protein.altloc_occupancies is None
 
     def test_is_read_whatever_the_protein_is_named(self, inputs_dir):
+        occupancy_dict = {"A": 0.25, "B": 0.75}
         csv_path = write_csv(
             inputs_dir,
             f"{HEADER},altloc_occupancies",
-            "lysozyme,s.cif,d.ccp4,1.8,0.25occA_0.75occB",
+            f"lysozyme,s.cif,d.ccp4,1.8,{occupancy_to_str(**occupancy_dict)}",
         )
 
         (protein,) = ProteinInput.from_csv(csv_path)
 
-        assert protein.altloc_occupancies == {"A": 0.25, "B": 0.75}
+        assert protein.altloc_occupancies == occupancy_dict
 
     def test_rejects_an_invalid_cell_naming_the_row(self, inputs_dir):
         csv_path = write_csv(

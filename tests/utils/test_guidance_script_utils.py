@@ -503,6 +503,7 @@ def test_write_job_metadata_records_altloc_occupancies_from_the_input(
     tmp_path: Path, guidance_job_result: JobResult, protein_name: str
 ):
     """Recorded occupancies are the input's, whatever the protein name says."""
+    occupancy_dict = {"A": 0.25, "B": 0.75}
     args = GuidanceConfig(
         protein=protein_name,
         structure=Path("dummy"),
@@ -511,13 +512,13 @@ def test_write_job_metadata_records_altloc_occupancies_from_the_input(
         guidance_type="pure_guidance",
         log_path="dummy",
         output_dir=str(tmp_path),
-        altloc_occupancies={"A": 0.25, "B": 0.75},
+        altloc_occupancies=occupancy_dict,
     )
 
     _write_job_metadata(tmp_path, args, guidance_job_result)
 
     metadata = json.loads((tmp_path / "job_metadata.json").read_text())
-    assert metadata["altloc_occupancies"] == {"A": 0.25, "B": 0.75}
+    assert metadata["altloc_occupancies"] == occupancy_dict
 
 
 def test_write_job_metadata_does_not_read_occupancies_from_the_protein_name(
@@ -687,11 +688,12 @@ def test_get_job_result_records_boltz2_method_and_fk_steering_settings():
 def test_get_job_result_records_altloc_occupancies():
     """The result record, which results.json stores, carries the run's input occupancies."""
     args = _guidance_config("protenix", "pure_guidance")
-    args.altloc_occupancies = {"A": 0.4, "B": 0.6}
+    occupancy_dict = {"A": 0.4, "B": 0.6}
+    args.altloc_occupancies = occupancy_dict
 
     result = _job_result_for(args)
 
-    assert result.altloc_occupancies == {"A": 0.4, "B": 0.6}
+    assert result.altloc_occupancies == occupancy_dict
 
 
 def test_get_job_result_marks_settings_the_run_does_not_have():

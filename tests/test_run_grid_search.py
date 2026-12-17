@@ -16,6 +16,7 @@ from run_grid_search import (
     save_results,
 )
 from sampleworks.runs.schema import VALID_PIXI_ENVS
+from sampleworks.eval.occupancy_utils import occupancy_to_str
 from sampleworks.utils.guidance_constants import StructurePredictor
 from sampleworks.utils.guidance_script_arguments import JobResult
 
@@ -277,10 +278,11 @@ class TestLossSelection:
 
 def test_csv_altloc_occupancies_reach_the_worker_config(grid_inputs):
     """The proteins CSV's occupancies, not its protein name, reach every job's worker config."""
+    occupancy_dict = {"A": 0.25, "B": 0.75}
     args = _grid_args(
         grid_inputs,
         "name,structure,density,resolution,altloc_occupancies\n"
-        "lysozyme,s.cif,d.ccp4,1.8,0.25occA_0.75occB\n",
+        f"lysozyme,s.cif,d.ccp4,1.8,{occupancy_to_str(**occupancy_dict)}\n",
         "--scalers",
         "pure_guidance fk_steering",
     )
@@ -288,7 +290,7 @@ def test_csv_altloc_occupancies_reach_the_worker_config(grid_inputs):
     configs = [build_args_for_process_pool(job, args) for job in generate_jobs(args)]
 
     assert len(configs) == 2
-    assert all(config.altloc_occupancies == {"A": 0.25, "B": 0.75} for config in configs)
+    assert all(config.altloc_occupancies == occupancy_dict for config in configs)
 
 
 def test_save_results_records_altloc_occupancies(tmp_path) -> None:

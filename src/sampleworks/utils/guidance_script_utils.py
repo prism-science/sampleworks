@@ -1163,7 +1163,7 @@ def _write_job_metadata(
     """
     metadata = args.as_dict()
     metadata.update(job_result.as_dict())
-    # as_dict() writes the occupancies as a string for the CIF.
+    # as_dict() writes the occupancies as a JSON-formatted string for the CIF.
     # Evaluation reads them as a JSON object.
     metadata["altloc_occupancies"] = args.altloc_occupancies
     protein_name = str(args.protein)
