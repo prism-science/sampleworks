@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable, TYPE_CHECKING
 
@@ -322,6 +323,106 @@ def prepare_loss_if_needed(
     """
     if isinstance(loss_function, PreparableLossFunctionProtocol):
         loss_function.prepare(loss_inputs, device=device)
+
+
+@runtime_checkable
+class AccumulableLossFunctionProtocol(LossFunctionProtocol, Protocol):
+    """Protocol for losses that can be scored one ensemble member at a time.
+
+    Guidance backpropagates a single scalar through every member's denoiser forward
+    at once, so peak memory grows with the ensemble: the autograd graphs of all
+    members are alive together when ``backward()`` runs. A loss that splits into a
+    cheap per-member part and a reduction over members lets the caller score one
+    member at a time and free each graph before the next, trading a second set of
+    forwards for memory that no longer scales with the ensemble.
+
+    The split is two methods. :meth:`member_contributions` scores a *slice* of the
+    ensemble and returns what that slice adds to the loss -- a density grid, a
+    per-pair overlap, a scalar penalty. :meth:`reduce_contributions` takes one such
+    result per slice and produces the scalar loss. The reduction may be anything: a
+    sum of grids followed by a comparison against the map, a maximum over members, a
+    mean. It is handed the per-slice results separately rather than pre-combined, so
+    reductions that are not sums (the steric-clash term takes a maximum over members)
+    still work.
+
+    Implementations must satisfy, for any partition of the batch into slices::
+
+        loss(coordinates, ...) == loss.reduce_contributions(
+            [loss.member_contributions(coordinates[s], ...) for s in slices]
+        )
+
+    up to floating-point reassociation. ``tests/losses/test_loss_function_contract.py``
+    checks this for every accumulable loss, which is what makes the memory-saving path
+    safe to switch on.
+    """
+
+    def member_contributions(
+        self,
+        coordinates: Float[torch.Tensor, "batch n_atoms 3"],
+        elements: Int[torch.Tensor, "batch n_atoms"],
+        b_factors: Float[torch.Tensor, "batch n_atoms"],
+        occupancies: Float[torch.Tensor, "batch n_atoms"],
+    ) -> tuple[torch.Tensor, ...]:
+        """Score one slice of the ensemble, before the reduction over members.
+
+        Parameters
+        ----------
+        coordinates, elements, b_factors, occupancies
+            As :meth:`LossFunctionProtocol.__call__`, but with a batch axis covering
+            only the members in this slice.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            This slice's contributions, in the order :meth:`reduce_contributions`
+            expects. Several tensors let a loss carry terms that reduce differently
+            (a sum and a maximum, say).
+        """
+        ...
+
+    def reduce_contributions(
+        self, contributions: Sequence[tuple[torch.Tensor, ...]]
+    ) -> Float[torch.Tensor, ""]:
+        """Combine per-slice contributions into the scalar loss.
+
+        Parameters
+        ----------
+        contributions
+            One :meth:`member_contributions` result per slice, in batch order.
+
+        Returns
+        -------
+        Float[torch.Tensor, ""]
+            The scalar ``__call__`` would have returned for the whole batch.
+        """
+        ...
+
+
+def accumulable_or_none(
+    loss_function: LossFunctionProtocol,
+) -> AccumulableLossFunctionProtocol | None:
+    """Return ``loss_function`` when it can be scored member by member, else None.
+
+    A ``runtime_checkable`` protocol only checks that the method names exist, which is
+    enough here: the contract test is what establishes that they agree with ``__call__``.
+
+    Parameters
+    ----------
+    loss_function
+        Loss function guidance is about to use.
+
+    Returns
+    -------
+    AccumulableLossFunctionProtocol or None
+        The loss itself when it implements the accumulable protocol, otherwise None.
+    """
+    if not isinstance(loss_function, AccumulableLossFunctionProtocol):
+        return None
+    # A combination exposes the methods whatever it combines, so it reports for itself
+    # whether every term it holds can be scored member by member.
+    if not getattr(loss_function, "supports_accumulation", True):
+        return None
+    return loss_function
 
 
 @runtime_checkable

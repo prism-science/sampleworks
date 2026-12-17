@@ -11,7 +11,12 @@ import torch
 from jaxtyping import Float
 from loguru import logger
 
-from sampleworks.core.samplers.protocol import SamplerSchedule, SamplerStepOutput, StepParams
+from sampleworks.core.samplers.protocol import (
+    SamplerSchedule,
+    SamplerStepOutput,
+    StepParams,
+    StepPerturbation,
+)
 from sampleworks.core.samplers.schedule import NoiseScheduleConfig
 from sampleworks.models.protocol import FlowModelWrapper, GenerativeModelInput
 from sampleworks.utils.frame_transforms import (
@@ -325,6 +330,7 @@ class AF3EDMSampler:
         *,
         scaler: StepScalerProtocol | None = None,
         features: GenerativeModelInput | None = None,
+        perturbation: StepPerturbation | None = None,
     ) -> SamplerStepOutput:
         r"""Take EDM diffusion step with optional guidance.
 
@@ -342,11 +348,17 @@ class AF3EDMSampler:
             Optional step scaler for computing guidance from losses.
         features
             Additional model features/inputs.
+        perturbation
+            Augmentation frame and noise to use instead of drawing fresh ones. Passing the
+            ``perturbation`` of an earlier call repeats that exact step, which is what lets
+            a caller score the same prediction a second time, one ensemble member at a
+            time, without the trajectory moving under it.
 
         Returns
         -------
         SamplerStepOutput
-            Output containing updated state, denoised prediction :math:`\hat{x}_\theta`, and loss.
+            Output containing updated state, denoised prediction :math:`\hat{x}_\theta`, the
+            loss, and the random draw this step used.
         """
         self.check_context(context)
 
@@ -359,11 +371,14 @@ class AF3EDMSampler:
         centroid = einx.mean("... [n] c", state)
         state_centered = einx.subtract("... n c, ... c -> ... n c", state, centroid)
 
-        transform = (
-            create_random_transform(state_centered, center_before_rotation=False)
-            if self.config.augmentation
-            else None
-        )
+        if perturbation is not None:
+            transform = perturbation.transform
+        else:
+            transform = (
+                create_random_transform(state_centered, center_before_rotation=False)
+                if self.config.augmentation
+                else None
+            )
 
         maybe_augmented_state = (
             apply_forward_transform(state_centered, transform, rotation_only=False)
@@ -373,7 +388,11 @@ class AF3EDMSampler:
 
         # Store eps separately for proper frame transformation
         # eps_scale will be float if check_context didn't raise
-        eps = torch.randn_like(maybe_augmented_state) * eps_scale
+        eps = (
+            perturbation.eps
+            if perturbation is not None
+            else torch.randn_like(maybe_augmented_state) * eps_scale
+        )
         noisy_state = maybe_augmented_state + eps
         noisy_state = torch.as_tensor(noisy_state).detach().requires_grad_(allow_gradients)
 
@@ -480,4 +499,5 @@ class AF3EDMSampler:
             denoised=x_hat_0_working_frame_t,
             loss=loss,
             log_proposal_correction=log_proposal_correction,
+            perturbation=StepPerturbation(transform=transform, eps=eps),
         )

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any, cast
 
 import gemmi
@@ -438,23 +439,113 @@ class RealSpaceLossFunction:
         ValueError
             If the loss was prepared for inputs of a different shape.
         """
-        if self._inverse_indices is not None and elements.shape != self._inverse_indices.shape:
+        return self.reduce_contributions(
+            [self.member_contributions(coordinates, elements, b_factors, occupancies)]
+        )
+
+    def member_contributions(
+        self,
+        coordinates: Float[torch.Tensor, "batch n_atoms 3"],
+        elements: Int[torch.Tensor, "batch n_atoms"],
+        b_factors: Float[torch.Tensor, "batch n_atoms"],
+        occupancies: Float[torch.Tensor, "batch n_atoms"],
+    ) -> tuple[torch.Tensor, ...]:
+        """Density this slice of the ensemble scatters onto the map grid.
+
+        Occupancies already carry the ``1 / ensemble_size`` weighting, so the grids of
+        a partitioned ensemble sum to the grid of the whole one. See
+        :class:`~sampleworks.core.losses.protocol.AccumulableLossFunctionProtocol`.
+
+        Parameters
+        ----------
+        coordinates, elements, b_factors, occupancies
+            As :meth:`__call__`, with a batch axis covering only this slice.
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            One grid, shaped like the target map.
+
+        Raises
+        ------
+        ValueError
+            If the per-atom shape differs from the one :meth:`prepare` was given, or
+            the slice has more members than the prepared batch.
+        """
+        inverse_indices = self._slice_inverse_indices(elements)
+        return (
+            self.transformer(
+                coordinates=coordinates,
+                elements=elements,
+                b_factors=b_factors,
+                occupancies=occupancies,
+                unique_combinations=self._unique_combinations,
+                inverse_indices=inverse_indices,
+            ).sum(0),  # sum over the batch dimension: members share one map
+        )
+
+    def reduce_contributions(
+        self, contributions: Sequence[tuple[torch.Tensor, ...]]
+    ) -> Float[torch.Tensor, ""]:
+        """Score the summed model density against the target map.
+
+        Parameters
+        ----------
+        contributions
+            One :meth:`member_contributions` result per slice of the ensemble.
+
+        Returns
+        -------
+        Float[torch.Tensor, ""]
+            Real-space agreement between the ensemble's density and the map.
+        """
+        density = contributions[0][0]
+        for (grid,) in contributions[1:]:
+            density = density + grid
+        return self.loss(density, self.transformer.xmap.array)
+
+    def _slice_inverse_indices(
+        self, elements: Int[torch.Tensor, "batch n_atoms"]
+    ) -> torch.Tensor | None:
+        """Return the prepared scattering-factor lookup for a batch of ``elements`` rows.
+
+        :meth:`prepare` builds one row per ensemble member. The pipeline gives every
+        member the same elements and B-factors (``LossInputs.from_atom_array`` broadcasts
+        one atom array across the batch), so the rows are identical and a slice of the
+        ensemble takes the first rows of the lookup.
+
+        Parameters
+        ----------
+        elements
+            Atomic element indices for the slice being scored.
+
+        Returns
+        -------
+        torch.Tensor or None
+            The matching rows, or None when the loss was never prepared.
+
+        Raises
+        ------
+        ValueError
+            If the per-atom shape differs from the prepared one, or the slice has more
+            members than the prepared batch.
+        """
+        if self._inverse_indices is None:
+            return None
+        prepared = self._inverse_indices
+        if elements.shape[1:] != prepared.shape[1:]:
             raise ValueError(
                 f"elements has shape {tuple(elements.shape)} but prepare() was given loss "
-                f"inputs of shape {tuple(self._inverse_indices.shape)}. Call prepare() with "
+                f"inputs of shape {tuple(prepared.shape)}. Call prepare() with "
                 "the loss inputs the loss is evaluated on."
             )
-
-        density: torch.Tensor = self.transformer(
-            coordinates=coordinates,
-            elements=elements,
-            b_factors=b_factors,
-            occupancies=occupancies,
-            unique_combinations=self._unique_combinations,
-            inverse_indices=self._inverse_indices,
-        ).sum(0)  # sum over batch dimension
-
-        return self.loss(density, self.transformer.xmap.array)
+        if elements.shape[0] > prepared.shape[0]:
+            raise ValueError(
+                f"elements has shape {tuple(elements.shape)} but prepare() was given loss "
+                f"inputs of shape {tuple(prepared.shape)}. Call prepare() with "
+                "the loss inputs the loss is evaluated on."
+            )
+        return prepared[: elements.shape[0]]
 
 
 def build_real_space_density_loss(

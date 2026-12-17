@@ -232,6 +232,7 @@ _LATENT_OPT_ATTRS = (
     "outer_steps",
     "anchor_weight",
     "max_grad_norm",
+    "gradient_accumulation",
 )
 
 # Attributes set dynamically by add_*_args helpers that should be copied
@@ -1104,6 +1105,16 @@ def add_latent_opt_args(parser: argparse.ArgumentParser | GuidanceConfig):
     )
     parser.add_argument(
         "--max-grad-norm", type=float, default=1.0, help="Per-latent gradient-clip threshold"
+    )
+    parser.add_argument(
+        "--gradient-accumulation",
+        action="store_true",
+        help=(
+            "Score and backpropagate one ensemble member at a time, so peak memory does not "
+            "grow with --ensemble-size. Costs a second set of denoiser forwards per step and "
+            "needs a loss that can be scored member by member (real-space density, bond "
+            "geometry, and combinations of such losses)."
+        ),
     )
 
 

@@ -38,7 +38,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from sampleworks.core.losses.protocol import LossFunctionProtocol
+from sampleworks.core.losses.protocol import accumulable_or_none, LossFunctionProtocol
 
 from tests.losses.loss_input_helpers import build_loss_input_tensors_without_coords
 
@@ -363,3 +363,33 @@ class TestLossEdgeCases:
         coords_far = loss_case.coords + torch.randn_like(loss_case.coords) * 1e9
         loss = loss_case.loss_function(**loss_case.batch(1, coords=coords_far))
         assert torch.isfinite(loss)
+
+
+class TestAccumulationContract:
+    """Scoring the ensemble in slices must give what scoring it at once gives.
+
+    This is what makes ``LatentOptimization(gradient_accumulation=True)`` safe: it scores
+    one member at a time to keep peak memory off the ensemble size, and relies on the
+    split agreeing with the whole. A loss that does not offer the split is skipped --
+    accumulation simply is not available for it.
+    """
+
+    def test_slicing_the_ensemble_matches_scoring_it_whole(self, loss_case):
+        accumulable = accumulable_or_none(loss_case.loss_function)
+        if accumulable is None:
+            pytest.skip(f"{loss_case.name} cannot be scored one ensemble member at a time")
+
+        inputs = loss_case.batch(4)
+        whole = loss_case.loss_function(**inputs)
+        members = inputs["coordinates"].shape[0]
+        # Uneven slices as well as single members: the split must not depend on where it falls.
+        for boundaries in ([(0, members)], [(i, i + 1) for i in range(members)], [(0, 1), (1, members)]):
+            contributions = [
+                accumulable.member_contributions(
+                    **{name: value[start:stop] for name, value in inputs.items()}
+                )
+                for start, stop in boundaries
+            ]
+            torch.testing.assert_close(
+                accumulable.reduce_contributions(contributions), whole, rtol=1e-4, atol=1e-6
+            )

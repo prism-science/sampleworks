@@ -1086,6 +1086,7 @@ def _run_guidance(args: GuidanceConfig, model_wrapper, device):
             outer_steps=args.outer_steps,
             learning_rate=args.learning_rate,
             max_grad_norm=args.max_grad_norm,
+            gradient_accumulation=args.gradient_accumulation,
             optimize_single=which_latent in ("single", "both"),
             optimize_pair=which_latent in ("pair", "both"),
             single_attr=single_attr,
