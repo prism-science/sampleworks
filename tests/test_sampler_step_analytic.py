@@ -31,6 +31,7 @@ from sampleworks.core.samplers.protocol import StepParams
 from sampleworks.core.samplers.schedule import NoiseScheduleConfig
 
 from tests.mocks.model_wrappers import GaussianDenoiserWrapper
+from tests.mocks.scalers import MockStepScaler
 
 
 BATCH_SIZE = 4
@@ -264,3 +265,60 @@ def test_edm_trajectory_reaches_target_variance() -> None:
     state = run_trajectory(sampler, GaussianDenoiserWrapper(sigma_data, NUM_ATOMS))
 
     assert state.var().item() == pytest.approx(sigma_data**2, rel=TRAJECTORY_RTOL)
+
+
+@pytest.mark.parametrize("guidance_weight", [0.0, 2.0])
+def test_edm_proposal_correction_uses_previous_shift_and_this_steps_noise(
+    guidance_weight: float,
+) -> None:
+    r"""The FK proposal correction weighs the previous step's guidance shift against this step's
+    noise draw.
+
+    Guidance in step :math:`k` shifts the mean of the next state by :math:`s_k`, and step
+    :math:`k+1` draws :math:`\varepsilon_{k+1} \sim N(0, \sigma_{k+1}^2 I)` around the centered
+    state, so the log-ratio of unguided to guided density of that draw is
+    :math:`(\lVert\varepsilon_{k+1}\rVert^2 - \lVert\varepsilon_{k+1} + s_k\rVert^2)
+    / 2\sigma_{k+1}^2`, with :math:`s_k` centered like the state. The first guided step has no
+    earlier shift.
+    """
+    torch.manual_seed(0)
+    config = EDMSamplerConfig(
+        augmentation=False, align_to_input=False, scale_guidance_to_diffusion=False
+    )
+    sampler = AF3EDMSampler(config)
+    schedule = sampler.compute_schedule(20)
+    # Late steps, where the shift is comparable to the noise; the last three draw no noise.
+    first_step = 15
+    denoiser = GaussianDenoiserWrapper(sigma_data=1.0, num_atoms=8)
+    guidance_direction = torch.randn(2, 8, 3)  # (batch, atoms, 3)
+    scaler = MockStepScaler(guidance_tensor=guidance_direction, step_size=guidance_weight)
+    state = schedule.sigma_tm[first_step] * denoiser.initialize_from_prior(2)
+
+    first_context = sampler.get_context_for_step(first_step, schedule)
+    first = sampler.step(state, denoiser, first_context, scaler=scaler)
+    assert first.log_proposal_correction is None
+    expected_shift = (
+        config.step_scale
+        * first_context.dt
+        * guidance_weight
+        * guidance_direction
+        / first_context.t
+    )
+    torch.testing.assert_close(first.proposal_shift, expected_shift)
+
+    next_context = sampler.get_context_for_step(
+        first_step + 1, schedule
+    ).with_previous_proposal_shift(first.proposal_shift)
+    torch.manual_seed(1)
+    second = sampler.step(first.state, denoiser, next_context, scaler=scaler)
+
+    torch.manual_seed(1)
+    noise_scale = torch.as_tensor(next_context.noise_scale)
+    eps = torch.randn_like(first.state) * noise_scale
+    centered_shift = expected_shift - expected_shift.mean(dim=-2, keepdim=True)
+    expected_correction = (eps.square().sum() - (eps + centered_shift).square().sum()) / (
+        2 * noise_scale**2
+    )
+    torch.testing.assert_close(second.log_proposal_correction, expected_correction)
+    if guidance_weight == 0.0:
+        assert second.log_proposal_correction == 0.0
