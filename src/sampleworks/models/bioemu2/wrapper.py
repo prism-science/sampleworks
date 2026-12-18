@@ -42,7 +42,6 @@ _POLYMER_ENTITIES = {
 }
 
 # B-factor for model atoms; reconciliation replaces it with the input's where an atom matches.
-# TODO(#534): atoms with no input match keep it without a warning, as in the other wrappers.
 _DEFAULT_B_FACTOR = 20.0
 
 
