@@ -301,6 +301,99 @@ class TestStructureFactorConstruction:
             )
 
 
+class TestStructureFactorSigmaWeighting:
+    """``sigma_weighted`` divides each reflection's amplitudes by its measurement error.
+
+    Runs on CPU against the 184-atom 1VME fragment and its 2.5 A direct-summation
+    amplitudes (``tests/resources/1vme``), to which each test adds its own sigma column.
+    The scored coordinates are perturbed so the amplitude residuals are nonzero.
+    """
+
+    @staticmethod
+    def write_fragment_mtz(resources_dir: Path, path: Path, sigma: np.ndarray) -> Path:
+        """Write the fragment's ``FC`` amplitudes with ``sigma`` as their ``SIGFC`` column."""
+        dataset = rs.read_mtz(str(resources_dir / "1vme" / "1vme_A14-33_fcalc_direct_2.50A.mtz"))
+        dataset["SIGFC"] = rs.DataSeries(sigma, index=dataset.index, dtype="Stddev")
+        dataset.write_mtz(str(path))
+        return path
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def fragment(cls, resources_dir: Path) -> AtomArray:
+        """The fully occupied fragment whose amplitudes are the target."""
+        from sampleworks.utils.atom_array_utils import load_structure_with_altlocs
+
+        return load_structure_with_altlocs(resources_dir / "1vme" / "1vme_A14-33_fragment.pdb")
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def n_reflections(cls, resources_dir: Path) -> int:
+        """Number of reflections in the fragment's reference MTZ."""
+        path = resources_dir / "1vme" / "1vme_A14-33_fcalc_direct_2.50A.mtz"
+        return len(rs.read_mtz(str(path)))
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def perturbed_inputs(cls, fragment: AtomArray) -> dict[str, torch.Tensor]:
+        """``__call__`` kwargs (batch=1) for the fragment displaced by 0.3 A Gaussian noise."""
+        device = torch.device("cpu")
+        generator = torch.Generator().manual_seed(0)
+        coords = torch.from_numpy(fragment.coord).to(torch.float32)
+        coords = coords + 0.3 * torch.randn(coords.shape, generator=generator)
+        elements, b_factors, occupancies = build_loss_input_tensors_without_coords(fragment, device)
+        return dict(
+            coordinates=coords.unsqueeze(0).requires_grad_(True),
+            elements=elements.unsqueeze(0),
+            b_factors=b_factors.unsqueeze(0),
+            occupancies=occupancies.unsqueeze(0),
+        )
+
+    def test_uniform_sigma_divides_squared_error_by_its_square(
+        self, resources_dir, tmp_path, fragment, n_reflections, perturbed_inputs
+    ):
+        """With one sigma for every reflection, chi-squared is the squared error / sigma^2."""
+        sigma = 4.0
+        mtz_path = self.write_fragment_mtz(
+            resources_dir, tmp_path / "uniform.mtz", np.full(n_reflections, sigma)
+        )
+        cpu = torch.device("cpu")
+        unweighted = make_prepared_loss(mtz_path, fragment, cpu)(**perturbed_inputs)
+        weighted = make_prepared_loss(mtz_path, fragment, cpu, sigma_weighted=True)(
+            **perturbed_inputs
+        )
+
+        assert unweighted.item() > 0
+        assert weighted.item() == pytest.approx(unweighted.item() / sigma**2, rel=1e-5)
+
+    @pytest.mark.parametrize("normalize_amplitude", [False, True])
+    def test_reflections_without_a_positive_sigma_are_left_out(
+        self,
+        resources_dir,
+        tmp_path,
+        fragment,
+        n_reflections,
+        perturbed_inputs,
+        normalize_amplitude,
+    ):
+        """Zero sigmas would divide by zero; those reflections are dropped instead."""
+        sigma = np.ones(n_reflections)
+        sigma[::10] = 0.0
+        mtz_path = self.write_fragment_mtz(resources_dir, tmp_path / "zero_sigma.mtz", sigma)
+        loss_function = make_prepared_loss(
+            mtz_path,
+            fragment,
+            torch.device("cpu"),
+            sigma_weighted=True,
+            normalize_amplitude=normalize_amplitude,
+        )
+
+        loss = loss_function(**perturbed_inputs)
+        (gradient,) = torch.autograd.grad(loss, perturbed_inputs["coordinates"])
+
+        assert torch.isfinite(loss) and loss.item() > 0
+        assert torch.isfinite(gradient).all()
+
+
 @pytest.mark.gpu
 class TestStructureFactorOccupancy:
     """``__call__``'s input guards, both of which run before any SF compute: the atom count must
