@@ -14,6 +14,10 @@ import torch
 from esm.models.esmc.config import EsmcConfig
 from esm.models.esmfold2.config import EsmFold2Config
 from esm.models.esmfold2.model import EsmFold2Model
+from sampleworks.core.losses.geometry import BondGeometryLoss
+from sampleworks.core.samplers.edm import AF3EDMSampler, EDMSamplerConfig
+from sampleworks.core.scalers.pure_guidance import PureGuidance
+from sampleworks.core.scalers.step_scalers import NoiseSpaceDPSScaler
 from sampleworks.models.esmfold2.structure_processing import (
     ESMFold2InputBuilderBlockLogs,
     structure_to_esmfold2_input,
@@ -361,3 +365,27 @@ def test_step_rejects_invalid_noise_level_shapes(
         ValueError, match="t must be a scalar or have one noise level per sample in the batch"
     ):
         esmfold2_cpu_wrapper.step(coords, noise_levels, features=step_features)
+
+
+def test_guided_sampling_returns_finite_coordinates_and_losses(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper, short_structure: dict[str, Any]
+):
+    """A short EDM trajectory supports guidance through the ESMFold2 denoiser at every step."""
+    with seeded_rngs(0):
+        result = PureGuidance(ensemble_size=2, num_steps=3).sample(
+            structure=short_structure,
+            model=esmfold2_cpu_wrapper,
+            # This uses the default EDM schedule and does not match ESMFold2's native
+            # noise schedule, which is a separate concern.
+            sampler=AF3EDMSampler(EDMSamplerConfig()),
+            # Backpropagate the geometry loss through the denoiser to the noisy coordinates.
+            step_scaler=NoiseSpaceDPSScaler(),
+            loss_function=BondGeometryLoss(),
+        )
+
+    coords = torch.as_tensor(result.final_state)
+    assert coords.shape[0] == 2
+    assert torch.isfinite(coords).all()
+    assert result.losses is not None
+    assert len(result.losses) == 3
+    assert all(loss is not None and np.isfinite(loss) for loss in result.losses)
