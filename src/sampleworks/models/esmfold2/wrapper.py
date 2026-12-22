@@ -12,7 +12,6 @@ from esm.models.esmfold2.layers import (
     NUM_RES_TYPES,
 )
 from esm.models.esmfold2.model import EsmFold2Model
-from esm.models.esmfold2.processor import _seed_context
 
 from sampleworks.models.esmfold2.structure_processing import (
     esmfold2_features_to_atom_array,
@@ -20,6 +19,7 @@ from sampleworks.models.esmfold2.structure_processing import (
     structure_to_esmfold2_input,
 )
 from sampleworks.models.protocol import GenerativeModelInput
+from sampleworks.utils.torch_utils import seeded_rngs
 
 
 @dataclass
@@ -266,7 +266,6 @@ class ESMFold2Wrapper:
         Uses no_grad rather than inference_mode so cached tensors can participate
         in later gradient calculations. Does not sample or align coordinates.
         """
-        # Upstream seeds Python before NumPy validation, outside its restoration block.
         if not isinstance(seed, int) or not 0 <= seed < 2**32:
             raise ValueError("seed must be an integer in [0, 2**32)")
 
@@ -277,9 +276,9 @@ class ESMFold2Wrapper:
 
         builder = ESMFold2InputBuilderBlockLogs()
 
-        # This context manager seeds python, numpy, pytorch (CPU/CUDA) for reproducible
-        # featurization and restores the previous random states upon exit.
-        with _seed_context(seed):
+        # Make featurization reproducible, then restore the caller's Python, NumPy,
+        # and PyTorch (CPU/CUDA) random states.
+        with seeded_rngs(seed):
             features, chains = builder.prepare_input(
                 model_input,
                 seed=seed,

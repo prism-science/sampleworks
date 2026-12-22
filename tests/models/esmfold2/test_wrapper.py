@@ -14,13 +14,13 @@ import torch
 from esm.models.esmc.config import EsmcConfig
 from esm.models.esmfold2.config import EsmFold2Config
 from esm.models.esmfold2.model import EsmFold2Model
-from esm.models.esmfold2.processor import _seed_context
 from sampleworks.models.esmfold2.structure_processing import (
     ESMFold2InputBuilderBlockLogs,
     structure_to_esmfold2_input,
 )
 from sampleworks.models.esmfold2.wrapper import ESMFold2Wrapper
 from sampleworks.utils.atom_reconciler import AtomReconciler
+from sampleworks.utils.torch_utils import seeded_rngs
 
 
 # Loads the various structure dictionary fixtures into the namespace.
@@ -51,7 +51,7 @@ def esmfold2_cpu_wrapper() -> ESMFold2Wrapper:
     )
 
     # Restore the caller's random states after initializing both model components.
-    with _seed_context(0):
+    with seeded_rngs(0):
         model = EsmFold2Model(config).eval().requires_grad_(False)
 
     return ESMFold2Wrapper(model)
@@ -63,7 +63,7 @@ def test_featurize_rejects_invalid_seed_without_changing_random_states(
 ):
     """An out-of-range seed raises without changing Python, NumPy, or PyTorch randomness."""
     # Keep the test isolated even if the invalid call changes a random state.
-    with _seed_context(123):
+    with seeded_rngs(123):
         python_state = random.getstate()
         numpy_state = np.random.get_state(legacy=False)
         torch_state = torch.random.get_rng_state().clone()
@@ -156,7 +156,7 @@ def test_featurize_matches_native_conditioning(
     )
     assert torch.count_nonzero(conditioning.features["atom_to_token"][~atom_mask]) == 0
 
-    with _seed_context(0):
+    with seeded_rngs(0):
         native = esmfold2_cpu_wrapper.model(
             **features,
             num_loops=1,
