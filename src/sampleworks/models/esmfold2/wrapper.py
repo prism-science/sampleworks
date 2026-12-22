@@ -20,6 +20,7 @@ from sampleworks.models.esmfold2.structure_processing import (
     structure_to_esmfold2_input,
 )
 from sampleworks.models.protocol import GenerativeModelInput
+from sampleworks.utils.framework_utils import Array
 from sampleworks.utils.torch_utils import gaussian_prior, seeded_rngs
 
 
@@ -345,7 +346,7 @@ class ESMFold2Wrapper:
     def step(
         self,
         x_t: Float[torch.Tensor, "batch atoms 3"],
-        t: Float[torch.Tensor, "*batch"] | float,
+        t: Float[Array, "*batch"] | float,
         *,
         features: GenerativeModelInput[ESMFold2Conditioning] | None = None,
     ) -> Float[torch.Tensor, "batch atoms 3"]:
