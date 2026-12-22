@@ -247,7 +247,6 @@ class ESMFold2Wrapper:
             Atomworks-parsed structure dictionary.
         seed
             Integer in ``[0, 2**32)`` for input preparation and trunk randomness.
-            The caller's random state is restored afterward.
         num_loops
             Native trunk recycling setting; None uses the checkpoint default.
 
@@ -256,29 +255,20 @@ class ESMFold2Wrapper:
         GenerativeModelInput[ESMFold2Conditioning]
             Detached conditioning and atom identities for subsequent denoising.
 
-        Raises
-        ------
-        ValueError
-            If the seed is not an integer in ``[0, 2**32)``.
-
         Notes
         -----
         Uses no_grad rather than inference_mode so cached tensors can participate
         in later gradient calculations. Does not sample or align coordinates.
         """
-        if not isinstance(seed, int) or not 0 <= seed < 2**32:
-            raise ValueError("seed must be an integer in [0, 2**32)")
-
         model_input = structure_to_esmfold2_input(structure)
         atoms = structure["asym_unit"]
         if isinstance(atoms, AtomArrayStack):
             atoms = atoms[0]
 
-        builder = ESMFold2InputBuilderBlockLogs()
-
         # Make featurization reproducible, then restore the caller's Python, NumPy,
         # and PyTorch (CPU/CUDA) random states.
         with seeded_rngs(seed):
+            builder = ESMFold2InputBuilderBlockLogs()
             features, chains = builder.prepare_input(
                 model_input,
                 seed=seed,
