@@ -62,7 +62,7 @@ def esmfold2_cpu_wrapper() -> ESMFold2Wrapper:
 def step_features(
     esmfold2_cpu_wrapper: ESMFold2Wrapper, shared_short_structure: dict[str, Any]
 ) -> GenerativeModelInput[ESMFold2Conditioning]:
-    """Featurize the short structure once for step tests that only read the conditioning."""
+    """Featurize the short structure once for tests that only read the conditioning."""
     return esmfold2_cpu_wrapper.featurize(shared_short_structure, seed=0, num_loops=1)
 
 
@@ -245,6 +245,20 @@ def test_featurize_is_reproducible_with_fixed_seed(
     assert repeated.features.keys() == saved.features.keys()
     for name in saved.features:
         torch.testing.assert_close(repeated.features[name], saved.features[name], rtol=0, atol=0)
+
+
+def test_initialize_from_prior_returns_an_unpadded_batch_on_the_model_device(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+):
+    """Each sample has one coordinate per real model atom on the model's device."""
+    assert step_features.conditioning is not None
+    num_atoms = len(step_features.conditioning.model_atom_array)
+
+    coords = esmfold2_cpu_wrapper.initialize_from_prior(batch_size=2, features=step_features)
+
+    assert coords.shape == (2, num_atoms, 3)
+    assert coords.device == esmfold2_cpu_wrapper.model.device
 
 
 @pytest.mark.parametrize(

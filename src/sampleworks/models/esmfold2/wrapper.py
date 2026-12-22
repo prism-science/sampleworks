@@ -20,7 +20,7 @@ from sampleworks.models.esmfold2.structure_processing import (
     structure_to_esmfold2_input,
 )
 from sampleworks.models.protocol import GenerativeModelInput
-from sampleworks.utils.torch_utils import seeded_rngs
+from sampleworks.utils.torch_utils import gaussian_prior, seeded_rngs
 
 
 @dataclass
@@ -311,6 +311,36 @@ class ESMFold2Wrapper:
                 true_atom_array=atoms.copy(),
             )
         )
+
+    def initialize_from_prior(
+        self,
+        batch_size: int,
+        features: GenerativeModelInput[ESMFold2Conditioning] | None = None,
+        *,
+        shape: tuple[int, ...] | None = None,
+    ) -> Float[torch.Tensor, "batch atoms 3"]:
+        """Draw standard Gaussian coordinates on the model's device.
+
+        Parameters
+        ----------
+        batch_size
+            Number of samples to generate.
+        features
+            Conditioning from ``featurize()`` supplies the unpadded model atom count.
+        shape
+            Explicit ``(num_atoms, 3)`` shape for one sample. Overrides the atom count
+            from ``features``.
+
+        Returns
+        -------
+        torch.Tensor
+            Initial coordinates of shape (batch_size, num_atoms, 3).
+        """
+        num_atoms = None
+        if features is not None and features.conditioning is not None:
+            num_atoms = features.conditioning.num_atoms
+
+        return gaussian_prior(batch_size, num_atoms, self.model.device, shape=shape)
 
     def step(
         self,
