@@ -540,6 +540,11 @@ def get_model_and_device(
     validated_checkpoint_path = validate_model_checkpoint(model_type, model_checkpoint_path)
 
     device = torch.device(device_str) if device_str else try_gpu()
+    # Triton kernels (BioEmu2's cuEquivariance triangle multiplication) launch on the process's
+    # current CUDA device, not the device the tensors live on, so a worker pinned to cuda:N by
+    # argument alone fails with "Pointer argument cannot be accessed from Triton".
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     logger.debug(f"Using device: {device}")
     if model_type == StructurePredictor.PROTENIX:
         if ProtenixWrapper is None:
