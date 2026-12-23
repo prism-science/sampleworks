@@ -905,7 +905,10 @@ def _repeat_counts(keys: np.ndarray) -> np.ndarray:
 
 
 def make_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
-    """Identify each atom by chain, residue number and atom name.
+    """Identify each atom by chain, residue number, insertion code and atom name.
+
+    The insertion code (the letter that numbers residues inserted after a ``res_id``, as in
+    52, 52A, 52B) keeps inserted residues from sharing ids with the residue they follow.
 
     Parameters
     ----------
@@ -915,17 +918,18 @@ def make_atom_id(arr: AtomArray | AtomArrayStack) -> np.ndarray:
     Returns
     -------
     np.ndarray
-        Structured array with fields ``chain_id``, ``res_id``, ``atom_name``, shape
-        ``(n_atoms,)``.
+        Structured array with fields ``chain_id``, ``res_id``, ``ins_code``, ``atom_name``,
+        shape ``(n_atoms,)``.
     """
     return np.rec.fromarrays(
         (
             cast(np.ndarray, arr.chain_id),
             cast(np.ndarray, arr.res_id),
+            cast(np.ndarray, arr.ins_code),
             cast(np.ndarray, arr.atom_name),
         ),
         # ty's numpy stubs reject a valid `names` sequence for `rec.fromarrays`.
-        names=("chain_id", "res_id", "atom_name"),  # ty:ignore[invalid-argument-type]
+        names=("chain_id", "res_id", "ins_code", "atom_name"),  # ty:ignore[invalid-argument-type]
     )
 
 
@@ -1023,8 +1027,8 @@ def filter_to_common_atoms(
 ) -> tuple[AtomArrayStack, ...] | tuple[tuple[AtomArrayStack, ...], tuple[np.ndarray, ...]]:
     """Filter multiple AtomArrays/AtomArrayStacks to only include common atoms.
 
-    Creates unique identifiers for each atom based on chain_id, res_id, and
-    atom_name, then filters all structures to include only atoms present in all.
+    Creates unique identifiers for each atom based on chain_id, res_id, ins_code, and
+    atom_name (``make_atom_id``), then filters all structures to include only atoms present in all.
     The returned arrays are sorted to ensure atoms are in matching order.
 
     Parameters
