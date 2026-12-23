@@ -49,6 +49,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from sampleworks.core.losses.protocol import (
+    accumulable_or_none,
     loss_at_progress,
     LossFunctionProtocol,
     prepare_loss_if_needed,
@@ -154,6 +155,7 @@ class _PerMemberStepper:
         *,
         optimize_single: bool,
         optimize_pair: bool,
+        member_index: int | None = None,
     ):
         """Initialize the per-member stepping adapter.
 
@@ -168,17 +170,48 @@ class _PerMemberStepper:
             When False it stays on the conditioning as the shared baseline.
         optimize_pair
             Same, for the pair representation.
+        member_index
+            Ensemble member whose latent to use, for a caller stepping one member on
+            its own. None (the default) walks the whole ensemble, taking each member's
+            latent in turn.
         """
         self._model = model
         self._latent_io = latent_io
         self._optimize_single = optimize_single
         self._optimize_pair = optimize_pair
+        self._member_index = member_index
+
+    def for_member(self, member_index: int) -> _PerMemberStepper:
+        """Return a stepper that uses one member's latent, for a batch holding only it.
+
+        Parameters
+        ----------
+        member_index
+            Which ensemble member's latent to read.
+
+        Returns
+        -------
+        _PerMemberStepper
+            Adapter over the same model and latents, pinned to that member.
+        """
+        return _PerMemberStepper(
+            self._model,
+            self._latent_io,
+            optimize_single=self._optimize_single,
+            optimize_pair=self._optimize_pair,
+            member_index=member_index,
+        )
 
     def step(self, x_t: Tensor, t, *, features: GenerativeModelInput) -> Tensor:
         """Loop the wrapped model's ``step`` over ensemble members; stack the per-member results."""
         cond = features.conditioning
         per_member: list[Tensor] = []
-        for i in range(x_t.shape[0]):
+        # Which latent each row of x_t belongs to. Pinned to one member, x_t holds that
+        # member alone, so its single row reads that member's latent.
+        latent_indices = (
+            range(x_t.shape[0]) if self._member_index is None else [self._member_index]
+        )
+        for row, i in enumerate(latent_indices):
             # Slice only the OPTIMIZED latents (they carry the ensemble batch dim); a non-optimized
             # latent stays the shared un-batched baseline already on ``cond``.
             cond_i = cond
@@ -197,9 +230,9 @@ class _PerMemberStepper:
                 cond_i = self._latent_io.write_pair(cond_i, pair[i])
             t_i = t
             if isinstance(t, Tensor) and t.ndim >= 1 and t.shape[0] == x_t.shape[0]:
-                t_i = t[i : i + 1]
+                t_i = t[row : row + 1]
             features_i = GenerativeModelInput(conditioning=cond_i)
-            per_member.append(self._model.step(x_t[i : i + 1], t_i, features=features_i))
+            per_member.append(self._model.step(x_t[row : row + 1], t_i, features=features_i))
         return torch.cat(per_member, dim=0)
 
     def featurize(self, *args, **kwargs):
@@ -228,6 +261,7 @@ class LatentOptimization:
         max_grad_norm: float = 1.0,
         optimize_single: bool = True,
         optimize_pair: bool = True,
+        gradient_accumulation: bool = False,
         anchor_weight_single: float = 0.0,
         anchor_weight_pair: float = 0.0,
         single_attr: str = "s",
@@ -261,6 +295,16 @@ class LatentOptimization:
             coefficient and starves ``s``.
         optimize_single, optimize_pair
             Which representations to optimize. Both by default.
+        gradient_accumulation
+            Score and backpropagate one ensemble member at a time instead of holding
+            every member's denoiser graph at once. Peak memory then stops growing with
+            the ensemble, at the cost of a second set of forwards per step (the first
+            set runs without gradients, to get the prediction and the reduction's
+            gradient; the second re-runs each member to backpropagate it). The latent
+            gradients and the optimizer step are the same either way, which
+            ``tests/scalers/test_latent_optimization_accumulation.py`` checks. Requires a
+            loss implementing
+            :class:`~sampleworks.core.losses.protocol.AccumulableLossFunctionProtocol`.
         anchor_weight_single, anchor_weight_pair
             Weights of the on-manifold L2-to-baseline anchor per latent.
         single_attr, pair_attr
@@ -293,7 +337,8 @@ class LatentOptimization:
         logger.info(
             f"Initialized LatentOptimization (IT-opt): outer_steps={outer_steps}, "
             f"num_steps={num_steps}, lr={learning_rate}, "
-            f"optimize_single={optimize_single}, optimize_pair={optimize_pair}."
+            f"optimize_single={optimize_single}, optimize_pair={optimize_pair}, "
+            f"gradient_accumulation={gradient_accumulation}."
         )
         self.ensemble_size = ensemble_size
         self.num_steps = num_steps
@@ -306,6 +351,7 @@ class LatentOptimization:
         self.max_grad_norm = max_grad_norm
         self.optimize_single = optimize_single
         self.optimize_pair = optimize_pair
+        self.gradient_accumulation = gradient_accumulation
         self.anchor_weight_single = anchor_weight_single
         self.anchor_weight_pair = anchor_weight_pair
         self.single_attr = single_attr
@@ -352,6 +398,13 @@ class LatentOptimization:
         reconciler = processed.reconciler.to(coords.device)
         loss_inputs = processed.to_loss_inputs(device=coords.device)
         prepare_loss_if_needed(loss_function, loss_inputs, device=coords.device)
+        if self.gradient_accumulation and accumulable_or_none(loss_function) is None:
+            # Fail here rather than at the first guided step, after the trunk forward.
+            raise ValueError(
+                f"gradient_accumulation needs a loss that can be scored one ensemble member "
+                f"at a time, but {type(loss_function).__name__} cannot be. See "
+                "AccumulableLossFunctionProtocol."
+            )
         schedule = sampler.compute_schedule(num_steps=self.num_steps)
         grad_enabler = _GradEnablingScaler()
 
@@ -539,6 +592,27 @@ class LatentOptimization:
                 reconciler=reconciler, alignment_reference=alignment_reference
             )
 
+            if optimize and self.gradient_accumulation:
+                data_loss, coords = self._accumulated_optimizer_step(
+                    sampler=sampler,
+                    stepper=model,
+                    features=features,
+                    coords=coords,
+                    context=context,
+                    loss_function=step_loss,
+                    loss_inputs=loss_inputs,
+                    optimizer=optimizer,
+                    anchor=anchor,
+                    latents=latents,
+                    baselines=baselines,
+                    grad_enabler=grad_enabler,
+                    reconciler=reconciler,
+                    alignment_reference=alignment_reference,
+                )
+                losses.append(data_loss)
+                steps.set_postfix(loss=data_loss)
+                continue
+
             step_output = sampler.step(
                 state=coords,
                 model_wrapper=model,
@@ -562,6 +636,159 @@ class LatentOptimization:
 
             coords = step_output.state.detach()
         return losses
+
+    def _accumulated_optimizer_step(
+        self,
+        *,
+        sampler,
+        stepper: _PerMemberStepper,
+        features: GenerativeModelInput,
+        coords: Tensor,
+        context,
+        loss_function: LossFunctionProtocol,
+        loss_inputs,
+        optimizer: torch.optim.Optimizer,
+        anchor: LatentAnchor,
+        latents: Sequence[Tensor],
+        baselines: Sequence[Tensor],
+        grad_enabler: StepScalerProtocol,
+        reconciler,
+        alignment_reference: Tensor | None,
+    ) -> tuple[float, Tensor]:
+        """One optimizer step whose peak memory does not grow with the ensemble.
+
+        The whole ensemble is stepped once without gradients, which gives the aligned
+        prediction, the trajectory advance, and the random draw to repeat. The loss is
+        then assembled from per-member contributions so that the reduction's gradient
+        with respect to each member is available on its own. Each member's step is
+        repeated with gradients enabled -- replaying that draw, so the prediction is the
+        one already scored -- backpropagated with that gradient, and its graph dropped
+        before the next member starts.
+
+        Summing the members' gradients is what ``backward()`` on the whole batch does
+        internally, so the latent gradients and the optimizer step match the batched
+        path. The anchor does not depend on the ensemble and is added once.
+
+        Parameters
+        ----------
+        sampler
+            Trajectory sampler; stepped once for the ensemble, then once per member.
+        stepper
+            Per-member adapter over the model wrapper.
+        features
+            Model input carrying the latent leaves.
+        coords
+            Current noisy coordinates for the whole ensemble.
+        context
+            Step context for this diffusion step.
+        loss_function
+            Loss in force this step; must be scorable member by member.
+        loss_inputs
+            Per-atom inputs the loss is fed. Their occupancies already carry the
+            ``1 / ensemble_size`` weighting, so the members' contributions combine
+            into the ensemble's.
+        optimizer
+            Adam over the latent leaves.
+        anchor
+            On-manifold penalty on latent drift.
+        latents, baselines
+            The optimized leaves and their trunk baselines.
+        grad_enabler
+            Zero-guidance scaler that asks the sampler for a differentiable forward.
+        reconciler
+            Atom reconciler for alignment.
+        alignment_reference
+            Input coordinates each member is aligned to, batched over the ensemble, or
+            None for a run that does not align to an input.
+
+        Returns
+        -------
+        tuple of float and Tensor
+            The data loss this step, and the advanced coordinates.
+
+        Raises
+        ------
+        RuntimeError
+            If the sampler returns no denoised prediction, or no draw to repeat.
+        ValueError
+            If ``loss_function`` cannot be scored member by member.
+        """
+        accumulable = accumulable_or_none(loss_function)
+        if accumulable is None:
+            raise ValueError(
+                f"{type(loss_function).__name__} cannot be scored one ensemble member at a "
+                "time; gradient_accumulation needs a loss that can be."
+            )
+
+        with torch.no_grad():
+            ensemble_step = sampler.step(
+                state=coords,
+                model_wrapper=stepper,
+                context=context,
+                scaler=None,
+                features=features,
+            )
+        if ensemble_step.denoised is None:
+            raise RuntimeError("Sampler returned no denoised prediction to score.")
+        if ensemble_step.perturbation is None:
+            raise RuntimeError(
+                "Sampler returned no perturbation, so the per-member steps cannot repeat "
+                "the ensemble step and would score a different prediction."
+            )
+        members = ensemble_step.denoised.shape[0]
+
+        # Build the loss from per-member contributions held as leaves, so backward gives
+        # d(loss)/d(contribution) for each member separately -- the piece each member's own
+        # backward needs, and the only part of the reduction (a sum of grids here, a maximum
+        # elsewhere) that couples the members.
+        contributions = [
+            tuple(
+                part.detach().requires_grad_(True)
+                for part in accumulable.member_contributions(
+                    ensemble_step.denoised[i : i + 1],
+                    loss_inputs.elements[i : i + 1],
+                    loss_inputs.b_factors[i : i + 1],
+                    loss_inputs.occupancies[i : i + 1],
+                )
+            )
+            for i in range(members)
+        ]
+        data_loss = accumulable.reduce_contributions(contributions)
+        optimizer.zero_grad()
+        data_loss.backward()
+
+        for i in range(members):
+            # The reference is per-member when it carries the ensemble axis, shared when it
+            # is a single structure the sampler broadcasts, and absent for a run that does
+            # not align to an input at all.
+            member_reference = alignment_reference
+            if alignment_reference is not None and alignment_reference.ndim > 2:
+                member_reference = alignment_reference[i : i + 1]
+            member_context = context.with_reconciler(
+                reconciler=reconciler, alignment_reference=member_reference
+            )
+            member_step = sampler.step(
+                state=coords[i : i + 1],
+                model_wrapper=stepper.for_member(i),
+                context=member_context,
+                scaler=grad_enabler,
+                features=features,
+                perturbation=ensemble_step.perturbation.select(i),
+            )
+            member_contribution = accumulable.member_contributions(
+                member_step.denoised,
+                loss_inputs.elements[i : i + 1],
+                loss_inputs.b_factors[i : i + 1],
+                loss_inputs.occupancies[i : i + 1],
+            )
+            upstream = [part.grad for part in contributions[i]]
+            torch.autograd.backward(member_contribution, upstream)
+
+        anchor(latents, baselines).backward()
+        for latent in latents:
+            torch.nn.utils.clip_grad_norm_(latent, self.max_grad_norm)
+        optimizer.step()
+        return float(data_loss.detach()), ensemble_step.state.detach()
 
     def _latent_optimizer_step(
         self,

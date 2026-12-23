@@ -7,6 +7,7 @@ import torch
 from sampleworks.core.losses.composite import CompositeLoss
 from sampleworks.core.losses.config import build_loss, LossConfig, LossEntry
 from sampleworks.core.losses.protocol import (
+    accumulable_or_none,
     loss_at_progress,
     LossFunctionProtocol,
     LossInputs,
@@ -291,3 +292,86 @@ class TestBuildLoss:
         assert torch.isclose(
             combined(**inputs), 0.25 * first_order(**inputs) + 0.75 * second_order(**inputs)
         )
+
+
+class _SquaredRadius:
+    """Accumulable stand-in loss: each member's squared radius, summed over the ensemble."""
+
+    def __call__(self, coordinates, elements, b_factors, occupancies):
+        return self.reduce_contributions(
+            [self.member_contributions(coordinates, elements, b_factors, occupancies)]
+        )
+
+    def member_contributions(self, coordinates, elements, b_factors, occupancies):
+        del elements, b_factors, occupancies
+        return (coordinates.pow(2).sum(dim=(-2, -1)),)
+
+    def reduce_contributions(self, contributions):
+        return torch.cat([contribution[0] for contribution in contributions]).sum()
+
+
+class _FurthestAtom:
+    """Accumulable stand-in loss whose reduction over members is a maximum, not a sum."""
+
+    def __call__(self, coordinates, elements, b_factors, occupancies):
+        return self.reduce_contributions(
+            [self.member_contributions(coordinates, elements, b_factors, occupancies)]
+        )
+
+    def member_contributions(self, coordinates, elements, b_factors, occupancies):
+        del elements, b_factors, occupancies
+        return (coordinates.norm(dim=-1).amax(dim=-1),)
+
+    def reduce_contributions(self, contributions):
+        return torch.cat([contribution[0] for contribution in contributions]).max()
+
+
+class _WholeEnsembleOnly:
+    """Stand-in loss with no per-member split, so it cannot be accumulated."""
+
+    def __call__(self, coordinates, elements, b_factors, occupancies):
+        del elements, b_factors, occupancies
+        return coordinates.pow(2).sum()
+
+
+def _inputs(batch: int, n_atoms: int = 4) -> dict:
+    """Loss keyword arguments for a batch of random coordinates."""
+    torch.manual_seed(0)
+    per_atom = torch.ones(batch, n_atoms)
+    return dict(
+        coordinates=torch.randn(batch, n_atoms, 3),
+        elements=per_atom.long(),
+        b_factors=per_atom * 20.0,
+        occupancies=per_atom / batch,
+    )
+
+
+class TestCompositeAccumulation:
+    """A combination can be scored member by member exactly when all its terms can."""
+
+    def test_slicing_the_ensemble_matches_scoring_it_whole(self):
+        # Each term reduces differently -- one sums over members, one takes a maximum -- so
+        # the combination has to keep the terms apart across the split rather than pooling
+        # their contributions.
+        combination = CompositeLoss([_SquaredRadius(), _FurthestAtom()], weights=[0.25, 0.75])
+        inputs = _inputs(batch=4)
+        whole = combination(**inputs)
+        for boundaries in ([(0, 4)], [(i, i + 1) for i in range(4)], [(0, 1), (1, 4)]):
+            contributions = [
+                combination.member_contributions(
+                    **{name: value[start:stop] for name, value in inputs.items()}
+                )
+                for start, stop in boundaries
+            ]
+            torch.testing.assert_close(combination.reduce_contributions(contributions), whole)
+
+    def test_a_combination_of_accumulable_terms_reports_that_it_is_accumulable(self):
+        combination = CompositeLoss([_SquaredRadius(), _FurthestAtom()])
+        assert accumulable_or_none(combination) is combination
+
+    def test_one_term_without_a_split_makes_the_whole_combination_unaccumulable(self):
+        # Reported rather than discovered mid-run, so a caller can refuse the option up front.
+        combination = CompositeLoss([_SquaredRadius(), _WholeEnsembleOnly()])
+        assert accumulable_or_none(combination) is None
+        with pytest.raises(TypeError, match="_WholeEnsembleOnly"):
+            combination.member_contributions(**_inputs(batch=2))

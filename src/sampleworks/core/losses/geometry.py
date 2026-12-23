@@ -19,6 +19,8 @@ experiments/losses/density_with_bond_geometry.yaml
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -209,7 +211,15 @@ class BondGeometryLoss:
         the reduction below compares the four options and says why we add the mean. Note the
         pairwise-distance tensor is O(n_atoms**2), so memory scales with the square of the count.
         """
-        # Distance between every pair of atoms, for each ensemble member: [ensemble, n, n].
+        return self.reduce_overlap(self.overlap_per_member(coords))
+
+    def overlap_per_member(self, coords: Tensor) -> Tensor:
+        """How far each atom pair sits inside its allowed distance, per ensemble member.
+
+        ``coords`` is the denoised coordinate tensor, shape [ensemble, atoms, 3]. Positive
+        entries are overlaps; the result is [ensemble, atoms, atoms] and is the quantity
+        :meth:`reduce_overlap` reduces over the ensemble axis.
+        """
         # torch.cdist gives the same distances without building the [ensemble, n, n, 3] grid of
         # coordinate differences a manual broadcast would (3x the distance matrix). Verified on the
         # pinned torch (2.7): its gradient is finite and matches the broadcast form even for
@@ -221,8 +231,14 @@ class BondGeometryLoss:
         # (relu commutes with max) but not once the mean below is added, where a comfortably
         # separated member's negative gap would cancel another member's real overlap.
         min_distance = self._collision_distances + self.clash_padding
-        overlap_per_member = (min_distance - distances).clamp(min=0)
+        return (min_distance - distances).clamp(min=0)
 
+    def reduce_overlap(self, overlap_per_member: Tensor) -> Tensor:
+        """Reduce per-member overlaps over the ensemble and sum the scored pairs.
+
+        ``overlap_per_member`` is [ensemble, atoms, atoms] as returned by
+        :meth:`overlap_per_member`, for the whole ensemble.
+        """
         # Reduce the ensemble axis, then drop self- and bonded pairs. Four reductions were weighed;
         # the value column is relative to max, the reference's choice, with E ensemble members:
         #
@@ -272,6 +288,65 @@ class BondGeometryLoss:
         if self._radii is None:
             raise RuntimeError("BondGeometryLoss.prepare() must be called before scoring.")
         return self.bond_length_loss(coordinates) + self.collision_loss(coordinates)
+
+    def member_contributions(
+        self,
+        coordinates: Float[Tensor, "batch n_atoms 3"],
+        elements: Int[Tensor, "batch n_atoms"],
+        b_factors: Float[Tensor, "batch n_atoms"],
+        occupancies: Float[Tensor, "batch n_atoms"],
+    ) -> tuple[Tensor, ...]:
+        """Bond penalty and raw overlaps for one slice of the ensemble.
+
+        The bond term sums over members, so a slice contributes its own sum. The clash
+        term takes a maximum and a mean over the whole ensemble, which a slice cannot
+        anticipate, so the unreduced overlaps are carried through to
+        :meth:`reduce_contributions`. See
+        :class:`~sampleworks.core.losses.protocol.AccumulableLossFunctionProtocol`.
+
+        Parameters
+        ----------
+        coordinates
+            Denoised coordinates for this slice, shape [slice, n_atoms, 3].
+        elements, b_factors, occupancies
+            Accepted for ``LossFunctionProtocol`` compatibility and ignored.
+
+        Returns
+        -------
+        tuple of Tensor
+            The slice's bond penalty (scalar) and its per-member overlaps,
+            shape [slice, n_atoms, n_atoms].
+
+        Raises
+        ------
+        RuntimeError
+            If :meth:`prepare` has not been called.
+        """
+        del elements, b_factors, occupancies
+        if self._radii is None:
+            raise RuntimeError("BondGeometryLoss.prepare() must be called before scoring.")
+        return (self.bond_length_loss(coordinates), self.overlap_per_member(coordinates))
+
+    def reduce_contributions(
+        self, contributions: Sequence[tuple[Tensor, ...]]
+    ) -> Float[Tensor, ""]:
+        """Add the slices' bond penalties and reduce their pooled overlaps.
+
+        Parameters
+        ----------
+        contributions
+            One :meth:`member_contributions` result per slice, in batch order.
+
+        Returns
+        -------
+        Float[Tensor, ""]
+            The scalar ``__call__`` would have returned for the whole batch.
+        """
+        bond = contributions[0][0]
+        for other, _ in contributions[1:]:
+            bond = bond + other
+        overlaps = torch.cat([overlap for _, overlap in contributions], dim=0)
+        return bond + self.reduce_overlap(overlaps)
 
 
 def build_bond_geometry_loss(

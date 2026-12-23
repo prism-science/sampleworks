@@ -435,3 +435,61 @@ def test_explicit_bond_is_held_at_its_ideal_length(explicitly_bonded_sulfurs):
     loss = make_loss(explicitly_bonded_sulfurs)
 
     assert loss.bond_length_loss(pair_coords(stretched_length)).item() == pytest.approx(excess**2)
+
+
+def accumulate(loss: BondGeometryLoss, coords: torch.Tensor, slices) -> torch.Tensor:
+    """Score ``coords`` by slicing the ensemble and combining the pieces.
+
+    Parameters
+    ----------
+    loss
+        Prepared loss.
+    coords
+        Coordinates, shape [batch, n_atoms, 3].
+    slices
+        ``(start, stop)`` bounds partitioning the batch, in order.
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar penalty.
+    """
+    per_atom = torch.zeros(coords.shape[:-1])
+    contributions = [
+        loss.member_contributions(
+            coordinates=coords[start:stop],
+            elements=per_atom[start:stop].long(),
+            b_factors=per_atom[start:stop],
+            occupancies=per_atom[start:stop] + 1.0,
+        )
+        for start, stop in slices
+    ]
+    return loss.reduce_contributions(contributions)
+
+
+def test_scoring_the_ensemble_in_slices_matches_scoring_it_whole(water):
+    # What makes LatentOptimization's gradient accumulation safe: the clash term reduces
+    # over members with a maximum, so a slice cannot be scored to completion on its own
+    # and the unreduced overlaps have to survive the split.
+    loss = make_loss(water)
+    coords = torch.cat([water_coords(length) for length in (OH_IDEAL_LENGTH, 0.6, 1.4)])
+    whole = score(loss, coords)
+    for slices in ([(0, 3)], [(0, 1), (1, 2), (2, 3)], [(0, 1), (1, 3)]):
+        torch.testing.assert_close(accumulate(loss, coords, slices), whole)
+
+
+def test_sliced_scoring_keeps_the_gradient_each_member_would_have_had():
+    # Accumulation backpropagates each member on its own, so each member's gradient has to
+    # be the one the whole-batch backward would have given it.
+    atoms = single_atom_residues("C")
+    loss = make_loss(atoms)
+    coords = pair_coords(0.5, 3.0, 0.9)
+
+    whole_batch = coords.clone().requires_grad_(True)
+    score(loss, whole_batch).backward()
+
+    sliced = coords.clone().requires_grad_(True)
+    accumulate(loss, sliced, [(0, 1), (1, 3)]).backward()
+
+    assert whole_batch.grad.abs().sum() > 0  # a zero gradient would pass trivially
+    torch.testing.assert_close(sliced.grad, whole_batch.grad)
