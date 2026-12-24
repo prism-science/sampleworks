@@ -4,6 +4,7 @@ import copy
 from typing import Any
 
 import pytest
+from biotite.structure import get_residue_starts
 
 
 @pytest.fixture(scope="function")
@@ -39,4 +40,28 @@ def protein_chain_1vme(structure_1vme: dict[str, Any]) -> dict[str, Any]:
     atoms = structure["asym_unit"]
     structure["asym_unit"] = atoms[:, atoms.chain_id == "A"]
     structure["chain_info"] = {"A": structure["chain_info"]["A"]}
+    return structure
+
+
+@pytest.fixture(scope="function")
+def short_structure(fresh_structure_6b8x: dict[str, Any]) -> dict[str, Any]:
+    """Keep the first 18 residues of the experimental structure and its sequence."""
+    structure = fresh_structure_6b8x
+    atoms = structure["asym_unit"][0]
+    stop = get_residue_starts(atoms, add_exclusive_stop=True)[18]
+    structure["asym_unit"] = atoms[:stop]
+    info = structure["chain_info"]["A"]
+    info["processed_entity_canonical_sequence"] = info["processed_entity_canonical_sequence"][:18]
+    return structure
+
+
+@pytest.fixture(scope="function")
+def other_short_structure(short_structure: dict[str, Any]) -> dict[str, Any]:
+    """Copy the last ten residues of short_structure into an independent input."""
+    structure = copy.deepcopy(short_structure)
+    atoms = structure["asym_unit"]
+    start = get_residue_starts(atoms)[-10]
+    structure["asym_unit"] = atoms[start:]
+    info = structure["chain_info"]["A"]
+    info["processed_entity_canonical_sequence"] = info["processed_entity_canonical_sequence"][-10:]
     return structure
