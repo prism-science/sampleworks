@@ -12,6 +12,7 @@ from esm.models.esmfold2.layers import (
     NUM_RES_TYPES,
 )
 from esm.models.esmfold2.model import EsmFold2Model
+from jaxtyping import Float
 
 from sampleworks.models.esmfold2.structure_processing import (
     esmfold2_features_to_atom_array,
@@ -19,7 +20,8 @@ from sampleworks.models.esmfold2.structure_processing import (
     structure_to_esmfold2_input,
 )
 from sampleworks.models.protocol import GenerativeModelInput
-from sampleworks.utils.torch_utils import seeded_rngs
+from sampleworks.utils.framework_utils import Array
+from sampleworks.utils.torch_utils import gaussian_prior, seeded_rngs
 
 
 @dataclass
@@ -310,3 +312,119 @@ class ESMFold2Wrapper:
                 true_atom_array=atoms.copy(),
             )
         )
+
+    def initialize_from_prior(
+        self,
+        batch_size: int,
+        features: GenerativeModelInput[ESMFold2Conditioning] | None = None,
+        *,
+        shape: tuple[int, ...] | None = None,
+    ) -> Float[torch.Tensor, "batch atoms 3"]:
+        """Draw standard Gaussian coordinates on the model's device.
+
+        Parameters
+        ----------
+        batch_size
+            Number of samples to generate.
+        features
+            Conditioning from ``featurize()`` supplies the unpadded model atom count.
+        shape
+            Explicit ``(num_atoms, 3)`` shape for one sample. Overrides the atom count
+            from ``features``.
+
+        Returns
+        -------
+        torch.Tensor
+            Initial coordinates of shape (batch_size, num_atoms, 3).
+        """
+        num_atoms = None
+        if features is not None and features.conditioning is not None:
+            num_atoms = features.conditioning.num_atoms
+
+        return gaussian_prior(batch_size, num_atoms, self.model.device, shape=shape)
+
+    def step(
+        self,
+        x_t: Float[torch.Tensor, "batch atoms 3"],
+        t: Float[Array, "*batch"] | float,
+        *,
+        features: GenerativeModelInput[ESMFold2Conditioning] | None = None,
+    ) -> Float[torch.Tensor, "batch atoms 3"]:
+        """Predict clean coordinates from noisy coordinates and conditioning.
+
+        Parameters
+        ----------
+        x_t
+            Noisy coordinates in unpadded model atom order, shape (batch, atoms, 3).
+        t
+            EDM noise level, as a scalar or one value per sample.
+        features
+            Conditioning returned by ``featurize()``, shared across samples.
+
+        Returns
+        -------
+        torch.Tensor
+            Predicted clean coordinates in the same atom order and shape as x_t.
+        """
+        if features is None or features.conditioning is None:
+            raise ValueError("features with conditioning required for step()")
+
+        conditioning = features.conditioning
+        if x_t.ndim != 3 or x_t.shape[1:] != (conditioning.num_atoms, 3) or x_t.shape[0] == 0:
+            raise ValueError("x_t must have shape (batch, num_atoms, 3) with a nonempty batch")
+
+        # t is the EDM noise level passed by the sampler, not a normalized trajectory time.
+        # The native denoiser broadcasts a scalar noise level across the coordinate batch.
+        coords = x_t.to(device=self.model.device, dtype=torch.float32)
+        noise_levels = torch.as_tensor(t, device=coords.device, dtype=coords.dtype)
+        if noise_levels.ndim > 1 or noise_levels.numel() not in (1, coords.shape[0]):
+            raise ValueError("t must be a scalar or have one noise level per sample in the batch")
+
+        native_features = conditioning.features
+
+        # SampleWorks supplies real atoms only, but native attention needs trailing padding.
+        # Coordinates have shape (samples, padded atoms, 3).
+        padding = native_features["ref_pos"].shape[1] - conditioning.num_atoms
+        padded_coords = F.pad(coords, (0, 0, 0, padding))
+
+        # DiffusionStructureHead.sample() runs the entire trajectory under inference_mode.
+        # We mirror its denoiser call (esm 3.4.2, layers.py:1996) to get ESMFold2's clean
+        # coordinate estimate while letting SampleWorks apply guidance between steps.
+        #
+        # Our call differs from the native loop in three ways.
+        # 1. The SampleWorks sampler supplies the noisy coordinates and noise levels.
+        # 2. We only need coordinates, so we omit the token representations that sample() requests.
+        # 3. We disable the inference cache so each call recomputes the diffusion conditioning.
+        output = self.model.structure_head.diffusion_module(
+            x_noisy=padded_coords,
+            t_hat=noise_levels.reshape(-1),
+            s_inputs=conditioning.s_inputs,
+            s_trunk=None,  # ESMFold2's trunk produces pair embeddings, with no single embedding.
+            z_trunk=conditioning.z_trunk,
+            relative_position_encoding=conditioning.relative_position_encoding,
+            ref_pos=native_features["ref_pos"],
+            ref_charge=native_features["ref_charge"],
+            ref_mask=native_features["atom_attention_mask"],
+            ref_element=native_features["ref_element"],
+            ref_atom_name_chars=native_features["ref_atom_name_chars"],
+            ref_space_uid=native_features["ref_space_uid"],
+            tok_idx=native_features["atom_to_token"],
+            asym_id=native_features["asym_id"],
+            residue_index=native_features["residue_index"],
+            entity_id=native_features["entity_id"],
+            token_index=native_features["token_index"],
+            sym_id=native_features["sym_id"],
+            token_attention_mask=native_features["token_attention_mask"],
+            # Let the native module expand one structure's conditioning across samples.
+            num_diffusion_samples=coords.shape[0],
+            # Recompute diffusion-specific tensors each call, trading speed for a fresh graph
+            # and avoiding stale derived values if ITO later replaces the trunk embeddings.
+            inference_cache=None,
+        )
+
+        prediction = output["x_denoised"]
+
+        if prediction is None:
+            raise RuntimeError("ESMFold2 returned no denoised coordinates")
+
+        return prediction[:, : conditioning.num_atoms]

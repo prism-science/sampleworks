@@ -14,11 +14,16 @@ import torch
 from esm.models.esmc.config import EsmcConfig
 from esm.models.esmfold2.config import EsmFold2Config
 from esm.models.esmfold2.model import EsmFold2Model
+from sampleworks.core.losses.geometry import BondGeometryLoss
+from sampleworks.core.samplers.edm import AF3EDMSampler, EDMSamplerConfig
+from sampleworks.core.scalers.pure_guidance import PureGuidance
+from sampleworks.core.scalers.step_scalers import NoiseSpaceDPSScaler
 from sampleworks.models.esmfold2.structure_processing import (
     ESMFold2InputBuilderBlockLogs,
     structure_to_esmfold2_input,
 )
-from sampleworks.models.esmfold2.wrapper import ESMFold2Wrapper
+from sampleworks.models.esmfold2.wrapper import ESMFold2Conditioning, ESMFold2Wrapper
+from sampleworks.models.protocol import GenerativeModelInput
 from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.torch_utils import seeded_rngs
 
@@ -55,6 +60,14 @@ def esmfold2_cpu_wrapper() -> ESMFold2Wrapper:
         model = EsmFold2Model(config).eval().requires_grad_(False)
 
     return ESMFold2Wrapper(model)
+
+
+@pytest.fixture(scope="module")
+def step_features(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper, shared_short_structure: dict[str, Any]
+) -> GenerativeModelInput[ESMFold2Conditioning]:
+    """Featurize the short structure once for tests that only read the conditioning."""
+    return esmfold2_cpu_wrapper.featurize(shared_short_structure, seed=0, num_loops=1)
 
 
 @pytest.mark.parametrize("seed", [-1, 2**32])
@@ -236,3 +249,143 @@ def test_featurize_is_reproducible_with_fixed_seed(
     assert repeated.features.keys() == saved.features.keys()
     for name in saved.features:
         torch.testing.assert_close(repeated.features[name], saved.features[name], rtol=0, atol=0)
+
+
+def test_initialize_from_prior_returns_an_unpadded_batch_on_the_model_device(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+):
+    """Each sample has one coordinate per real model atom on the model's device."""
+    assert step_features.conditioning is not None
+    num_atoms = len(step_features.conditioning.model_atom_array)
+
+    coords = esmfold2_cpu_wrapper.initialize_from_prior(batch_size=2, features=step_features)
+
+    assert coords.shape == (2, num_atoms, 3)
+    assert coords.device == esmfold2_cpu_wrapper.model.device
+
+
+@pytest.mark.parametrize(
+    ("noise_levels", "individual_levels"),
+    [(10.0, (10.0, 10.0)), (torch.tensor([10.0, 1.0]), (10.0, 1.0))],
+    ids=["shared", "per-sample"],
+)
+def test_batched_step_matches_individual_steps(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+    noise_levels: float | torch.Tensor,
+    individual_levels: tuple[float, float],
+):
+    """Each sample has the same predicted coordinates whether denoised alone or in a batch."""
+    conditioning = step_features.conditioning
+    assert conditioning is not None
+    coords = torch.randn(2, conditioning.num_atoms, 3, generator=torch.Generator().manual_seed(0))
+    original_coords = coords.clone()
+
+    with torch.no_grad():
+        batched = esmfold2_cpu_wrapper.step(coords, noise_levels, features=step_features)
+        assert batched.shape == coords.shape
+        assert torch.isfinite(batched).all()
+        torch.testing.assert_close(coords, original_coords, rtol=0, atol=0)
+
+        # Keep a batch dimension of one when denoising each sample separately.
+        first = esmfold2_cpu_wrapper.step(coords[:1], individual_levels[0], features=step_features)
+        second = esmfold2_cpu_wrapper.step(coords[1:], individual_levels[1], features=step_features)
+        torch.testing.assert_close(batched, torch.cat([first, second]))
+
+
+def test_step_allows_coordinate_gradients_with_reused_conditioning(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+):
+    """Reusing conditioning allows successive backward passes through predicted coordinates."""
+    conditioning = step_features.conditioning
+    assert conditioning is not None
+
+    # Each call must build a fresh graph while using the same cached trunk outputs.
+    for noise_level in (10.0, 1.0):
+        coords = torch.randn(2, conditioning.num_atoms, 3, requires_grad=True)
+        prediction = esmfold2_cpu_wrapper.step(coords, noise_level, features=step_features)
+
+        # A scalar objective must have finite, nonzero gradients for both samples.
+        (gradient,) = torch.autograd.grad(prediction.square().sum(), coords)
+        assert torch.isfinite(gradient).all()
+        assert (gradient.abs().sum(dim=(1, 2)) > 0).all()
+
+
+@pytest.mark.parametrize(
+    "features", [None, GenerativeModelInput(conditioning=None)], ids=["missing", "unconditioned"]
+)
+def test_step_requires_conditioning(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    features: GenerativeModelInput[ESMFold2Conditioning] | None,
+):
+    """Denoising requires features containing model conditioning."""
+    with pytest.raises(ValueError, match="features with conditioning required"):
+        esmfold2_cpu_wrapper.step(torch.zeros(1, 1, 3), 10.0, features=features)
+
+
+@pytest.mark.parametrize(
+    "case", ["missing-batch", "wrong-atom-count", "wrong-coordinate-count", "empty-batch"]
+)
+def test_step_rejects_invalid_coordinate_shapes(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+    case: str,
+):
+    """Coordinates must describe a nonempty batch with the model's atom count and xyz values."""
+    assert step_features.conditioning is not None
+    num_atoms = step_features.conditioning.num_atoms
+    shapes = {
+        "missing-batch": (num_atoms, 3),
+        "wrong-atom-count": (2, num_atoms + 1, 3),
+        "wrong-coordinate-count": (2, num_atoms, 2),
+        "empty-batch": (0, num_atoms, 3),
+    }
+
+    with pytest.raises(ValueError, match="x_t must have shape"):
+        esmfold2_cpu_wrapper.step(torch.zeros(shapes[case]), 10.0, features=step_features)
+
+
+@pytest.mark.parametrize(
+    "noise_levels",
+    [torch.empty(0), torch.ones(3), torch.ones(2, 1)],
+    ids=["empty", "wrong-batch-size", "extra-dimension"],
+)
+def test_step_rejects_invalid_noise_level_shapes(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper,
+    step_features: GenerativeModelInput[ESMFold2Conditioning],
+    noise_levels: torch.Tensor,
+):
+    """Noise levels must be scalar or a vector with one entry per sample."""
+    assert step_features.conditioning is not None
+    coords = torch.zeros(2, step_features.conditioning.num_atoms, 3)
+
+    with pytest.raises(
+        ValueError, match="t must be a scalar or have one noise level per sample in the batch"
+    ):
+        esmfold2_cpu_wrapper.step(coords, noise_levels, features=step_features)
+
+
+def test_guided_sampling_returns_finite_coordinates_and_losses(
+    esmfold2_cpu_wrapper: ESMFold2Wrapper, short_structure: dict[str, Any]
+):
+    """A short EDM trajectory supports guidance through the ESMFold2 denoiser at every step."""
+    with seeded_rngs(0):
+        result = PureGuidance(ensemble_size=2, num_steps=3).sample(
+            structure=short_structure,
+            model=esmfold2_cpu_wrapper,
+            # This uses the default EDM schedule and does not match ESMFold2's native
+            # noise schedule, which is a separate concern.
+            sampler=AF3EDMSampler(EDMSamplerConfig()),
+            # Backpropagate the geometry loss through the denoiser to the noisy coordinates.
+            step_scaler=NoiseSpaceDPSScaler(),
+            loss_function=BondGeometryLoss(),
+        )
+
+    coords = torch.as_tensor(result.final_state)
+    assert coords.shape[0] == 2
+    assert torch.isfinite(coords).all()
+    assert result.losses is not None
+    assert len(result.losses) == 3
+    assert all(loss is not None and np.isfinite(loss) for loss in result.losses)
