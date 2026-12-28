@@ -267,3 +267,74 @@ indicating that the generated conformers are not well separated and do not refle
 | occupancies           | space-separated list of occupancies of the identified clustered states                                            | [0.625, 0.375]                                                                                                                            |
 | avg_silhouette        | the average silhouette score for the clustered conformers/altlocs (see above)                                     | 0.16082633177992867                                                                                                                       |
 | avg_silhouette_to_ref | the pseudo-silhouette score of the generated structures to the reference altlocs in the original generation input | 0.003392312238469336                                                                                                                      |
+
+# Reading exports
+The contract for exports is in [DATA_CONTRACT.md](DATA_CONTRACT.md). Read every CSV table as text and
+convert the value columns afterwards. For example, a function like `read_table` below works for both
+kinds of table:
+
+```python
+import json
+from pathlib import Path
+
+import pandas as pd
+
+JSONL_TABLES = {"trials", "evaluations", "references"}
+
+
+def read_table(export, table):
+    if table in JSONL_TABLES:
+        lines = Path(f"{export}/{table}.jsonl").read_text().splitlines()
+        return pd.DataFrame([json.loads(line) for line in lines])
+    return pd.read_csv(f"{export}/{table}.csv", dtype=str, keep_default_na=False, na_values=[""])
+
+
+rscc = read_table("gs1/analysis/rscc", "rscc").astype({"rscc": float})
+```
+
+A JSON Lines table loads with its dictionaries as Python dicts in their cells. `pd.json_normalize` on
+the parsed lines flattens them into columns (`settings.resolution` and so on), and `to_csv` on the
+result gives a CSV to open in a spreadsheet.
+
+## Merging exports
+Load the exports that you need and merge them with pandas, using `read_table`:
+
+```python
+exports = ["gs1/analysis/rscc", "gs2/analysis/rscc"]
+rscc = pd.concat(read_table(e, "rscc") for e in exports).astype({"rscc": float})
+trial_outputs = pd.concat(read_table(e, "trial_outputs") for e in exports).drop_duplicates()
+
+
+def merge_jsonl(exports, table):
+    lines = {line for e in exports for line in Path(f"{e}/{table}.jsonl").read_text().splitlines()}
+    return pd.DataFrame([json.loads(line) for line in sorted(lines)])
+
+
+trials = merge_jsonl(exports, "trials")
+assert trials["trial_id"].is_unique, "the same trial_id has different content in two exports"
+wide = rscc.merge(trial_outputs, on="output_id").merge(trials, on="trial_id")
+```
+
+Metric rows are appended. The shared tables and `reference_occupancy` have the same rows in every
+export, so the repeats are removed: `drop_duplicates` does it for a CSV table, and `merge_jsonl` for a
+JSON Lines table. `merge_jsonl` removes repeated lines before parsing them, because pandas can't
+compare the dictionaries in their cells. This works because a row is always written with its keys in
+sorted order, so the same row is the same line of text in every export.
+
+After merging, each `trial_id` should appear once. If one appears twice, two exports have different
+settings for the same trial. The `assert` above stops there so that you can compare the two rows.
+You can leave the `assert` out: nothing else checks an export when you load it.
+
+The `path` column of `files` can differ between exports, because it records where each job found the
+file. Drop `path` before removing repeats from `files`.
+
+A row with an `ensemble_member` is about that one member, and nothing is summed over a refined CIF
+before it reaches you. For example, the mean clashscore per refined CIF, where rows whose status
+isn't success have empty values and drop out of the mean:
+
+```python
+clashscore = read_table("gs1/analysis/phenix_clashscore", "clashscore").astype(
+    {"clashscore": float}
+)
+per_cif = clashscore.groupby("output_id")["clashscore"].mean()
+```
