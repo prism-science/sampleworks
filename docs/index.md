@@ -14,6 +14,13 @@ IT_OPT_TESTING
 
 ```{toctree}
 :maxdepth: 2
+:caption: Evaluation
+
+DATA_CONTRACT
+```
+
+```{toctree}
+:maxdepth: 2
 :caption: API reference
 
 autoapi/index
