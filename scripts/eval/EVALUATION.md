@@ -115,6 +115,14 @@ pixi run -e analysis python scripts/eval/<script> ... 2>&1 | tee <script>.log   
 The `--occupancies` argument is a list of occupancy values to evaluate, which should correspond to
 what you used in the grid search.
 
+The reference occupancies of each trial (`altloc_occupancies` in the tables below) are read from
+`altloc_occupancies` in the trial's `job_metadata.json`. The grid search records them there from the
+`altloc_occupancies` column of its proteins CSV (`--altloc-occupancies` for a single
+`sampleworks-guidance` run), so set that column for every protein you want evaluated; see
+[GRID_SEARCH.md](../../GRID_SEARCH.md). Only for runs whose `job_metadata.json` has no occupancies
+are they parsed from the protein directory name (e.g. `1VME_0.5occA_0.5occB`), which is how runs
+made before the column existed are still evaluated. Trials with occupancies from neither are skipped.
+
 The `--n-jobs` argument is the number of parallel jobs to run; it is not used by all scripts yet but
 speeds some up considerably, especially for the tortoize and clashscore scripts.
 
@@ -199,7 +207,7 @@ The output file, `rscc_metrics.csv`, contains one row per selection per output C
 | column               | description                                                                        | value                                                                                                                   |
 |----------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
 | protein              | an RCSB id                                                                         | 6dur                                                                                                                    |
-| altloc_occupancies  | a dictionary indicating occupancies used in the experiments                        | {'A': 1.0}                                                                                                              |
+| altloc_occupancies  | the reference altloc occupancies of the trial (see above)                          | {'A': 1.0}                                                                                                              |
 | model                | the model used for generation                                                      | boltz2                                                                                                                  |
 | method               | (Boltz-2 only)                                                                     | MD                                                                                                                      |
 | scaler               | the trajectory scaler                                                              | pure_guidance                                                                                                           |
@@ -239,7 +247,7 @@ indicating that the generated conformers are not well separated and do not refle
 | column                | description                                                                                                       | example value                                                                                                                             |
 |-----------------------|-------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
 | protein               | an RCSB id                                                                                                        | 1vme                                                                                                                                      |
-| altloc_occupancies    | ta dictionary indicating occupancies used in the experiments                                                      | {'A': 0.5}                                                                                                                                |
+| altloc_occupancies    | the reference altloc occupancies of the trial (see above)                                                         | {'A': 0.5}                                                                                                                                |
 | model                 | the model used for structure generation                                                                           | boltz2                                                                                                                                    |
 | method                | (Boltz 2 only) the particular Boltz training method                                                               | MD                                                                                                                                        |
 | scaler                | the trajectory scaler used                                                                                        | pure_guidance                                                                                                                             |

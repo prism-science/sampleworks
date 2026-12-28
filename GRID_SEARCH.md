@@ -49,6 +49,14 @@ pixi run -e boltz python run_grid_search.py \
 Required columns are `name` and `structure`. The optional `sequence` column overrides the protein sequence, for example for cases where the structure is missing full sequence metadata and there are missing termini or gaps. Give either a one-letter
 amino-acid string or a path to a single-record FASTA file (relative paths resolve against the CSV's directory). Leave it empty to use the structure's own sequence.
 
+The optional `altloc_occupancies` column gives the occupancy of each altloc (alternate
+conformation) in that protein's experimental data, written as `0.25occA_0.75occB`; for a synthetic
+map, these are the occupancies it was made with. It is recorded as `altloc_occupancies` in each
+run's `job_metadata.json` and in `results.json`, and evaluation uses it as the reference
+occupancy. The protein name is not parsed for occupancies, so `name` can be anything. Leave the
+cell empty, or omit the column, to record none. A single `sampleworks-guidance` run takes the same
+value as `--altloc-occupancies 0.25occA_0.75occB`.
+
 Every other column is named after a loss option and holds that protein's value for it. Any
 option a loss declares can be a column (`--help` with a `--loss-type` lists them); paths resolve
 against the CSV's directory, and an empty cell leaves the option unset. The columns each loss
@@ -62,9 +70,10 @@ needs:
 | `bond_geometry`      | none                                                                             |
 
 ```csv
-name,structure,density,resolution,sequence
-1abc,/data/structures/1abc.cif,/data/maps/1abc.ccp4,2.0,
-2xyz,/data/structures/2xyz.cif,/data/maps/2xyz.mrc,1.8,sequences/2xyz.fasta
+name,structure,density,resolution,sequence,altloc_occupancies
+1abc,/data/structures/1abc.cif,/data/maps/1abc.ccp4,2.0,,
+2xyz,/data/structures/2xyz.cif,/data/maps/2xyz.mrc,1.8,sequences/2xyz.fasta,
+1VME_0.5occA_0.5occB,/data/structures/1vme.cif,/data/maps/1vme_0.5occA_0.5occB.ccp4,1.8,,0.5occA_0.5occB
 ```
 
 **Choosing the loss.** The grid search takes the same `--loss-type` / `--loss-config`
@@ -79,7 +88,7 @@ invalid value (e.g. a non-positive `resolution`) fails the grid before any job i
 
 | Argument                    | Description                                                | Default                     |
 | --------------------------- | ---------------------------------------------------------- | --------------------------- |
-| `--proteins`                | CSV of name/structure(/sequence) plus loss-option columns | required                    |
+| `--proteins`                | CSV of name/structure(/sequence/deposit_cif/altloc_occupancies) plus loss-option columns | required |
 | `--loss-type`             | Loss to guide with; its option flags become available    | `real_space_density`        |
 | `--loss-config`           | Loss configuration file, to combine losses              | none                        |
 | `--models`                  | Model to run. One of `boltz1`, `boltz2`, `protenix`, `rf3` | required                    |

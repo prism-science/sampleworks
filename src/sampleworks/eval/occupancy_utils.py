@@ -51,6 +51,48 @@ def extract_protein_and_occupancy(dir_name: str) -> tuple[str, dict[str, float]]
     return protein, altloc_occupancies
 
 
+def parse_altloc_occupancies(text: str) -> dict[str, float]:
+    """Parse altloc occupancies written in the format of :func:`occupancy_to_str`.
+
+    Parameters
+    ----------
+    text : str
+        Underscore-joined ``{value}occ{label}`` tokens, e.g. ``"0.25occA_0.75occB"``.
+
+    Returns
+    -------
+    dict[str, float]
+        Uppercase altloc label to occupancy, in the order written.
+
+    Raises
+    ------
+    ValueError
+        If a token is not of the form ``{value}occ{label}``, a label repeats, or the
+        occupancies fail the checks of :func:`occupancy_to_str`.
+
+    Examples
+    --------
+    >>> parse_altloc_occupancies('0.25occA_0.75occB')
+    {'A': 0.25, 'B': 0.75}
+    >>> parse_altloc_occupancies('1.0occa')
+    {'A': 1.0}
+    """
+    altloc_occupancies: dict[str, float] = {}
+    for token in text.strip().split("_"):
+        match = OCCUPANCY_TOKEN_PATTERN.fullmatch(token)
+        if match is None:
+            raise ValueError(
+                f"Altloc occupancies {text!r}: {token!r} is not of the form "
+                "{value}occ{label}, e.g. 0.25occA_0.75occB"
+            )
+        label = match.group(2).upper()
+        if label in altloc_occupancies:
+            raise ValueError(f"Altloc occupancies {text!r} give altloc {label} more than once")
+        altloc_occupancies[label] = float(match.group(1))
+    occupancy_to_str(**altloc_occupancies)  # raises on out-of-range or over-full occupancies
+    return altloc_occupancies
+
+
 def rcsb_id_from_protein_name(protein_name: str) -> str | None:
     """Extract the RCSB id from a grid-search protein name.
 

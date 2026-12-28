@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from sampleworks.eval.occupancy_utils import occupancy_to_str
 from sampleworks.utils.protein_input import ProteinInput
 
 
@@ -93,6 +94,42 @@ class TestDepositCifColumn:
         )
 
         with pytest.raises(FileNotFoundError, match="Deposit CIF does not exist"):
+            ProteinInput.from_csv(csv_path)
+
+
+class TestAltlocOccupanciesColumn:
+    def test_is_optional(self, inputs_dir):
+        csv_path = write_csv(inputs_dir, HEADER, "1ABC,s.cif,d.ccp4,1.8")
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies is None
+
+    def test_an_empty_cell_means_no_occupancies(self, inputs_dir):
+        csv_path = write_csv(inputs_dir, f"{HEADER},altloc_occupancies", "1ABC,s.cif,d.ccp4,1.8,")
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies is None
+
+    def test_is_read_whatever_the_protein_is_named(self, inputs_dir):
+        occupancy_dict = {"A": 0.25, "B": 0.75}
+        csv_path = write_csv(
+            inputs_dir,
+            f"{HEADER},altloc_occupancies",
+            f"lysozyme,s.cif,d.ccp4,1.8,{occupancy_to_str(**occupancy_dict)}",
+        )
+
+        (protein,) = ProteinInput.from_csv(csv_path)
+
+        assert protein.altloc_occupancies == occupancy_dict
+
+    def test_rejects_an_invalid_cell_naming_the_row(self, inputs_dir):
+        csv_path = write_csv(
+            inputs_dir, f"{HEADER},altloc_occupancies", "1ABC,s.cif,d.ccp4,1.8,A=0.5"
+        )
+
+        with pytest.raises(ValueError, match="Row 2: protein '1ABC'"):
             ProteinInput.from_csv(csv_path)
 
 

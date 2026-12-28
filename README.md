@@ -334,6 +334,14 @@ amino-acid string or a path to a FASTA file (relative paths resolve against the 
 
 The optional `deposit_cif` column is the path to an mmCIF for that protein, as with `--deposit-cif`. Relative paths are resolved against the CSV's directory. If it is empty, the RCSB entry named by `name` is used.
 
+The optional `altloc_occupancies` column gives the occupancy of each altloc (alternate
+conformation) in that protein's experimental data, written as `0.25occA_0.75occB`; for a synthetic
+map, these are the occupancies it was made with. It is recorded as `altloc_occupancies` in each
+run's `job_metadata.json` and in `results.json`, and evaluation uses it as the reference
+occupancy. The protein name is not parsed for occupancies, so `name` can be anything. Leave the
+cell empty, or omit the column, to record none. A single `sampleworks-guidance` run takes the same
+value as `--altloc-occupancies 0.25occA_0.75occB`.
+
 Every other column is named after a loss option and holds that protein's value for it. The
 default `real_space_density` loss needs `density` (`.ccp4`, `.mrc`, `.map`) and `resolution`:
 
