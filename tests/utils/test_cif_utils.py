@@ -13,9 +13,11 @@ from biotite.structure.io.pdbx.cif import CIFColumn, CIFFile
 from sampleworks.utils.atom_array_utils import save_structure_to_cif
 from sampleworks.utils.cif_utils import (
     add_category_to_cif,
+    chain_selections,
     find_altloc_selections,
     find_consecutive_residues,
     renumber_atom_site_ids,
+    ResidueSpan,
     resolve_mixed_hetatm_atom_altlocs,
 )
 
@@ -471,7 +473,7 @@ def test_find_consecutive_residues_matches_its_5sop_docstring_example():
         for altloc_id in members:
             altlocs[altloc_id].extend((chain, res_id) for res_id in range(start, end + 1))
 
-    assert list(find_consecutive_residues(altlocs)) == _5SOP_SPANS
+    assert [span[:4] for span in find_consecutive_residues(altlocs)] == _5SOP_SPANS
 
 
 def test_find_consecutive_residues_keeps_a_chain_with_one_altloc_residue():
@@ -481,7 +483,37 @@ def test_find_consecutive_residues_keeps_a_chain_with_one_altloc_residue():
     """
     altlocs = {"A": [("A", 5)], "B": [("A", 5)]}
 
-    assert list(find_consecutive_residues(altlocs)) == [("A", 5, 5, {"A", "B"})]
+    assert list(find_consecutive_residues(altlocs)) == [ResidueSpan("A", 5, 5, {"A", "B"})]
+
+
+def test_find_consecutive_residues_yields_single_altloc_residues_when_allowed():
+    """Residues 3 and 4 carry only altloc A, and are a span only with ``allow_single``."""
+    altlocs = {"A": [("A", 3), ("A", 4), ("A", 5)], "B": [("A", 5)]}
+
+    assert list(find_consecutive_residues(altlocs)) == [ResidueSpan("A", 5, 5, {"A", "B"})]
+    assert list(find_consecutive_residues(altlocs, allow_single=True)) == [
+        ResidueSpan("A", 3, 4, {"A"}),
+        ResidueSpan("A", 5, 5, {"A", "B"}),
+    ]
+
+
+def test_find_consecutive_residues_keeps_residues_with_insertion_codes_apart():
+    """Residues 5 and 5A share a residue number, so neither joins the span of 3 to 4."""
+    residues = [("A", 3, ""), ("A", 4, ""), ("A", 5, ""), ("A", 5, "A"), ("A", 6, "")]
+    altlocs = {"A": residues, "B": residues}
+
+    spans = list(find_consecutive_residues(altlocs))
+
+    assert spans == [
+        ResidueSpan("A", 3, 4, {"A", "B"}),
+        ResidueSpan("A", 5, 5, {"A", "B"}, ""),
+        ResidueSpan("A", 5, 5, {"A", "B"}, "A"),
+        ResidueSpan("A", 6, 6, {"A", "B"}),
+    ]
+    assert chain_selections(spans) == [
+        "chain_id == 'A' and ((res_id >= 3 and res_id <= 4) or (res_id == 5 and ins_code == '')"
+        " or (res_id == 5 and ins_code == 'A') or (res_id == 6))"
+    ]
 
 
 def test_find_altloc_selections_ensemble_matches_single_model(

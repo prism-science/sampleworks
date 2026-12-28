@@ -508,6 +508,11 @@ def parse_eval_args(description: str | None = None):
         default=16,
     )
     parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if the export breaks the data contract, instead of logging a warning.",
+    )
+    parser.add_argument(
         "--selected-residues-only",
         action="store_true",
         help="Compute the refined structure's density from only the atoms in each "

@@ -1,6 +1,15 @@
 import re
 
-from sampleworks.utils.cif_utils import RCSB_ID_PATTERN
+import pandas as pd
+from biotite.structure import AtomArray
+
+from sampleworks.utils.atom_array_utils import find_all_altloc_ids
+from sampleworks.utils.cif_utils import (
+    chain_selections,
+    find_consecutive_residues,
+    RCSB_ID_PATTERN,
+    ResidueSpan,
+)
 
 
 # `{value}occ{label}` altloc occupancy token, e.g. `0.25occA`, as written by occupancy_to_str.
@@ -181,3 +190,64 @@ def occupancy_to_str(**altloc_occupancies: float) -> str:
     if not parts:
         raise ValueError("At least one altloc must have non-zero occupancy")
     return "_".join(parts)
+
+
+def altloc_occupancies(selected_atoms: AtomArray) -> dict[str, float | dict[str, float]]:
+    """Read the occupancy of each alternate conformation (altloc) in a selection of atoms.
+
+    Parameters
+    ----------
+    selected_atoms
+        Selected atoms of a structure loaded with its altlocs and ``occupancy``.
+
+    Returns
+    -------
+    dict[str, float | dict[str, float]]
+        By altloc label, the occupancy that the atoms of the altloc share. If they do not
+        share one occupancy, the value has one entry per occupancy, keyed by a selection
+        string of every residue of the altloc that has the occupancy.
+
+    Raises
+    ------
+    ValueError
+        If no atom has an altloc label, or if the atoms of one altloc differ in occupancy
+        within a residue.
+    """
+    residues = pd.DataFrame(
+        {
+            "altloc_id": selected_atoms.altloc_id,
+            "chain_id": selected_atoms.chain_id,
+            "res_id": selected_atoms.res_id,
+            "ins_code": selected_atoms.ins_code,
+            # occupancy loads as float32, and its text is the number as the file has it
+            "occupancy": selected_atoms.occupancy.astype(str).astype(float),
+        }
+    ).drop_duplicates()
+    residues = residues[residues.altloc_id.isin(find_all_altloc_ids(selected_atoms))]
+    if residues.empty:
+        raise ValueError("No atom of the selection has an altloc label")
+    # shortcut: a residue is one unit here; key by atom if a reference ever needs it
+    residue_keys = ["altloc_id", "chain_id", "res_id", "ins_code"]
+    mixed = residues[residues.duplicated(residue_keys)]
+    if not mixed.empty:
+        mixed_residues = sorted(set(zip(mixed.chain_id, mixed.res_id, mixed.ins_code, strict=True)))
+        raise ValueError(f"Atoms of one altloc differ in occupancy within {mixed_residues}")
+    occupancies: dict[str, float | dict[str, float]] = {}
+    for altloc_id, of_altloc in residues.groupby("altloc_id"):
+        residues_by_occupancy = {
+            occupancy: list(zip(*(group[key].tolist() for key in residue_keys[1:]), strict=True))
+            for occupancy, group in of_altloc.groupby("occupancy", sort=False)
+        }
+        # grouped by occupancy in place of altloc label, so each span has one occupancy
+        spans_by_occupancy: dict[float, list[ResidueSpan]] = {}
+        for span in find_consecutive_residues(residues_by_occupancy, allow_single=True):
+            (occupancy,) = span.altloc_ids
+            spans_by_occupancy.setdefault(occupancy, []).append(span)
+        by_selection = {}
+        for occupancy, spans in spans_by_occupancy.items():
+            chains = chain_selections(spans)
+            several_chains = " or ".join(f"({chain})" for chain in chains)
+            by_selection[chains[0] if len(chains) == 1 else several_chains] = occupancy
+        shared = len(by_selection) == 1
+        occupancies[altloc_id] = next(iter(by_selection.values())) if shared else by_selection
+    return occupancies

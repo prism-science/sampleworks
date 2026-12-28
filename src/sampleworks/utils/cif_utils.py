@@ -1,10 +1,9 @@
-import itertools
 import re
 import tempfile
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from atomworks.io.utils.io_utils import load_any
@@ -100,31 +99,76 @@ def find_altloc_selections(
             #   so this is probably not a big deal.
             altlocs[altloc_id] = sorted(list(unique_altk))
 
-    spans = []
-    all_altloc_selections = {}
-    for chain, start, end, _ in find_consecutive_residues(altlocs):
-        if end - start >= min_span - 1:
-            # FIXME use new style selection https://github.com/prism-science/sampleworks/issues/56
-            # old style, more compact, selection
-            spans.append(f"chain {chain} and resi {start}-{end}")
-
-        if chain not in all_altloc_selections:
-            all_altloc_selections[chain] = []
-        if start == end:
-            all_altloc_selections[chain].append(f"(res_id == {start})")
-        else:
-            all_altloc_selections[chain].append(f"(res_id >= {start} and res_id <= {end})")
-
-    unions = [
-        f"chain_id == '{chain}' and ({' or '.join(selections)})"
-        for chain, selections in all_altloc_selections.items()
+    altloc_spans = list(find_consecutive_residues(altlocs))
+    # FIXME use new style selection https://github.com/prism-science/sampleworks/issues/56
+    # old style, more compact, selection
+    spans = [
+        f"chain {span.chain_id} and resi {span.start}-{span.end}"
+        for span in altloc_spans
+        if span.end - span.start >= min_span - 1
     ]
-    return spans, unions
+    return spans, chain_selections(altloc_spans)
+
+
+class ResidueSpan(NamedTuple):
+    """A run of consecutive residues of one chain that carry the same altloc identifiers.
+
+    Attributes
+    ----------
+    chain_id
+        Chain of the residues.
+    start
+        Residue number of the first residue.
+    end
+        Residue number of the last residue.
+    altloc_ids
+        Altloc identifiers that every residue of the run carries.
+    ins_code
+        ``None`` for residue numbers that are used without insertion codes. Otherwise the
+        span is the one residue with this insertion code, which is ``""`` for the residue
+        without a code at a residue number that other residues use with one.
+    """
+
+    chain_id: str
+    start: int
+    end: int
+    altloc_ids: set
+    ins_code: str | None = None
+
+
+def chain_selections(spans: Iterable[ResidueSpan]) -> list[str]:
+    """Write one atomworks selection per chain that selects the residues of the given spans.
+
+    Parameters
+    ----------
+    spans
+        Runs of consecutive residues, as ``find_consecutive_residues`` yields them.
+
+    Returns
+    -------
+    list[str]
+        One selection per chain, such as
+        ``chain_id == 'A' and ((res_id >= 3 and res_id <= 6) or (res_id == 38))``.
+    """
+    clauses_by_chain: dict[str, list[str]] = {}
+    for span in spans:
+        if span.ins_code is not None:
+            clause = f"(res_id == {span.start} and ins_code == '{span.ins_code}')"
+        elif span.start == span.end:
+            clause = f"(res_id == {span.start})"
+        else:
+            clause = f"(res_id >= {span.start} and res_id <= {span.end})"
+        clauses_by_chain.setdefault(span.chain_id, []).append(clause)
+    return [
+        f"chain_id == '{chain}' and ({' or '.join(clauses)})"
+        for chain, clauses in clauses_by_chain.items()
+    ]
 
 
 def find_consecutive_residues(
-    altlocs: dict[str, list[tuple[str, int]]],  # Ex: {'A': [('X', 1), ('X', 2), ('X', 3)]}
-) -> Iterable[tuple[str, int, int, set[str]]]:
+    altlocs: Mapping[Hashable, Sequence[tuple]],  # Ex: {'A': [('X', 1), ('X', 2), ('X', 3)]}
+    allow_single: bool = False,
+) -> Iterable[ResidueSpan]:
     """Find and yield spans of consecutive residues with the same set of altloc identifiers.
 
     This function processes a dictionary mapping alternate location identifiers (altlocs)
@@ -133,17 +177,26 @@ def find_consecutive_residues(
     or where a break in residue numbering occurs. The yielded spans include information about
     the chain, start residue, end residue, and the corresponding membership.
 
+    A residue number that is used with an insertion code is never part of a longer span,
+    because a range of residue numbers would select every residue with that number. Each
+    residue at such a number is yielded as its own span with its insertion code.
+
     Parameters
     ----------
-    altlocs : dict[str, list[tuple[str, int]]]
+    altlocs : Mapping[Hashable, Sequence[tuple]]
         A dictionary where keys are alternate location identifiers and values are
-        lists of tuples representing chain identifiers (str) and residue IDs (int).
+        lists of tuples representing chain identifiers (str) and residue IDs (int),
+        optionally followed by the insertion code (str) of the residue.
+    allow_single : bool
+        If True, also yield spans of residues that carry a single altloc identifier.
+        By default only residues with two or more identifiers are yielded.
 
     Yields
     ------
-    tuple[str, int, int, set[str]]
-        A tuple containing the chain, start residue ID, end residue ID, and a set
-        of alternate location identifiers representing the membership in the span.
+    ResidueSpan
+        The chain, start residue ID, end residue ID, a set of alternate location
+        identifiers representing the membership in the span, and the insertion code.
+        Spans are ordered by chain and then by residue ID.
 
     Examples
     --------
@@ -167,35 +220,37 @@ def find_consecutive_residues(
     #   and will likely change in the future anyway.
     #   https://github.com/prism-science/sampleworks/issues/111
 
-    # First find the chains
-    all_chains = {res[0] for altloc in altlocs.values() for res in altloc}
+    min_altlocs = 1 if allow_single else 2
+    for chain in sorted({residue[0] for residues in altlocs.values() for residue in residues}):
+        # (residue ID, insertion code) -> altloc identifiers that the residue carries
+        membership: dict[tuple[int, str], set] = {}
+        for altloc_id, residues in altlocs.items():
+            for chain_id, res_id, *ins_code in residues:
+                if chain_id == chain:
+                    membership.setdefault((res_id, "".join(ins_code)), set()).add(altloc_id)
+        numbers_with_code = {res_id for res_id, ins_code in membership if ins_code}
 
-    # iterating over chains, check each residue's membership in altlocs.
-    # Yield spans when membership changes or there is a break in the residue number
-    for chain in all_chains:
-        chain_altlocs = {
-            altloc_id: {res[1] for res in altlocs[altloc_id] if res[0] == chain}
-            for altloc_id in altlocs
-        }
-        all_res_ids = sorted(list(set.union(*chain_altlocs.values())))
-        if not all_res_ids:
-            continue
-
-        start = all_res_ids[0]
-        current_membership = {k for k in chain_altlocs if start in chain_altlocs[k]}
-        start = start if len(current_membership) > 1 else None
-        for current_res_id, next_res_id in itertools.pairwise(all_res_ids):
-            res_membership = {k for k in chain_altlocs if next_res_id in chain_altlocs[k]}
-            if res_membership != current_membership or next_res_id - current_res_id > 1:
-                if start is not None:
-                    yield chain, start, current_res_id, current_membership
-
-                start = next_res_id if len(res_membership) > 1 else None
-                current_membership = res_membership if len(res_membership) > 1 else None
-        # Close the open span at the chain's last altloc residue. When the chain has only
-        # one altloc residue the pairwise loop never runs, so the end cannot come from it.
-        if start is not None:
-            yield chain, start, all_res_ids[-1], current_membership
+        # Yield spans when membership changes or there is a break in the residue number
+        open_span = None
+        for (res_id, ins_code), altloc_ids in sorted(membership.items(), key=lambda item: item[0]):
+            has_code = res_id in numbers_with_code
+            if (
+                open_span is not None
+                and open_span.ins_code is None
+                and not has_code
+                and res_id - open_span.end == 1
+                and altloc_ids == open_span.altloc_ids
+            ):
+                open_span = open_span._replace(end=res_id)
+                continue
+            if open_span is not None:
+                yield open_span
+            open_span = None
+            if len(altloc_ids) >= min_altlocs:
+                span_code = ins_code if has_code else None
+                open_span = ResidueSpan(chain, res_id, res_id, altloc_ids, span_code)
+        if open_span is not None:
+            yield open_span
 
 
 def resolve_mixed_hetatm_atom_altlocs(cif_path: Path | str) -> Path:
