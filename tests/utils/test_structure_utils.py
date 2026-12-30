@@ -5,8 +5,10 @@ from typing import cast
 
 import numpy as np
 import pytest
+import torch
 from biotite.structure import AtomArray, AtomArrayStack, stack
 from sampleworks.eval.eval_dataclasses import ProteinConfig
+from sampleworks.models.protocol import GenerativeModelInput
 from sampleworks.utils.atom_array_utils import (
     apply_selection,
     closest_canonical_amino_acid,
@@ -14,12 +16,14 @@ from sampleworks.utils.atom_array_utils import (
     parse_selection_string,
     save_structure_to_cif,
 )
+from sampleworks.utils.atom_reconciler import AtomReconciler
 from sampleworks.utils.structure_utils import (
     canonicalize_mixed_altloc_residues,
     extract_selection_coordinates,
     get_asym_unit_from_structure,
     get_reference_atomarraystack,
     get_reference_structure_coords,
+    SampleworksProcessedStructure,
 )
 
 
@@ -559,3 +563,63 @@ class TestCanonicalizeMixedAltlocResidues:
         arr = self._mixed_array()
         canonicalize_mixed_altloc_residues(arr)
         assert cast(np.ndarray, arr.res_name)[1] == "CSO"
+
+
+class TestToLossInputsUnmatchedBFactors:
+    """Tests that unmatched model atoms keep the wrapper's default B-factor with a warning.
+
+    Structure predictors build residues the deposited model leaves unmodeled. Reconciliation
+    copies the input's B-factors onto every matched model atom; the rest keep the placeholder
+    the model wrapper assigned, and the user must be told so.
+    """
+
+    INPUT_B_FACTOR = 35.0
+
+    @staticmethod
+    def _processed(input_array: AtomArray, model_array: AtomArray) -> SampleworksProcessedStructure:
+        """Wrap an input and predicted atom array pair with a reconciled mapping."""
+        return SampleworksProcessedStructure(
+            structure={"asym_unit": input_array},
+            model_input=GenerativeModelInput(conditioning=None),
+            input_coords=torch.from_numpy(model_array.coord).unsqueeze(0),
+            atom_array=input_array,
+            ensemble_size=1,
+            reconciler=AtomReconciler.from_arrays(model_array, input_array),
+            model_atom_array=model_array,
+        )
+
+    def test_unmodeled_residues_keep_default_b_factor_and_warn(self, simple_atom_array, caplog):
+        """Residues 4 and 5 are predicted but absent from the input."""
+        input_array = simple_atom_array[:3].copy()
+        input_array.set_annotation(
+            "b_factor", np.full(len(input_array), self.INPUT_B_FACTOR, dtype=np.float32)
+        )
+        model_array = simple_atom_array
+        default_b_factor = float(cast(np.ndarray, model_array.b_factor)[0])
+
+        with caplog.at_level("WARNING"):
+            loss_inputs = self._processed(input_array, model_array).to_loss_inputs()
+
+        # (ensemble_size, n_model_atoms) == (1, 5)
+        expected = torch.tensor([[self.INPUT_B_FACTOR] * 3 + [default_b_factor] * 2])
+        assert torch.equal(loss_inputs.b_factors, expected)
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelname == "WARNING"
+        message = caplog.records[0].getMessage()
+        assert "2 model atoms in 2 residues" in message
+        assert f"default B-factor ({default_b_factor:g})" in message
+        assert "A:4, A:5" in message
+
+    def test_fully_matched_model_does_not_warn(self, simple_atom_array, caplog):
+        """Every model atom takes the input's B-factor, so nothing is imputed."""
+        input_array = simple_atom_array.copy()
+        input_array.set_annotation(
+            "b_factor", np.full(len(input_array), self.INPUT_B_FACTOR, dtype=np.float32)
+        )
+        model_array = simple_atom_array
+
+        with caplog.at_level("WARNING"):
+            loss_inputs = self._processed(input_array, model_array).to_loss_inputs()
+
+        assert torch.all(loss_inputs.b_factors == self.INPUT_B_FACTOR)
+        assert caplog.records == []

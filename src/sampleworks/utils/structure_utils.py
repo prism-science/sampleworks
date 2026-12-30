@@ -113,6 +113,9 @@ class SampleworksProcessedStructure:
                 device=loss_inputs.b_factors.device
             )
             updated_b_factors[..., predicted_indices] = struct_b_factors
+            _warn_about_unmatched_b_factors(
+                self.model_atom_array, self.reconciler.predicted_indices.detach().cpu().numpy()
+            )
 
         return replace(
             loss_inputs,
@@ -122,6 +125,46 @@ class SampleworksProcessedStructure:
                 dtype=loss_inputs.input_coords.dtype,
             ),
         )
+
+
+_MAX_RESIDUES_LISTED = 10
+
+
+def _warn_about_unmatched_b_factors(
+    model_atom_array: AtomArray, matched_model_indices: np.ndarray
+) -> None:
+    """Warn about model atoms that keep the model wrapper's default B-factor.
+
+    Model atoms with no counterpart in the input structure (e.g. residues the deposited
+    model leaves unmodeled) cannot take the input's B-factor, so the forward models use
+    the placeholder the wrapper assigned as though it had been refined.
+
+    Parameters
+    ----------
+    model_atom_array : AtomArray
+        Atoms the model samples, carrying the wrapper's B-factors.
+    matched_model_indices : np.ndarray
+        Indices into ``model_atom_array`` of the atoms matched to an input atom,
+        shape ``(n_common,)``.
+    """
+    unmatched_mask = np.ones(len(model_atom_array), dtype=bool)
+    unmatched_mask[matched_model_indices] = False
+    if not unmatched_mask.any():
+        return
+
+    chain_ids = cast(np.ndarray, model_atom_array.chain_id)[unmatched_mask]
+    res_ids = cast(np.ndarray, model_atom_array.res_id)[unmatched_mask]
+    b_factors = cast(np.ndarray, model_atom_array.b_factor)[unmatched_mask]
+    residues = sorted(set(zip(chain_ids.tolist(), res_ids.tolist(), strict=True)))
+    listed = ", ".join(f"{chain}:{res_id}" for chain, res_id in residues[:_MAX_RESIDUES_LISTED])
+    if len(residues) > _MAX_RESIDUES_LISTED:
+        listed += ", ..."
+    default_b_factors = ", ".join(f"{b:g}" for b in np.unique(b_factors))
+    logger.warning(
+        f"{int(unmatched_mask.sum())} model atoms in {len(residues)} residues are absent from "
+        f"the input structure and keep the model's default B-factor ({default_b_factors}): "
+        f"{listed}"
+    )
 
 
 # TODO: this function could maybe be an atomworks transform/use those?
