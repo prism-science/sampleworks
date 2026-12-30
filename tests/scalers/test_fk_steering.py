@@ -83,10 +83,12 @@ class TestFKSteeringOutput:
     def test_default_returns_lowest_loss_particle(self, mock_structure, mock_wrapper, edm_sampler):
         """The returned ensemble is the particle with the lowest loss at the final step."""
         num_steps = 4
+        ensemble_size = 2
+        n_atoms = mock_structure["asym_unit"].shape[0]
         # Lowest final loss (0.25) is particle 1: neither the first, the last, nor the most
         # negative value, so picking any of those instead would be caught.
         particle_values = torch.tensor([2.0, -0.5, 1.0, -3.0])
-        steering = FKSteering(ensemble_size=2, num_steps=num_steps)
+        steering = FKSteering(ensemble_size=ensemble_size, num_steps=num_steps)
         out = steering.sample(
             structure=mock_structure,
             model=mock_wrapper,
@@ -96,7 +98,8 @@ class TestFKSteeringOutput:
             num_particles=len(particle_values),
         )
         final = torch.as_tensor(out.final_state)  # (ensemble, atoms, 3)
-        torch.testing.assert_close(final, torch.full((2, 50, 3), -0.5))
+        shape = (ensemble_size, n_atoms , 3)
+        torch.testing.assert_close(final, torch.full(shape, -0.5, device=final.device))
 
     @pytest.mark.parametrize("method", ["multinomial", "systematic"])
     def test_return_all_particles(self, mock_structure, mock_wrapper, edm_sampler, method):
